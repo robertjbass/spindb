@@ -1088,6 +1088,28 @@ export const createCommand = new Command('create')
 
         const config = await containerManager.getConfig(containerName)
 
+        // Redis and Valkey load RDB files on startup. Installing one while
+        // the empty server is running lets its next save overwrite the import.
+        if (
+          config &&
+          restoreType === 'file' &&
+          restoreLocation &&
+          (engine === Engine.Redis || engine === Engine.Valkey)
+        ) {
+          try {
+            const format = await dbEngine.detectBackupFormat(restoreLocation)
+            if (format.format === 'rdb') {
+              const result = await dbEngine.restore(config, restoreLocation)
+              const outcome = classifyRestoreOutcome(result)
+              if (outcome.failed) throw new Error(restoreFailureMessage(result))
+              restoreStatus = outcome.status
+            }
+          } catch (error) {
+            await tx.rollback()
+            throw error
+          }
+        }
+
         if (shouldStart && config) {
           const startSpinner = createSpinner(
             `Starting ${dbEngine.displayName}...`,
@@ -1170,7 +1192,13 @@ export const createCommand = new Command('create')
           }
         }
 
-        if (restoreLocation && restoreType && config && shouldStart) {
+        if (
+          restoreLocation &&
+          restoreType &&
+          config &&
+          shouldStart &&
+          !restoreStatus
+        ) {
           let backupPath = ''
 
           if (restoreType === 'connection') {

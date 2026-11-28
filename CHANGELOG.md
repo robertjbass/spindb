@@ -6,6 +6,12 @@
 
 - MariaDB verifies the server's data directory and port before reporting startup or requesting shutdown. An unverified stop preserves the process and its files and reports what to check.
 
+## [0.78.5] - 2026-11-28
+
+### Fixed
+
+- Redis and Valkey now load an RDB snapshot before the first server start during `create --from`, so the imported keys are available immediately and survive restart. Redis and Valkey also ignore port conflicts from previous starts when retrying on a free port.
+
 ## [0.78.4] - 2026-11-28
 
 ### Security
