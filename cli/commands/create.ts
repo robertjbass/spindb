@@ -25,6 +25,7 @@ import { platformService } from '../../core/platform-service'
 import { startWithRetry } from '../../core/start-with-retry'
 import { TransactionManager } from '../../core/transaction-manager'
 import {
+  StopRefusedError,
   isValidDatabaseName,
   exitWithError,
   logWarning,
@@ -46,7 +47,6 @@ import {
 } from '../../engines/ferretdb/version-maps'
 import type { BaseEngine } from '../../engines/base-engine'
 import { getEngineMetadata } from '../helpers'
-import { KvStopRefusedError } from '../../core/kv-shutdown'
 
 async function ensureFileBasedBinaries(
   dbEngine: BaseEngine,
@@ -979,7 +979,7 @@ export const createCommand = new Command('create')
               } catch (error) {
                 // A stop that refused to risk the data left the server
                 // running: never delete its directory underneath it.
-                if (error instanceof KvStopRefusedError) throw error
+                if (error instanceof StopRefusedError) throw error
                 // Ignore other stop errors - container may already be stopped
               }
             }
@@ -1088,6 +1088,28 @@ export const createCommand = new Command('create')
 
         const config = await containerManager.getConfig(containerName)
 
+        // Redis and Valkey load RDB files on startup. Installing one while
+        // the empty server is running lets its next save overwrite the import.
+        if (
+          config &&
+          restoreType === 'file' &&
+          restoreLocation &&
+          (engine === Engine.Redis || engine === Engine.Valkey)
+        ) {
+          try {
+            const format = await dbEngine.detectBackupFormat(restoreLocation)
+            if (format.format === 'rdb') {
+              const result = await dbEngine.restore(config, restoreLocation)
+              const outcome = classifyRestoreOutcome(result)
+              if (outcome.failed) throw new Error(restoreFailureMessage(result))
+              restoreStatus = outcome.status
+            }
+          } catch (error) {
+            await tx.rollback()
+            throw error
+          }
+        }
+
         if (shouldStart && config) {
           const startSpinner = createSpinner(
             `Starting ${dbEngine.displayName}...`,
@@ -1122,7 +1144,7 @@ export const createCommand = new Command('create')
                 } catch (error) {
                   // A refused stop left the server running: the delete
                   // rollback below must not remove its directory.
-                  if (error instanceof KvStopRefusedError) {
+                  if (error instanceof StopRefusedError) {
                     stopRefused = true
                     // logWarning writes to stderr, so --json stdout stays valid.
                     logWarning(error.message)
@@ -1170,7 +1192,13 @@ export const createCommand = new Command('create')
           }
         }
 
-        if (restoreLocation && restoreType && config && shouldStart) {
+        if (
+          restoreLocation &&
+          restoreType &&
+          config &&
+          shouldStart &&
+          !restoreStatus
+        ) {
           let backupPath = ''
 
           if (restoreType === 'connection') {

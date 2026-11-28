@@ -15,8 +15,8 @@ importers:
         specifier: ^12.1.0
         version: 12.1.0
       hostdb:
-        specifier: 0.50.0
-        version: 0.50.0
+        specifier: 0.51.0
+        version: 0.51.0
       inquirer:
         specifier: ^9.3.7
         version: 9.3.8(@types/node@20.19.41)
@@ -877,8 +877,8 @@ packages:
     resolution: {integrity: sha512-ej4AhfhfL2Q2zpMmLo7U1Uv9+PyhIZpgQLGT1F9miIGmiCJIoCgSmczFdrc97mWT4kVY72KA+WnnhJ5pghSvSg==}
     engines: {node: '>= 0.4'}
 
-  hostdb@0.50.0:
-    resolution: {integrity: sha512-pLxv6TYZ+tgsHH5Ql525VwsCWOVMxwnH8O+bD6/EC/lkkYfwyCTGTvtZimWSGKfHgPcqH/ASdEx6Q+GxlKatzg==}
+  hostdb@0.51.0:
+    resolution: {integrity: sha512-wfdcwyGSWNusypcU9AtzM3eEjUHmK6ONdwynDfnPWyroqDi+67Sd7uaH/R1br9v5IW54NBsPuntZI23YMjWLPA==}
     engines: {node: '>=20'}
     hasBin: true
 
@@ -2534,7 +2534,7 @@ snapshots:
     dependencies:
       function-bind: 1.1.2
 
-  hostdb@0.50.0: {}
+  hostdb@0.51.0: {}
 
   hosted-git-info@2.8.9: {}
 

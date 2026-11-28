@@ -21,7 +21,11 @@ import {
   logWarning,
   assertValidUsername,
 } from '../../core/error-handler'
-import { processManager } from '../../core/process-manager'
+import {
+  getLogFileSize,
+  processManager,
+  readLogTailSince,
+} from '../../core/process-manager'
 import {
   classifyKvPort,
   parseUsedMemoryBytes,
@@ -710,10 +714,10 @@ export class ValkeyEngine extends BaseEngine {
      * Check log file for port binding errors
      * Returns error message if found, null otherwise
      */
+    const logOffset = await getLogFileSize(logFile)
     const checkLogForPortError = async (): Promise<string | null> => {
       try {
-        const logContent = await readFile(logFile, 'utf-8')
-        const recentLog = logContent.slice(-2000) // Last 2KB
+        const recentLog = await readLogTailSince(logFile, logOffset)
 
         if (
           recentLog.includes('Address already in use') ||

@@ -1,3 +1,4 @@
+import { isTcpPortAccepting } from './readiness-poll'
 import { existsSync } from 'fs'
 import { isAbsolute, join, relative, sep } from 'path'
 import {
@@ -458,6 +459,25 @@ export class ContainerManager {
       throw new Error(
         `Container "${name}" is running. Stop it first or use --force`,
       )
+    }
+
+    // A missing PID file cannot establish that a MariaDB data directory is
+    // idle. Keep the directory if the engine cannot prove a safe stop.
+    if (
+      engine === Engine.MariaDB &&
+      (running ||
+        existsSync(
+          join(paths.getContainerPath(name, { engine }), 'mysql.sock'),
+        ) ||
+        (await isTcpPortAccepting({
+          port: config.port,
+          host: config.bindAddress,
+        })))
+    ) {
+      if (!force)
+        throw new Error(`Check and stop MariaDB "${name}" before deleting it.`)
+      const engineImpl = await loadEngine(engine)
+      await engineImpl.stop(config)
     }
 
     // Redis and Valkey: the pid file is not proof the server is gone (it can be

@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.78.6] - 2026-11-28
+
+### Security
+
+- Select MariaDB 11.8.10 or 12.3.4 by exact version on all five supported platforms, or Redis 7.2.17 on Linux and macOS. The MariaDB 11.8 and 12.3 aliases still select 11.8.9 and 12.3.3. Redis 7.2 stays on 7.2.15, including on Windows.
+
+### Fixed
+
+- Redis startup and RDB restore commands exit after the Windows server is ready. Startup diagnostics remain in the database log.
+
+- MariaDB verifies the server's data directory and port before reporting startup or requesting shutdown. An unverified stop preserves the process and its files and reports what to check.
+
+## [0.78.5] - 2026-11-28
+
+### Fixed
+
+- Redis and Valkey now load an RDB snapshot before the first server start during `create --from`, so the imported keys are available immediately and survive restart. Redis and Valkey also ignore port conflicts from previous starts when retrying on a free port.
+
 ## [0.78.4] - 2026-11-28
 
 ### Security
