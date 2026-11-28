@@ -7,7 +7,8 @@
 
 import { describe, it, before, after } from 'node:test'
 import { rejects } from 'node:assert/strict'
-import { rename } from 'node:fs/promises'
+import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { StopRefusedError } from '../../core/error-handler'
 import { join, dirname } from 'path'
 import { fileURLToPath } from 'url'
@@ -160,6 +161,47 @@ describe('MariaDB Integration Tests', () => {
 
     console.log('   ✓ Container started and ready')
   })
+
+  it(
+    'verifies process exit when MariaDB reports shutdown in progress',
+    { skip: process.platform === 'win32' },
+    async (t) => {
+      const config = await containerManager.getConfig(containerName)
+      assert(config !== null, 'Running container should have a config')
+      const engine = getEngine(ENGINE)
+      const client = await engine.getMariadbClientPath()
+      const dir = await mkdtemp(join(tmpdir(), 'maria-shutdown-'))
+      const wrapper = join(dir, 'client')
+      // Run the real identity-checked shutdown, then model the server's
+      // alternate response to the same command.
+      await writeFile(
+        wrapper,
+        [
+          '#!/usr/bin/env node',
+          "const { spawnSync } = require('node:child_process')",
+          `const client = ${JSON.stringify(client)}`,
+          "const run = spawnSync(client, process.argv.slice(2), { stdio: 'inherit' })",
+          'if (run.status !== 0) process.exit(run.status ?? 1)',
+          "console.error('ERROR 1053 (08S01) at line 1: Server shutdown in progress')",
+          'process.exit(1)',
+        ].join('\n'),
+        { mode: 0o700 },
+      )
+      const stub = t.mock.method(
+        engine,
+        'getMariadbClientPath',
+        async () => wrapper,
+      )
+      try {
+        await engine.stop(config!)
+      } finally {
+        stub.mock.restore()
+        await rm(dir, { recursive: true, force: true })
+      }
+      assert(!(await engine.status(config!)).running, 'Server must have exited')
+      await engine.start(config!)
+    },
+  )
 
   it('preserves a running database when its PID file is missing', async () => {
     const config = await containerManager.getConfig(containerName)
