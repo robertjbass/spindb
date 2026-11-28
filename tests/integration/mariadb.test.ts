@@ -6,6 +6,9 @@
  */
 
 import { describe, it, before, after } from 'node:test'
+import { rejects } from 'node:assert/strict'
+import { rename } from 'node:fs/promises'
+import { StopRefusedError } from '../../core/error-handler'
 import { join, dirname } from 'path'
 import { fileURLToPath } from 'url'
 
@@ -156,6 +159,28 @@ describe('MariaDB Integration Tests', () => {
     assert(running, 'Container should be running')
 
     console.log('   ✓ Container started and ready')
+  })
+
+  it('preserves a running database when its PID file is missing', async () => {
+    const config = await containerManager.getConfig(containerName)
+    assert(config !== null, 'Running container should have a config')
+    const engine = getEngine(ENGINE)
+    const pidFile = paths.getContainerPidPath(containerName, { engine: ENGINE })
+    const saved = pidFile + '.test-copy'
+    await rename(pidFile, saved)
+    try {
+      await rejects(engine.stop(config!), StopRefusedError)
+      await rejects(
+        containerManager.delete(containerName, { force: true }),
+        StopRefusedError,
+      )
+      assert(
+        (await engine.status(config!)).running,
+        'The same database must still answer',
+      )
+    } finally {
+      await rename(saved, pidFile)
+    }
   })
 
   it('should apply a memory budget (boots clean, caches trimmed)', async () => {
@@ -716,42 +741,26 @@ describe('MariaDB Integration Tests', () => {
     console.log(`   ✓ Data persisted: ${rowCount} rows`)
   })
 
-  it('should handle port conflict gracefully', async () => {
-    console.log(`\n⚠️  Testing port conflict handling...`)
-
-    try {
-      // Try to create container on a port that's already in use
-      await containerManager.create(portConflictContainerName, {
-        engine: ENGINE,
-        version: DEFAULT_VERSION,
-        port: testPorts[2], // This port is in use by renamed container
-        database: 'conflictdb',
-      })
-
-      const engine = getEngine(ENGINE)
-      await engine.initDataDir(portConflictContainerName, DEFAULT_VERSION, {
-        superuser: 'root',
-      })
-
-      const config = await containerManager.getConfig(portConflictContainerName)
-      assert(config !== null, 'Container should be created')
-      assertEqual(
-        config?.port,
-        testPorts[2],
-        'Port should be set to conflicting port initially',
-      )
-
-      console.log(
-        '   ✓ Container created with conflicting port (would auto-reassign on start)',
-      )
-    } finally {
-      // Always clean up this test container, even if the test fails
-      await containerManager
-        .delete(portConflictContainerName, { force: true })
-        .catch(() => {
-          // Ignore errors during cleanup (container may not exist if creation failed)
-        })
-    }
+  it('refuses a conflicting start or stop and preserves the listening database', async () => {
+    await containerManager.create(portConflictContainerName, {
+      engine: ENGINE,
+      version: DEFAULT_VERSION,
+      port: testPorts[2],
+      database: 'conflictdb',
+    })
+    const engine = getEngine(ENGINE)
+    await engine.initDataDir(portConflictContainerName, DEFAULT_VERSION, {
+      superuser: 'root',
+    })
+    const config = await containerManager.getConfig(portConflictContainerName)
+    assert(config !== null, 'Conflicting container should exist')
+    await rejects(engine.start(config!), /already in use/)
+    await rejects(engine.stop(config!), StopRefusedError)
+    assertEqual(
+      await getRowCount(ENGINE, testPorts[2], DATABASE, 'test_user'),
+      EXPECTED_ROW_COUNT - 1,
+      'The original server should still serve its data',
+    )
   })
 
   it('should show warning when starting already running container', async () => {
@@ -798,6 +807,7 @@ describe('MariaDB Integration Tests', () => {
     // Wait for the container to be fully stopped
     const stopped = await waitForStopped(renamedContainerName, ENGINE)
     assert(stopped, 'Container should be fully stopped')
+    await containerManager.delete(portConflictContainerName, { force: true })
 
     const running = await processManager.isRunning(renamedContainerName, {
       engine: ENGINE,

@@ -6,7 +6,7 @@
 import { normalizeRemoteDumpDefiners } from '../../core/mysql-import-definers'
 import { spawn, exec, type SpawnOptions } from 'child_process'
 import { existsSync, createReadStream } from 'fs'
-import { mkdir, writeFile, readFile, unlink, rm } from 'fs/promises'
+import { mkdir, readFile, realpath, rm } from 'fs/promises'
 import { join } from 'path'
 import { BaseEngine, type ListDatabasesOptions } from '../base-engine'
 import { paths } from '../../config/paths'
@@ -21,9 +21,7 @@ import {
 } from '../../core/credential-manager'
 import {
   logDebug,
-  logWarning,
-  ErrorCodes,
-  SpinDBError,
+  StopRefusedError,
   assertValidDatabaseName,
   assertValidUsername,
 } from '../../core/error-handler'
@@ -61,7 +59,7 @@ import {
 import { parseTSVToQueryResult } from '../../core/query-parser'
 import { getLibraryEnv, detectLibraryError } from '../../core/library-env'
 import { assertDataDirVersionMatches } from '../../core/mysql-family-datadir-version'
-import { pollUntilReady } from '../../core/readiness-poll'
+import { isTcpPortAccepting, pollUntilReady } from '../../core/readiness-poll'
 
 const ENGINE = 'mariadb'
 const engineDef = getEngineDefaults(ENGINE)
@@ -468,8 +466,13 @@ export class MariaDBEngine extends BaseEngine {
   ): Promise<{ port: number; connectionString: string }> {
     const { name, port, version } = container
 
-    const alreadyRunning = await this.isRunning(name)
-    if (alreadyRunning) {
+    const socketPresent = !isWindows() && existsSync(this.socketPath(name))
+    if (socketPresent || (await this.livePid(name))) {
+      if (!(await this.matchesInstance(container))) {
+        throw new StopRefusedError(
+          `Cannot identify the existing MariaDB instance for "${name}". Check its socket, PID file and saved administrator credentials before restarting.`,
+        )
+      }
       return {
         port,
         connectionString: this.getConnectionString(container),
@@ -477,6 +480,10 @@ export class MariaDBEngine extends BaseEngine {
     }
 
     const dataDir = paths.getContainerDataPath(name, { engine: ENGINE })
+
+    if (await isTcpPortAccepting({ port, host: container.bindAddress })) {
+      throw new Error(`Port ${port} is already in use`)
+    }
 
     // mariadbd upgrades a data directory in place when it is opened by a newer
     // major, and MariaDB has no cross-major downgrade. Refuse before spawning
@@ -581,28 +588,15 @@ export class MariaDBEngine extends BaseEngine {
       }
 
       void (async () => {
-        if (proc && proc.pid) {
-          try {
-            await writeFile(pidFile, String(proc.pid))
-          } catch (error) {
-            logDebug(`Could not write PID file: ${error}`)
-          }
-        }
-
+        // mariadbd writes its own PID file. A client answering this port
+        // cannot establish that the spawned daemon opened this data directory.
         const ready = await pollUntilReady(
-          async () => {
-            const mysqladmin = await this.getMysqladminPath()
-            const auth = await this.getLocalAdminAuth(container.name)
-            await runMariaDbBinary(
-              mysqladmin,
-              ['-h', '127.0.0.1', '-P', String(port), '-u', auth.user, 'ping'],
-              {
-                password: auth.password,
-              },
-            )
-            return true
+          () => this.matchesInstance(container),
+          {
+            timeoutMs: START_READY_TIMEOUT_MS,
+            shouldStop: () =>
+              settled || proc?.exitCode != null || proc?.signalCode != null,
           },
-          { timeoutMs: START_READY_TIMEOUT_MS, shouldStop: () => settled },
         )
         if (settled) return
         settled = true
@@ -631,228 +625,119 @@ export class MariaDBEngine extends BaseEngine {
     })
   }
 
-  private async isRunning(containerName: string): Promise<boolean> {
-    const pidFile = paths.getContainerPidPath(containerName, { engine: ENGINE })
-    if (!existsSync(pidFile)) {
-      return false
-    }
+  private socketPath(name: string): string {
+    return join(paths.getContainerPath(name, { engine: ENGINE }), 'mysql.sock')
+  }
 
+  private async livePid(name: string): Promise<number | null> {
+    const pidFile = paths.getContainerPidPath(name, { engine: ENGINE })
     try {
-      const pid = parseInt(await readFile(pidFile, 'utf8'), 10)
-      return platformService.isProcessRunning(pid)
-    } catch {
+      const pid = Number((await readFile(pidFile, 'utf8')).trim())
+      return Number.isSafeInteger(pid) &&
+        pid > 0 &&
+        platformService.isProcessRunning(pid)
+        ? pid
+        : null
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+      throw error
+    }
+  }
+
+  private async runInstanceCheck(
+    container: ContainerConfig,
+    shutdown: boolean,
+  ): Promise<boolean> {
+    const { name, port } = container
+    const dataDir = paths.getContainerDataPath(name, { engine: ENGINE })
+    const candidates = [dataDir, await realpath(dataDir)]
+    // Compare bytes on Unix, where two differently cased paths can name
+    // different databases. MariaDB uses forward slashes for Windows paths.
+    const pathBytes = candidates.map((path) => {
+      const normalized = isWindows()
+        ? path.replaceAll('\\', '/').toLowerCase()
+        : path
+      return `X'${Buffer.from(normalized).toString('hex')}'`
+    })
+    const serverPath = isWindows()
+      ? "REPLACE(@@datadir, CHAR(92), '/')"
+      : '@@datadir'
+    const actual = `TRIM(TRAILING '/' FROM ${serverPath})`
+    const identity = `@@port = ${Number(port)} AND BINARY ${isWindows() ? `LOWER(${actual})` : actual} IN (${pathBytes.join(',')})`
+    const sql = shutdown
+      ? `BEGIN NOT ATOMIC IF ${identity} THEN SHUTDOWN; ELSE SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='MariaDB instance identity mismatch'; END IF; END`
+      : `SELECT ${identity}`
+    const client = await this.getMariadbClientPath()
+    const auth = await this.getLocalAdminAuth(name)
+    const transport = isWindows()
+      ? ['--protocol=TCP', '-h', '127.0.0.1', '-P', String(port)]
+      : ['--protocol=SOCKET', `--socket=${this.socketPath(name)}`]
+    const { stdout } = await runMariaDbBinary(
+      client,
+      [
+        '--no-defaults',
+        ...transport,
+        '--skip-reconnect',
+        '--batch',
+        '--skip-column-names',
+        '--connect-timeout=2',
+        '--delimiter=//',
+        '-u',
+        auth.user,
+        '-e',
+        sql,
+      ],
+      { password: auth.password, timeout: 5000 },
+    )
+    return shutdown || stdout.trim() === '1'
+  }
+
+  private async matchesInstance(container: ContainerConfig): Promise<boolean> {
+    try {
+      return await this.runInstanceCheck(container, false)
+    } catch (error) {
+      logDebug(`Cannot confirm MariaDB instance: ${error}`)
       return false
     }
   }
 
   async stop(container: ContainerConfig): Promise<void> {
     const { name, port } = container
-    const pidFile = paths.getContainerPidPath(name, { engine: ENGINE })
-    const auth = await this.getLocalAdminAuth(name)
-
-    logDebug(`Stopping MariaDB container "${name}" on port ${port}`)
-
-    const pid = await this.getValidatedPid(pidFile)
-    if (pid === null) {
-      logDebug('No valid PID, checking if MariaDB is responding on port')
-      try {
-        const mysqladmin = await this.getMysqladminPath()
-        await runMariaDbBinary(
-          mysqladmin,
-          ['-h', '127.0.0.1', '-P', String(port), '-u', auth.user, 'ping'],
-          {
-            timeout: 2000,
-            password: auth.password,
-          },
-        )
-        logWarning(`MariaDB responding on port ${port} but no valid PID file`)
-        await this.gracefulShutdown(port, auth)
-      } catch {
-        logDebug('MariaDB not responding, nothing to stop')
-      }
+    const pid = await this.livePid(name)
+    if (
+      !pid &&
+      !existsSync(this.socketPath(name)) &&
+      !(await isTcpPortAccepting({ port, host: container.bindAddress }))
+    )
       return
-    }
-
-    const gracefulSuccess = await this.gracefulShutdown(port, auth, pid)
-    if (gracefulSuccess) {
-      await this.cleanupPidFile(pidFile)
-      logDebug('MariaDB stopped gracefully')
-      return
-    }
-
-    await this.forceKillWithEscalation(pid, pidFile)
-  }
-
-  private async getValidatedPid(pidFile: string): Promise<number | null> {
-    if (!existsSync(pidFile)) {
-      logDebug('PID file does not exist')
-      return null
-    }
-
+    const refusal = `Cannot confirm a safe stop for MariaDB "${name}". Check its data directory, PID file, socket and saved administrator credentials before retrying.`
+    if (!pid) throw new StopRefusedError(refusal)
     try {
-      const content = await readFile(pidFile, 'utf8')
-      const pid = parseInt(content.trim(), 10)
-
-      if (isNaN(pid) || pid <= 0) {
-        logWarning(`PID file contains invalid value: "${content.trim()}"`)
-        await this.cleanupPidFile(pidFile)
-        return null
-      }
-
-      if (platformService.isProcessRunning(pid)) {
-        logDebug(`Validated PID ${pid}`)
-        return pid
-      } else {
-        logWarning(`PID file references non-existent process ${pid}`)
-        await this.cleanupPidFile(pidFile)
-        return null
-      }
+      // The identity test and shutdown run on a single authenticated session.
+      // A PID read from disk is only used to wait, never to signal a process.
+      await this.runInstanceCheck(container, true)
     } catch (error) {
-      const e = error as NodeJS.ErrnoException
-      if (e.code !== 'ENOENT') {
-        logWarning(`Failed to read PID file: ${e.message}`)
-      }
-      return null
+      throw new StopRefusedError(refusal, { cause: error })
     }
-  }
-
-  private async gracefulShutdown(
-    port: number,
-    auth: LocalMariaDbAuth,
-    pid?: number,
-    timeoutMs = 10000,
-  ): Promise<boolean> {
-    try {
-      const mysqladmin = await this.getMysqladminPath()
-      logDebug('Attempting mysqladmin shutdown')
-      await runMariaDbBinary(
-        mysqladmin,
-        ['-h', '127.0.0.1', '-P', String(port), '-u', auth.user, 'shutdown'],
-        {
-          timeout: 5000,
-          password: auth.password,
-        },
+    if (
+      !(await pollUntilReady(
+        () => Promise.resolve(!platformService.isProcessRunning(pid)),
+        { timeoutMs: 10_000 },
+      ))
+    ) {
+      throw new StopRefusedError(
+        `MariaDB shutdown was requested for "${name}" but process exit could not be confirmed. Check the server log and PID before retrying.`,
       )
-    } catch (error) {
-      const e = error as Error
-      logDebug(`mysqladmin shutdown failed: ${e.message}`)
-      if (pid) {
-        try {
-          await platformService.terminateProcess(pid, false)
-        } catch {
-          return true
-        }
-      }
     }
-
-    if (pid) {
-      const startTime = Date.now()
-      const checkIntervalMs = 200
-
-      while (Date.now() - startTime < timeoutMs) {
-        if (!platformService.isProcessRunning(pid)) {
-          logDebug(`Process ${pid} terminated after graceful shutdown`)
-          return true
-        }
-        await this.sleep(checkIntervalMs)
-      }
-
-      logDebug(`Graceful shutdown timed out after ${timeoutMs}ms`)
-      return false
-    }
-
-    return true
-  }
-
-  private async forceKillWithEscalation(
-    pid: number,
-    pidFile: string,
-  ): Promise<void> {
-    logWarning(`Graceful shutdown failed, force killing process ${pid}`)
-
-    try {
-      await platformService.terminateProcess(pid, false)
-      await this.sleep(2000)
-
-      if (!platformService.isProcessRunning(pid)) {
-        logDebug(`Process ${pid} terminated after graceful signal`)
-        await this.cleanupPidFile(pidFile)
-        return
-      }
-    } catch (error) {
-      const e = error as NodeJS.ErrnoException
-      if (e.code === 'ESRCH') {
-        await this.cleanupPidFile(pidFile)
-        return
-      }
-      logDebug(`Graceful termination failed: ${e.message}`)
-    }
-
-    const { platform } = platformService.getPlatformInfo()
-    const killCmd = platform === Platform.Win32 ? 'taskkill /F' : 'kill -9'
-    logWarning(`Escalating to force kill for process ${pid}`)
-    try {
-      await platformService.terminateProcess(pid, true)
-      await this.sleep(1000)
-
-      if (platformService.isProcessRunning(pid)) {
-        throw new SpinDBError(
-          ErrorCodes.PROCESS_STOP_TIMEOUT,
-          `Failed to stop MariaDB process ${pid} even with force kill`,
-          'error',
-          `Try manually killing the process: ${killCmd} ${pid}`,
-        )
-      }
-      logDebug(`Process ${pid} terminated after force kill`)
-      await this.cleanupPidFile(pidFile)
-    } catch (error) {
-      if (error instanceof SpinDBError) throw error
-      const e = error as NodeJS.ErrnoException
-      if (e.code === 'ESRCH') {
-        await this.cleanupPidFile(pidFile)
-        return
-      }
-      logDebug(`Force kill failed: ${e.message}`)
-    }
-  }
-
-  private async cleanupPidFile(pidFile: string): Promise<void> {
-    try {
-      await unlink(pidFile)
-      logDebug('PID file cleaned up')
-    } catch (error) {
-      const e = error as NodeJS.ErrnoException
-      if (e.code !== 'ENOENT') {
-        logDebug(`Failed to clean up PID file: ${e.message}`)
-      }
-    }
-  }
-
-  private sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms))
   }
 
   async status(container: ContainerConfig): Promise<StatusResult> {
-    const { name, port } = container
-    const pidFile = paths.getContainerPidPath(name, { engine: ENGINE })
-
-    if (!existsSync(pidFile)) {
-      return { running: false, message: 'MariaDB is not running' }
-    }
-
-    try {
-      const mysqladmin = await this.getMysqladminPath()
-      const auth = await this.getLocalAdminAuth(name)
-      await runMariaDbBinary(
-        mysqladmin,
-        ['-h', '127.0.0.1', '-P', String(port), '-u', auth.user, 'ping'],
-        {
-          password: auth.password,
-        },
-      )
-      return { running: true, message: 'MariaDB is running' }
-    } catch {
-      return { running: false, message: 'MariaDB is not responding' }
+    const running = await this.matchesInstance(container)
+    return {
+      running,
+      message: running
+        ? 'MariaDB is running'
+        : 'MariaDB instance could not be confirmed',
     }
   }
 
