@@ -183,6 +183,39 @@ describe('MariaDB Integration Tests', () => {
     }
   })
 
+  it(
+    'checks an unconfigured Unix socket during managed password bootstrap',
+    { skip: process.platform === 'win32' },
+    async () => {
+      const config = await containerManager.getConfig(containerName)
+      assert(config !== null, 'Bootstrap fixture should exist')
+      const { saveCredentials } = await import('../../core/credential-manager')
+      const { unlink } = await import('node:fs/promises')
+      const file = await saveCredentials(containerName, ENGINE, {
+        username: 'root',
+        password: 'pending-test-password',
+        engine: ENGINE,
+        container: containerName,
+        connectionString: getEngine(ENGINE).getConnectionString(config!),
+      })
+      try {
+        const engine = getEngine(ENGINE)
+        assert(
+          (await engine.status(config!)).running,
+          'The private socket should identify the unconfigured server',
+        )
+        await engine.stop(config!)
+        await engine.start(config!)
+        assert(
+          (await engine.status(config!)).running,
+          'The restarted fixture must be the same instance',
+        )
+      } finally {
+        await unlink(file)
+      }
+    },
+  )
+
   it('should apply a memory budget (boots clean, caches trimmed)', async () => {
     console.log(`\n🧠 Testing --memory-budget-mb...`)
     const budgetName = leakGuard.track(

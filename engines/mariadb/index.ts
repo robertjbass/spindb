@@ -620,7 +620,11 @@ export class MariaDBEngine extends BaseEngine {
           // Log file might not exist
         }
 
-        reject(new Error(libError || 'MariaDB failed to start within timeout'))
+        const reason =
+          proc?.exitCode != null || proc?.signalCode != null
+            ? `MariaDB exited during startup (${proc.exitCode ?? proc.signalCode}).`
+            : 'MariaDB readiness could not be confirmed before timeout.'
+        reject(new Error(libError || `${reason} Check ${logFile}.`))
       })()
     })
   }
@@ -672,24 +676,37 @@ export class MariaDBEngine extends BaseEngine {
     const transport = isWindows()
       ? ['--protocol=TCP', '-h', '127.0.0.1', '-P', String(port)]
       : ['--protocol=SOCKET', `--socket=${this.socketPath(name)}`]
-    const { stdout } = await runMariaDbBinary(
-      client,
-      [
-        '--no-defaults',
-        ...transport,
-        '--skip-reconnect',
-        '--batch',
-        '--skip-column-names',
-        '--connect-timeout=2',
-        '--delimiter=//',
-        '-u',
-        auth.user,
-        '-e',
-        sql,
-      ],
-      { password: auth.password, timeout: 5000 },
-    )
-    return shutdown || stdout.trim() === '1'
+    const args = [
+      '--no-defaults',
+      ...transport,
+      '--skip-reconnect',
+      '--batch',
+      '--skip-column-names',
+      '--connect-timeout=2',
+      '--delimiter=//',
+    ]
+    async function check(credentials: LocalMariaDbAuth): Promise<boolean> {
+      const { stdout } = await runMariaDbBinary(
+        client,
+        [...args, '-u', credentials.user, '-e', sql],
+        { password: credentials.password, timeout: 5000 },
+      )
+      return shutdown || stdout.trim() === '1'
+    }
+    try {
+      return await check(auth)
+    } catch (error) {
+      // Cloud writes the intended password before configuring a new data
+      // directory. Only its private Unix socket can use the bootstrap login.
+      if (
+        isWindows() ||
+        !auth.password ||
+        !(error instanceof Error) ||
+        !/ERROR (?:1045|1698)\b/.test(error.message)
+      )
+        throw error
+      return check({ user: 'root' })
+    }
   }
 
   private async matchesInstance(container: ContainerConfig): Promise<boolean> {
