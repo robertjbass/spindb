@@ -8,6 +8,8 @@
 
 ### Fixed
 
+- Redis startup and RDB restore commands exit after the Windows server is ready. Startup diagnostics remain in the database log.
+
 - MariaDB verifies the server's data directory and port before reporting startup or requesting shutdown. An unverified stop preserves the process and its files and reports what to check.
 
 ## [0.78.5] - 2026-11-28

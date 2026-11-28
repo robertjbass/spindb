@@ -1,10 +1,13 @@
 import { spawn, exec, execFile, type SpawnOptions } from 'child_process'
 import { promisify } from 'util'
+import { once } from 'node:events'
+import { setTimeout as delay } from 'node:timers/promises'
 import { existsSync } from 'fs'
-import { mkdir, writeFile, readFile, unlink } from 'fs/promises'
+import { mkdir, open, writeFile, readFile, unlink } from 'fs/promises'
 import { join } from 'path'
 import { BaseEngine } from '../base-engine'
 import { paths } from '../../config/paths'
+import { portManager } from '../../core/port-manager'
 import {
   HARDENING_DIRECTIVES_BLOCK,
   appendMissingHardeningDirectives,
@@ -622,124 +625,57 @@ export class RedisEngine extends BaseEngine {
     }
 
     if (useDetachedSpawn) {
-      // Windows: spawn detached process with proper error handling
-      // This follows the pattern used by MySQL which works on Windows
-      return new Promise((resolve, reject) => {
-        const spawnOpts: SpawnOptions = {
-          stdio: ['ignore', 'pipe', 'pipe'],
+      if (!(await portManager.isPortAvailable(port))) {
+        throw new Error(`Port ${port} is already in use`)
+      }
+      // A detached server must not keep its invoking CLI alive through Node pipes.
+      const launchLog = await open(logFile, 'a', 0o600)
+      let launchedPid: number
+      try {
+        const proc = spawn(redisServer, [toCygwinPath(configPath)], {
           detached: true,
           windowsHide: true,
+          stdio: ['ignore', launchLog.fd, launchLog.fd],
           env: { ...process.env, ...libraryEnv },
-        }
-
-        // Convert Windows path to Cygwin format for MSYS2/Cygwin-built binaries
-        const cygwinConfigPath = toCygwinPath(configPath)
-        const proc = spawn(redisServer, [cygwinConfigPath], spawnOpts)
-        let settled = false
-        let stderrOutput = ''
-        let stdoutOutput = ''
-
-        // Handle spawn errors (binary not found, DLL issues, etc.)
-        proc.on('error', (err) => {
-          if (settled) return
-          settled = true
-          reject(new Error(`Failed to spawn Redis server: ${err.message}`))
         })
-
-        proc.stdout?.on('data', (data: Buffer) => {
-          const str = data.toString()
-          stdoutOutput += str
-          logDebug(`redis-server stdout: ${str}`)
-        })
-        proc.stderr?.on('data', (data: Buffer) => {
-          const str = data.toString()
-          stderrOutput += str
-          logDebug(`redis-server stderr: ${str}`)
-        })
-
-        // Detach the process so it continues running after parent exits
+        await once(proc, 'spawn')
         proc.unref()
+        if (!proc.pid) throw new Error('Redis server process has no PID')
+        launchedPid = proc.pid
+      } catch (error) {
+        throw new Error(
+          `Failed to spawn Redis server: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      } finally {
+        await launchLog.close()
+      }
 
-        // Give spawn a moment to fail if it's going to, then check readiness
-        setTimeout(async () => {
-          if (settled) return
+      await delay(500)
+      await writeFile(pidFile, String(launchedPid)).catch(() => {})
+      const ready = await this.waitForReady(name, port, version)
+      // A sibling can answer PING while this launch fails to bind its port.
+      const portError = await checkLogForPortError()
+      if (portError) throw new Error(portError)
+      if (!ready) {
+        const details = await readLogTailSince(logFile, logOffset).catch(
+          () => '',
+        )
+        throw new Error(
+          detectLibraryError(details, 'Redis') ||
+            `Redis failed to start within timeout. Binary: ${redisServer}. Config: ${configPath}. Log: ${logFile}\n${details}`,
+        )
+      }
 
-          // Verify process actually started
-          if (!proc.pid) {
-            settled = true
-            reject(new Error('Redis server process failed to start (no PID)'))
-            return
-          }
-
-          // Write PID file for consistency with other engines
-          try {
-            await writeFile(pidFile, String(proc.pid))
-          } catch {
-            // Non-fatal - process is running, PID file is for convenience
-          }
-
-          // Wait for Redis to be ready
-          const ready = await this.waitForReady(name, port, version)
-          if (settled) return
-
-          if (ready) {
-            // On Windows, Cygwin binaries may fork internally, making proc.pid stale.
-            // Find the actual PID by port and update the PID file (same pattern as QuestDB).
-            try {
-              const pids = await platformService.findProcessByPort(port)
-              if (pids.length > 0 && pids[0] !== proc.pid) {
-                logDebug(
-                  `Redis actual PID ${pids[0]} differs from spawn PID ${proc.pid}, updating PID file`,
-                )
-                await writeFile(pidFile, String(pids[0]))
-              }
-            } catch {
-              // Non-fatal - PID file already has proc.pid from earlier write
-            }
-
-            settled = true
-            resolve({
-              port,
-              connectionString: this.getConnectionString(container),
-            })
-          } else {
-            settled = true
-            const portError = await checkLogForPortError()
-
-            // Read log file content for better error diagnostics
-            let logContent = ''
-            try {
-              logContent = await readFile(logFile, 'utf-8')
-            } catch {
-              logContent = '(log file not found or empty)'
-            }
-
-            // Check for library loading errors first
-            const libError = detectLibraryError(
-              stderrOutput + logContent,
-              'Redis',
-            )
-            if (libError) {
-              reject(new Error(libError))
-              return
-            }
-
-            const errorDetails = [
-              portError || 'Redis failed to start within timeout.',
-              `Binary: ${redisServer}`,
-              `Config: ${configPath}`,
-              `Log file: ${logFile}`,
-              `Log content:\n${logContent || '(empty)'}`,
-              stderrOutput ? `Stderr:\n${stderrOutput}` : '',
-              stdoutOutput ? `Stdout:\n${stdoutOutput}` : '',
-            ]
-              .filter(Boolean)
-              .join('\n')
-
-            reject(new Error(errorDetails))
-          }
-        }, 500)
-      })
+      // Cygwin can fork internally. Record the listener after a successful bind.
+      try {
+        const [listenerPid] = await platformService.findProcessByPort(port)
+        if (listenerPid && listenerPid !== launchedPid) {
+          await writeFile(pidFile, String(listenerPid))
+        }
+      } catch {
+        // PID discovery is optional once startup succeeds.
+      }
+      return { port, connectionString: this.getConnectionString(container) }
     }
 
     // Unix: Redis with daemonize: yes handles its own forking
