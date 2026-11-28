@@ -734,11 +734,20 @@ export class MariaDBEngine extends BaseEngine {
       // A PID read from disk is only used to wait, never to signal a process.
       await this.runInstanceCheck(container, true)
     } catch (error) {
-      throw new StopRefusedError(refusal, { cause: error })
+      // MariaDB can close the SQL session with ER_SERVER_SHUTDOWN as it
+      // handles SHUTDOWN. Verify the exit below without sending another stop.
+      if (
+        !(error instanceof Error) ||
+        !/^ERROR 1053 \(08S01\)/m.test(error.message)
+      )
+        throw new StopRefusedError(refusal, { cause: error })
     }
     if (
       !(await pollUntilReady(
-        () => Promise.resolve(!platformService.isProcessRunning(pid)),
+        async () =>
+          !platformService.isProcessRunning(pid) &&
+          !existsSync(this.socketPath(name)) &&
+          !(await isTcpPortAccepting({ port, host: container.bindAddress })),
         { timeoutMs: 10_000 },
       ))
     ) {
