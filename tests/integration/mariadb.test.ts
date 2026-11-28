@@ -6,6 +6,10 @@
  */
 
 import { describe, it, before, after } from 'node:test'
+import { rejects } from 'node:assert/strict'
+import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { StopRefusedError } from '../../core/error-handler'
 import { join, dirname } from 'path'
 import { fileURLToPath } from 'url'
 
@@ -157,6 +161,102 @@ describe('MariaDB Integration Tests', () => {
 
     console.log('   ✓ Container started and ready')
   })
+
+  it(
+    'verifies process exit when MariaDB reports shutdown in progress',
+    { skip: process.platform === 'win32' },
+    async (t) => {
+      const config = await containerManager.getConfig(containerName)
+      assert(config !== null, 'Running container should have a config')
+      const engine = getEngine(ENGINE)
+      const client = await engine.getMariadbClientPath()
+      const dir = await mkdtemp(join(tmpdir(), 'maria-shutdown-'))
+      const wrapper = join(dir, 'client')
+      // Run the real identity-checked shutdown, then model the server's
+      // alternate response to the same command.
+      await writeFile(
+        wrapper,
+        [
+          '#!/usr/bin/env node',
+          "const { spawnSync } = require('node:child_process')",
+          `const client = ${JSON.stringify(client)}`,
+          "const run = spawnSync(client, process.argv.slice(2), { stdio: 'inherit' })",
+          'if (run.status !== 0) process.exit(run.status ?? 1)',
+          "console.error('ERROR 1053 (08S01) at line 1: Server shutdown in progress')",
+          'process.exit(1)',
+        ].join('\n'),
+        { mode: 0o700 },
+      )
+      const stub = t.mock.method(
+        engine,
+        'getMariadbClientPath',
+        async () => wrapper,
+      )
+      try {
+        await engine.stop(config!)
+      } finally {
+        stub.mock.restore()
+        await rm(dir, { recursive: true, force: true })
+      }
+      assert(!(await engine.status(config!)).running, 'Server must have exited')
+      await engine.start(config!)
+    },
+  )
+
+  it('preserves a running database when its PID file is missing', async () => {
+    const config = await containerManager.getConfig(containerName)
+    assert(config !== null, 'Running container should have a config')
+    const engine = getEngine(ENGINE)
+    const pidFile = paths.getContainerPidPath(containerName, { engine: ENGINE })
+    const saved = pidFile + '.test-copy'
+    await rename(pidFile, saved)
+    try {
+      await rejects(engine.stop(config!), StopRefusedError)
+      await rejects(
+        containerManager.delete(containerName, { force: true }),
+        StopRefusedError,
+      )
+      assert(
+        (await engine.status(config!)).running,
+        'The same database must still answer',
+      )
+    } finally {
+      await rename(saved, pidFile)
+    }
+  })
+
+  it(
+    'checks an unconfigured Unix socket during managed password bootstrap',
+    { skip: process.platform === 'win32' },
+    async () => {
+      const config = await containerManager.getConfig(containerName)
+      assert(config !== null, 'Bootstrap fixture should exist')
+      const { saveCredentials } = await import('../../core/credential-manager')
+      const { unlink } = await import('node:fs/promises')
+      const file = await saveCredentials(containerName, ENGINE, {
+        username: 'root',
+        password: 'pending-test-password',
+        engine: ENGINE,
+        container: containerName,
+        connectionString: getEngine(ENGINE).getConnectionString(config!),
+      })
+      try {
+        const engine = getEngine(ENGINE)
+        assert(
+          (await engine.status(config!)).running,
+          'The private socket should identify the unconfigured server',
+        )
+        await engine.stop(config!)
+        await engine.start(config!)
+        assert(
+          (await engine.status(config!)).running,
+          'The restarted fixture must be the same instance',
+        )
+      } finally {
+        await unlink(file)
+      }
+    },
+  )
 
   it('should apply a memory budget (boots clean, caches trimmed)', async () => {
     console.log(`\n🧠 Testing --memory-budget-mb...`)
@@ -716,42 +816,26 @@ describe('MariaDB Integration Tests', () => {
     console.log(`   ✓ Data persisted: ${rowCount} rows`)
   })
 
-  it('should handle port conflict gracefully', async () => {
-    console.log(`\n⚠️  Testing port conflict handling...`)
-
-    try {
-      // Try to create container on a port that's already in use
-      await containerManager.create(portConflictContainerName, {
-        engine: ENGINE,
-        version: DEFAULT_VERSION,
-        port: testPorts[2], // This port is in use by renamed container
-        database: 'conflictdb',
-      })
-
-      const engine = getEngine(ENGINE)
-      await engine.initDataDir(portConflictContainerName, DEFAULT_VERSION, {
-        superuser: 'root',
-      })
-
-      const config = await containerManager.getConfig(portConflictContainerName)
-      assert(config !== null, 'Container should be created')
-      assertEqual(
-        config?.port,
-        testPorts[2],
-        'Port should be set to conflicting port initially',
-      )
-
-      console.log(
-        '   ✓ Container created with conflicting port (would auto-reassign on start)',
-      )
-    } finally {
-      // Always clean up this test container, even if the test fails
-      await containerManager
-        .delete(portConflictContainerName, { force: true })
-        .catch(() => {
-          // Ignore errors during cleanup (container may not exist if creation failed)
-        })
-    }
+  it('refuses a conflicting start or stop and preserves the listening database', async () => {
+    await containerManager.create(portConflictContainerName, {
+      engine: ENGINE,
+      version: DEFAULT_VERSION,
+      port: testPorts[2],
+      database: 'conflictdb',
+    })
+    const engine = getEngine(ENGINE)
+    await engine.initDataDir(portConflictContainerName, DEFAULT_VERSION, {
+      superuser: 'root',
+    })
+    const config = await containerManager.getConfig(portConflictContainerName)
+    assert(config !== null, 'Conflicting container should exist')
+    await rejects(engine.start(config!), /already in use/)
+    await rejects(engine.stop(config!), StopRefusedError)
+    assertEqual(
+      await getRowCount(ENGINE, testPorts[2], DATABASE, 'test_user'),
+      EXPECTED_ROW_COUNT - 1,
+      'The original server should still serve its data',
+    )
   })
 
   it('should show warning when starting already running container', async () => {
@@ -798,6 +882,7 @@ describe('MariaDB Integration Tests', () => {
     // Wait for the container to be fully stopped
     const stopped = await waitForStopped(renamedContainerName, ENGINE)
     assert(stopped, 'Container should be fully stopped')
+    await containerManager.delete(portConflictContainerName, { force: true })
 
     const running = await processManager.isRunning(renamedContainerName, {
       engine: ENGINE,

@@ -1,3 +1,4 @@
+import { StopRefusedError } from './error-handler'
 import { readdir, readFile, readlink, realpath, stat } from 'fs/promises'
 import { execFile } from 'child_process'
 import { promisify } from 'util'
@@ -583,7 +584,7 @@ export type ShutdownSaveResult =
  * the server running. Callers must not treat the container as stopped or
  * delete its data on the strength of this stop.
  */
-export class KvStopRefusedError extends Error {
+export class KvStopRefusedError extends StopRefusedError {
   constructor(message: string) {
     super(message)
     this.name = 'KvStopRefusedError'

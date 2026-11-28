@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.78.6] - 2026-11-28
+
+### Security
+
+- Select MariaDB 11.8.10 or 12.3.4 by exact version on all five supported platforms, or Redis 7.2.17 on Linux and macOS. The MariaDB 11.8 and 12.3 aliases still select 11.8.9 and 12.3.3. Redis 7.2 stays on 7.2.15, including on Windows.
+
+### Fixed
+
+- MariaDB verifies the server's data directory and port before reporting startup or requesting shutdown. An unverified stop preserves the process and its files and reports what to check.
+
 ## [0.78.5] - 2026-11-28
 
 ### Fixed

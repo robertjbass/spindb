@@ -25,6 +25,7 @@ import { platformService } from '../../core/platform-service'
 import { startWithRetry } from '../../core/start-with-retry'
 import { TransactionManager } from '../../core/transaction-manager'
 import {
+  StopRefusedError,
   isValidDatabaseName,
   exitWithError,
   logWarning,
@@ -46,7 +47,6 @@ import {
 } from '../../engines/ferretdb/version-maps'
 import type { BaseEngine } from '../../engines/base-engine'
 import { getEngineMetadata } from '../helpers'
-import { KvStopRefusedError } from '../../core/kv-shutdown'
 
 async function ensureFileBasedBinaries(
   dbEngine: BaseEngine,
@@ -979,7 +979,7 @@ export const createCommand = new Command('create')
               } catch (error) {
                 // A stop that refused to risk the data left the server
                 // running: never delete its directory underneath it.
-                if (error instanceof KvStopRefusedError) throw error
+                if (error instanceof StopRefusedError) throw error
                 // Ignore other stop errors - container may already be stopped
               }
             }
@@ -1144,7 +1144,7 @@ export const createCommand = new Command('create')
                 } catch (error) {
                   // A refused stop left the server running: the delete
                   // rollback below must not remove its directory.
-                  if (error instanceof KvStopRefusedError) {
+                  if (error instanceof StopRefusedError) {
                     stopRefused = true
                     // logWarning writes to stderr, so --json stdout stays valid.
                     logWarning(error.message)
