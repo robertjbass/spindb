@@ -7,7 +7,7 @@ import { promptContainerSelect } from '../ui/prompts'
 import { createSpinner } from '../ui/spinner'
 import { uiSuccess, uiError, uiWarning } from '../ui/theme'
 import { Engine, isRemoteContainer } from '../../types'
-import { KvStopRefusedError } from '../../core/kv-shutdown'
+import { StopRefusedError } from '../../core/error-handler'
 
 export const stopCommand = new Command('stop')
   .description('Stop a container')
@@ -93,7 +93,7 @@ export const stopCommand = new Command('stop')
               try {
                 await engine.stop(container)
               } catch (error) {
-                if (!(error instanceof KvStopRefusedError)) throw error
+                if (!(error instanceof StopRefusedError)) throw error
                 // Left running on purpose: report it and stop the rest.
                 spinner?.fail(`Failed to stop "${container.name}"`)
                 if (!options.json) console.log(chalk.gray(`  ${error.message}`))
@@ -194,7 +194,7 @@ export const stopCommand = new Command('stop')
         const running = await processManager.isRunning(containerName, {
           engine: config.engine,
         })
-        if (!running) {
+        if (!running && config.engine !== Engine.MariaDB) {
           if (options.json) {
             console.log(
               JSON.stringify({

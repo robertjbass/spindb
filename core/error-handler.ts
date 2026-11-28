@@ -123,6 +123,9 @@ export class SpinDBError extends Error {
   }
 }
 
+/** A refused stop must preserve the process and its data directory. */
+export class StopRefusedError extends Error {}
+
 /**
  * Error thrown when a required CLI tool is missing (e.g., psql, pg_dump, mysql).
  * Used to trigger installation prompts in the interactive menu.

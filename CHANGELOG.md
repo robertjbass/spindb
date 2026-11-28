@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.78.6] - 2026-11-28
+
+### Fixed
+
+- MariaDB verifies the server's data directory and port before reporting startup or requesting shutdown. An unverified stop preserves the process and its files and reports what to check.
+
 ## [0.78.5] - 2026-11-28
 
 ### Fixed
