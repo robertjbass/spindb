@@ -40,7 +40,7 @@ const ENGINE = Engine.Redis
 const DATABASE = '0' // Redis uses numbered databases 0-15
 const SEED_FILE = join(__dirname, '../fixtures/redis/seeds/sample-db.redis')
 const EXPECTED_KEY_COUNT = 6 // 5 user keys + 1 user:count key
-const TEST_VERSION = '8' // Major version - will be resolved to full version via version map
+const TEST_VERSION = process.env.SPINDB_TEST_REDIS_VERSION || '8'
 
 describe('Redis Integration Tests', () => {
   let testPorts: number[]
@@ -244,23 +244,27 @@ describe('Redis Integration Tests', () => {
       format: 'rdb',
     })
 
-    const { stdout } = await promisify(execFile)(process.execPath, [
-      '--import',
-      'tsx',
-      join(__dirname, '../../cli/bin.ts'),
-      'create',
-      clonedContainerName,
-      '--engine',
-      ENGINE,
-      '--db-version',
-      TEST_VERSION,
-      '--port',
-      String(testPorts[1]),
-      '--strict-port',
-      '--from',
-      backupPath,
-      '--json',
-    ])
+    const { stdout } = await promisify(execFile)(
+      process.execPath,
+      [
+        '--import',
+        'tsx',
+        join(__dirname, '../../cli/bin.ts'),
+        'create',
+        clonedContainerName,
+        '--engine',
+        ENGINE,
+        '--db-version',
+        TEST_VERSION,
+        '--port',
+        String(testPorts[1]),
+        '--strict-port',
+        '--from',
+        backupPath,
+        '--json',
+      ],
+      { timeout: 120_000 },
+    )
     assertEqual(
       JSON.parse(stdout).restoreStatus,
       'completed',
@@ -617,14 +621,18 @@ describe('Redis Integration Tests', () => {
         'Port should be set to conflicting port initially',
       )
 
-      const { stdout } = await promisify(execFile)(process.execPath, [
-        '--import',
-        'tsx',
-        join(__dirname, '../../cli/bin.ts'),
-        'start',
-        portConflictContainerName,
-        '--json',
-      ])
+      const { stdout } = await promisify(execFile)(
+        process.execPath,
+        [
+          '--import',
+          'tsx',
+          join(__dirname, '../../cli/bin.ts'),
+          'start',
+          portConflictContainerName,
+          '--json',
+        ],
+        { timeout: 120_000 },
+      )
       const started = JSON.parse(stdout)
       assert(
         started.port !== testPorts[2],
@@ -639,6 +647,11 @@ describe('Redis Integration Tests', () => {
       )
       assert(restartedConfig !== null, 'Started container should exist')
       await engine.stop(restartedConfig!)
+      assertEqual(
+        await getKeyCount(testPorts[2], DATABASE, 'user:*'),
+        EXPECTED_KEY_COUNT - 1,
+        'Stopping the retried database must leave the original database serving its keys',
+      )
     } finally {
       // Always clean up this test container, even if the test fails
       await containerManager
