@@ -9,6 +9,8 @@
  */
 
 import { describe, it, before, after } from 'node:test'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { join, dirname } from 'path'
 import { fileURLToPath } from 'url'
 
@@ -228,16 +230,7 @@ describe('Redis Integration Tests', () => {
       `\n📋 Creating container "${clonedContainerName}" via backup/restore...`,
     )
 
-    // Create and initialize cloned container
-    await containerManager.create(clonedContainerName, {
-      engine: ENGINE,
-      version: TEST_VERSION,
-      port: testPorts[1],
-      database: DATABASE,
-    })
-
     const engine = getEngine(ENGINE)
-    await engine.initDataDir(clonedContainerName, TEST_VERSION, {})
 
     // Create backup from source
     const { tmpdir } = await import('os')
@@ -251,27 +244,28 @@ describe('Redis Integration Tests', () => {
       format: 'rdb',
     })
 
-    // Stop source for restore (restore needs container stopped)
-    await engine.stop(sourceConfig!)
-    await containerManager.updateConfig(containerName, { status: 'stopped' })
-
-    // Wait for the container to be fully stopped
-    const stopped = await waitForStopped(containerName, ENGINE)
-    assert(stopped, 'Source container should be fully stopped before restore')
-
-    // Restore to cloned container
-    const clonedConfig = await containerManager.getConfig(clonedContainerName)
-    assert(clonedConfig !== null, 'Cloned container config should exist')
-
-    await engine.restore(clonedConfig!, backupPath, {
-      database: DATABASE,
-    })
-
-    // Start cloned container
-    await engine.start(clonedConfig!)
-    await containerManager.updateConfig(clonedContainerName, {
-      status: 'running',
-    })
+    const { stdout } = await promisify(execFile)(process.execPath, [
+      '--import',
+      'tsx',
+      join(__dirname, '../../cli/bin.ts'),
+      'create',
+      clonedContainerName,
+      '--engine',
+      ENGINE,
+      '--db-version',
+      TEST_VERSION,
+      '--port',
+      String(testPorts[1]),
+      '--strict-port',
+      '--from',
+      backupPath,
+      '--json',
+    ])
+    assertEqual(
+      JSON.parse(stdout).restoreStatus,
+      'completed',
+      'RDB import should complete',
+    )
 
     // Wait for ready
     const ready = await waitForReady(ENGINE, testPorts[1])
@@ -280,14 +274,6 @@ describe('Redis Integration Tests', () => {
     // Clean up backup file
     const { rm } = await import('fs/promises')
     await rm(backupPath, { force: true })
-
-    // Restart source container
-    await engine.start(sourceConfig!)
-    await containerManager.updateConfig(containerName, { status: 'running' })
-
-    // Wait for source container to be ready
-    const sourceReady = await waitForReady(ENGINE, testPorts[0])
-    assert(sourceReady, 'Source Redis should be ready after restart')
 
     console.log('   ✓ Container cloned via backup/restore')
   })
@@ -631,9 +617,28 @@ describe('Redis Integration Tests', () => {
         'Port should be set to conflicting port initially',
       )
 
-      console.log(
-        '   ✓ Container created with conflicting port (would auto-reassign on start)',
+      const { stdout } = await promisify(execFile)(process.execPath, [
+        '--import',
+        'tsx',
+        join(__dirname, '../../cli/bin.ts'),
+        'start',
+        portConflictContainerName,
+        '--json',
+      ])
+      const started = JSON.parse(stdout)
+      assert(
+        started.port !== testPorts[2],
+        'Redis should retry on a different port',
       )
+      assert(
+        await waitForReady(ENGINE, started.port),
+        'Redis should listen on its reported port',
+      )
+      const restartedConfig = await containerManager.getConfig(
+        portConflictContainerName,
+      )
+      assert(restartedConfig !== null, 'Started container should exist')
+      await engine.stop(restartedConfig!)
     } finally {
       // Always clean up this test container, even if the test fails
       await containerManager

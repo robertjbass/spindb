@@ -49,6 +49,28 @@ export async function getLogFileSize(logFile: string): Promise<number> {
   }
 }
 
+/** Read only the tail written since this launch, or the new file after truncation. */
+export async function readLogTailSince(
+  logFile: string,
+  fromOffset: number,
+): Promise<string> {
+  const handle = await open(logFile, 'r')
+  try {
+    const { size } = await handle.stat()
+    const start = Math.max(
+      fromOffset <= size ? fromOffset : 0,
+      size - LOG_TAIL_BYTES,
+    )
+    const length = size - start
+    if (length === 0) return ''
+    const buffer = Buffer.alloc(length)
+    const { bytesRead } = await handle.read(buffer, 0, length, start)
+    return buffer.toString('utf8', 0, bytesRead)
+  } finally {
+    await handle.close()
+  }
+}
+
 /**
  * Best-effort: read the log written since `fromOffset` (bounded to the last
  * LOG_TAIL_BYTES) and return the latest FATAL/PANIC entry. Falls back to the
@@ -59,24 +81,11 @@ export async function readPostgresStartFailure(
   fromOffset = 0,
 ): Promise<string | null> {
   try {
-    const { size } = await stat(logFile)
-    const readTail = async (from: number): Promise<string> => {
-      const begin = Math.max(from, size - LOG_TAIL_BYTES, 0)
-      const length = size - begin
-      if (length <= 0) return ''
-      const handle = await open(logFile, 'r')
-      try {
-        const buffer = Buffer.alloc(length)
-        await handle.read(buffer, 0, length, begin)
-        return buffer.toString('utf8')
-      } finally {
-        await handle.close()
-      }
-    }
+    const size = await getLogFileSize(logFile)
     const offset = fromOffset <= size ? fromOffset : 0
-    const fresh = extractPostgresFatal(await readTail(offset))
+    const fresh = extractPostgresFatal(await readLogTailSince(logFile, offset))
     if (fresh || offset === 0) return fresh
-    return extractPostgresFatal(await readTail(0))
+    return extractPostgresFatal(await readLogTailSince(logFile, 0))
   } catch {
     return null
   }
