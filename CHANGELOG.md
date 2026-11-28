@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.78.4] - 2026-11-28
+
+### Security
+
+- MySQL 8.4.13.1 and 9.7.4.1 are available by exact version on Linux x64 and ARM64, Apple Silicon, and Windows x64. The existing 8.4 and 9.7 aliases keep resolving to 8.4.11 and 9.7.2, including on Intel Macs.
+
 ## [0.78.3] - 2026-11-24
 
 ### Security
