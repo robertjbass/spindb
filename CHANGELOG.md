@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.78.7] - 2026-11-28
+
+### Security
+
+- Select Valkey 9.0.8 by exact version on all five supported platforms. Historical 9 and 9.0 aliases retain Valkey 9.0.5.
+
 ## [0.78.6] - 2026-11-28
 
 ### Security
