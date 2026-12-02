@@ -1256,7 +1256,7 @@ jobs:
           ls -la ~/.spindb/bin/ 2>/dev/null | grep -i cockroach || echo "No CockroachDB binaries found"
           echo ""
           echo "=== CockroachDB log files ==="
-          find ~/.spindb/containers/cockroachdb -name "*.log" -exec echo "--- {} ---" \; -exec cat {} \; 2>/dev/null || echo "No log files found"
+          find ~/.spindb/containers/cockroachdb -maxdepth 2 -name "cockroach*.log" -exec echo "--- {} ---" \; -exec tail -n 60 {} \; 2>/dev/null || echo "No log files found"
 
       - name: Show CockroachDB logs on failure (Windows)
         if: failure() && runner.os == 'Windows'
@@ -1269,9 +1269,9 @@ jobs:
           Get-ChildItem -Path "$env:USERPROFILE\.spindb\bin" -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'cockroach' } | Format-Table -AutoSize
           Write-Host ""
           Write-Host "=== CockroachDB log files ==="
-          Get-ChildItem -Path "$env:USERPROFILE\.spindb\containers\cockroachdb" -Filter "*.log" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+          Get-ChildItem -Path "$env:USERPROFILE\.spindb\containers\cockroachdb" -Filter "cockroach*.log" -File -Depth 1 -ErrorAction SilentlyContinue | ForEach-Object {
             Write-Host "--- $($_.FullName) ---"
-            Get-Content $_.FullName -ErrorAction SilentlyContinue
+            Get-Content $_.FullName -Tail 60 -ErrorAction SilentlyContinue
           }
 
   # ============================================

@@ -6,6 +6,10 @@
 
 - Select standalone DocumentDB 1.2.0 by exact version on Linux x64 and ARM64. The existing major 1 alias continues to select 1.0.0.
 
+### Fixed
+
+- Windows CockroachDB startup uses the server-written PID file and reports early exits with a startup log.
+
 ## [0.78.7] - 2026-11-28
 
 ### Security
