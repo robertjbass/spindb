@@ -14,8 +14,9 @@
  */
 
 import { spawn, type SpawnOptions } from 'child_process'
+import { once } from 'node:events'
 import { existsSync } from 'fs'
-import { mkdir, writeFile, readFile, unlink } from 'fs/promises'
+import { mkdir, open, writeFile, readFile, unlink } from 'fs/promises'
 import { join } from 'path'
 import { BaseEngine, type ListDatabasesOptions } from '../base-engine'
 import { paths } from '../../config/paths'
@@ -371,91 +372,82 @@ export class CockroachDBEngine extends BaseEngine {
     // On Windows, don't use --background - Windows doesn't have the same fork model
     // and CockroachDB's background mode can fail silently. Instead, we detach manually.
     const isWindows = process.platform === 'win32'
-    if (!isWindows) {
-      args.push('--background')
+    if (isWindows) {
+      // A file descriptor captures early failures without attaching a Node pipe
+      // to the detached server. CockroachDB owns the --pid-file on both platforms.
+      const startupLog = join(containerDir, 'cockroach-startup.log')
+      const log = await open(startupLog, 'a', 0o600)
+      let proc: ReturnType<typeof spawn>
+      try {
+        proc = spawn(cockroachBinary, args, {
+          detached: true,
+          windowsHide: true,
+          cwd: containerDir,
+          stdio: ['ignore', log.fd, log.fd],
+        })
+        await once(proc, 'spawn')
+      } finally {
+        await log.close()
+      }
+      proc.unref()
+      function checkServer() {
+        if (proc.exitCode !== null || proc.signalCode !== null) {
+          throw new Error(
+            `CockroachDB exited during startup (${proc.exitCode ?? proc.signalCode}). Check ${startupLog}`,
+          )
+        }
+      }
+      const ready = await this.waitForReady(
+        name,
+        port,
+        cockroachBinary,
+        120000,
+        checkServer,
+      )
+      checkServer()
+      if (!ready) {
+        proc.kill()
+        throw new Error(
+          `CockroachDB failed to start within timeout. Check ${startupLog}`,
+        )
+      }
+      return { port, connectionString: this.getConnectionString(container) }
     }
 
-    // IMPORTANT: Use 'ignore' for all stdio on all platforms.
-    // Using 'pipe' keeps file descriptors open which prevents proc.unref() from
-    // allowing Node.js to exit, causing spawn timeouts even when the process starts successfully.
-    const proc = spawn(cockroachBinary!, args, {
+    args.push('--background')
+    const proc = spawn(cockroachBinary, args, {
       stdio: ['ignore', 'ignore', 'ignore'],
       detached: true,
-      // On Windows, set cwd to container directory to ensure proper file handle behavior
-      cwd: isWindows ? containerDir : undefined,
-      // On Windows, hide the console window to prevent it from blocking
-      windowsHide: true,
+    })
+    const spawnTimeout = 30000 // 30 seconds to spawn
+    await new Promise<void>((resolve, reject) => {
+      const timeoutId = setTimeout(() => {
+        reject(
+          new Error(
+            `CockroachDB process failed to spawn within ${spawnTimeout}ms`,
+          ),
+        )
+      }, spawnTimeout)
+
+      proc.on('error', (err) => {
+        clearTimeout(timeoutId)
+        logDebug(`CockroachDB spawn error: ${err}`)
+        reject(err)
+      })
+      proc.on('spawn', () => {
+        clearTimeout(timeoutId)
+        logDebug(`CockroachDB process spawned (pid: ${proc.pid})`)
+        proc.unref()
+        setTimeout(resolve, 500)
+      })
     })
 
-    // On Windows without --background, write PID file ourselves
-    // (On Unix, --background makes CockroachDB write the daemon PID)
-    if (isWindows && proc.pid) {
-      try {
-        await writeFile(pidFile, proc.pid.toString(), 'utf-8')
-        logDebug(`Wrote PID file: ${pidFile} (pid: ${proc.pid})`)
-      } catch (err) {
-        // PID file write failed - kill the process and fail fast
-        // Without the PID file, we can't stop the container later
-        const errMsg = `Failed to write PID file: ${err instanceof Error ? err.message : String(err)}`
-        logDebug(errMsg)
-        try {
-          process.kill(proc.pid, 'SIGTERM')
-        } catch {
-          // Process may have already exited
-        }
-        throw new Error(errMsg)
-      }
-    }
-
-    // Wait for the process to spawn
-    // On Windows, the 'spawn' event doesn't fire reliably with detached processes,
-    // so we use a simple delay and let waitForReady() handle detection.
-    // On Unix with --background, we wait for the spawn event.
-    if (isWindows) {
-      // Add error handler to catch spawn failures on Windows
-      await new Promise<void>((resolve, reject) => {
-        proc.on('error', (err) => {
-          logDebug(`CockroachDB spawn error on Windows: ${err}`)
-          reject(err)
-        })
-        proc.unref()
-        logDebug(
-          `Windows: waiting fixed delay for CockroachDB to start (pid: ${proc.pid})`,
-        )
-        setTimeout(resolve, 3000)
-      })
-    } else {
-      const spawnTimeout = 30000 // 30 seconds to spawn
-      await new Promise<void>((resolve, reject) => {
-        const timeoutId = setTimeout(() => {
-          reject(
-            new Error(
-              `CockroachDB process failed to spawn within ${spawnTimeout}ms`,
-            ),
-          )
-        }, spawnTimeout)
-
-        proc.on('error', (err) => {
-          clearTimeout(timeoutId)
-          logDebug(`CockroachDB spawn error: ${err}`)
-          reject(err)
-        })
-        proc.on('spawn', () => {
-          clearTimeout(timeoutId)
-          logDebug(`CockroachDB process spawned (pid: ${proc.pid})`)
-          proc.unref()
-          setTimeout(resolve, 500)
-        })
-      })
-    }
-
     // Wait for server to be ready
-    // Windows needs a longer timeout since CockroachDB initialization takes more time
-    const timeout = isWindows ? 120000 : 60000
+    const timeout = 60000
     logDebug(
       `Waiting for CockroachDB server to be ready on port ${port}... (timeout: ${timeout}ms)`,
     )
-    const ready = await this.waitForReady(name, port, version, timeout)
+    const ready = await this.waitForReady(name, port, cockroachBinary, timeout)
     logDebug(`waitForReady returned: ${ready}`)
 
     if (!ready) {
@@ -488,30 +480,16 @@ export class CockroachDBEngine extends BaseEngine {
   private async waitForReady(
     containerName: string,
     port: number,
-    version: string,
-    timeoutMs = 60000,
+    cockroach: string,
+    timeoutMs: number,
+    checkServer?: () => void,
   ): Promise<boolean> {
-    logDebug(`waitForReady called for port ${port}, version ${version}`)
     const startTime = Date.now()
     const checkInterval = 500
-
-    let cockroach: string
-    try {
-      logDebug('Getting cockroach binary path...')
-      cockroach = await this.getCockroachPath(version)
-      logDebug(`Got cockroach binary path: ${cockroach}`)
-    } catch (err) {
-      const errorMessage = err instanceof Error ? err.message : String(err)
-      logDebug(`Error getting cockroach binary path: ${errorMessage}`)
-      logWarning(
-        `CockroachDB binary not found, cannot verify server is ready: ${errorMessage}`,
-      )
-      return false
-    }
-
     logDebug(`Starting connection loop, timeout: ${timeoutMs}ms`)
     let attempt = 0
     while (Date.now() - startTime < timeoutMs) {
+      checkServer?.()
       attempt++
       logDebug(`Connection attempt ${attempt}...`)
       try {
@@ -522,7 +500,8 @@ export class CockroachDBEngine extends BaseEngine {
         args.push('--execute', 'SELECT 1')
         await new Promise<void>((resolve, reject) => {
           const proc = spawn(cockroach, args, {
-            stdio: ['ignore', 'pipe', 'pipe'],
+            stdio: 'ignore',
+            timeout: Math.max(1, timeoutMs - (Date.now() - startTime)),
           })
           proc.on('close', (code) => {
             logDebug(`Client process closed with code ${code}`)
