@@ -1,4 +1,4 @@
-import { isTcpPortAccepting } from './readiness-poll'
+import { isTcpPortAccepting, removeStaleUnixSocket } from './readiness-poll'
 import { existsSync } from 'fs'
 import { isAbsolute, join, relative, sep } from 'path'
 import {
@@ -462,13 +462,19 @@ export class ContainerManager {
     }
 
     // A missing PID file cannot establish that a MariaDB data directory is
-    // idle. Keep the directory if the engine cannot prove a safe stop.
+    // idle. Keep the directory if the engine cannot prove a safe stop. A
+    // socket left by a dead server that refuses connections is stale.
+    const mariadbSocket = join(
+      paths.getContainerPath(name, { engine }),
+      'mysql.sock',
+    )
+    if (engine === Engine.MariaDB && !isWindows()) {
+      await removeStaleUnixSocket({ path: mariadbSocket, pidAlive: running })
+    }
     if (
       engine === Engine.MariaDB &&
       (running ||
-        existsSync(
-          join(paths.getContainerPath(name, { engine }), 'mysql.sock'),
-        ) ||
+        existsSync(mariadbSocket) ||
         (await isTcpPortAccepting({
           port: config.port,
           host: config.bindAddress,

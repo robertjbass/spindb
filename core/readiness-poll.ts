@@ -7,6 +7,8 @@
  * while a slow one is polled no more often than every `maxDelayMs`.
  */
 
+import { existsSync } from 'fs'
+import { rm } from 'fs/promises'
 import net from 'net'
 import { setTimeout as delay } from 'timers/promises'
 
@@ -77,4 +79,65 @@ export function isTcpPortAccepting(options: {
     socket.once('error', () => finish(false))
     socket.once('timeout', () => finish(false))
   })
+}
+
+export type UnixSocketProbe = 'accepting' | 'refused' | 'missing' | 'unknown'
+
+/**
+ * Connect to a Unix socket file. `refused` (ECONNREFUSED) means the file
+ * exists with no listener behind it; `unknown` covers timeouts and other
+ * errors, which prove nothing about a listener.
+ */
+export function probeUnixSocket(options: {
+  path: string
+  timeoutMs?: number
+}): Promise<UnixSocketProbe> {
+  const { path, timeoutMs = 1000 } = options
+  return new Promise((resolve) => {
+    const socket = net.connect({ path })
+    const finish = (result: UnixSocketProbe) => {
+      socket.destroy()
+      resolve(result)
+    }
+    socket.setTimeout(timeoutMs)
+    socket.once('connect', () => finish('accepting'))
+    socket.once('timeout', () => finish('unknown'))
+    socket.once('error', (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ECONNREFUSED') finish('refused')
+      else if (error.code === 'ENOENT') finish('missing')
+      else finish('unknown')
+    })
+  })
+}
+
+/**
+ * A socket file is stale, and safe to unlink, only when the server process
+ * recorded for it is not alive and nothing answers on the socket. This is the
+ * same rule a MySQL-family server applies to a leftover socket at startup.
+ */
+export function isStaleUnixSocket(options: {
+  pidAlive: boolean
+  probe: UnixSocketProbe
+}): boolean {
+  return (
+    !options.pidAlive &&
+    (options.probe === 'refused' || options.probe === 'missing')
+  )
+}
+
+/**
+ * Unlink a socket file left behind by a server that exited without cleaning
+ * up (a crash, SIGKILL or an aborted startup). Returns true when the file was
+ * stale and is now gone; leaves it in place otherwise.
+ */
+export async function removeStaleUnixSocket(options: {
+  path: string
+  pidAlive: boolean
+}): Promise<boolean> {
+  const { path, pidAlive } = options
+  if (pidAlive || !existsSync(path)) return false
+  const probe = await probeUnixSocket({ path })
+  if (!isStaleUnixSocket({ pidAlive, probe })) return false
+  await rm(path, { force: true })
+  return true
 }

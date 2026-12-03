@@ -1,6 +1,18 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { pollUntilReady } from '../../core/readiness-poll'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { existsSync } from 'node:fs'
+import { mkdtemp, rm } from 'node:fs/promises'
+import net from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  isStaleUnixSocket,
+  pollUntilReady,
+  probeUnixSocket,
+  removeStaleUnixSocket,
+} from '../../core/readiness-poll'
 
 function fakeClock() {
   let time = 0
@@ -79,3 +91,76 @@ describe('pollUntilReady', () => {
     assert.equal(checks, 2)
   })
 })
+
+describe('isStaleUnixSocket', () => {
+  it('is stale only with no live PID and a refused or missing socket', () => {
+    assert.equal(isStaleUnixSocket({ pidAlive: false, probe: 'refused' }), true)
+    assert.equal(isStaleUnixSocket({ pidAlive: false, probe: 'missing' }), true)
+    assert.equal(
+      isStaleUnixSocket({ pidAlive: false, probe: 'accepting' }),
+      false,
+    )
+    assert.equal(
+      isStaleUnixSocket({ pidAlive: false, probe: 'unknown' }),
+      false,
+    )
+    assert.equal(isStaleUnixSocket({ pidAlive: true, probe: 'refused' }), false)
+  })
+})
+
+describe(
+  'removeStaleUnixSocket',
+  { skip: process.platform === 'win32' },
+  () => {
+    // A server killed with SIGKILL never unlinks its socket file.
+    async function leaveDeadSocket(path: string): Promise<void> {
+      const child = spawn(
+        process.execPath,
+        [
+          '-e',
+          `require('net').createServer().listen(${JSON.stringify(path)}, () => process.kill(process.pid, 'SIGKILL'))`,
+        ],
+        { stdio: 'ignore' },
+      )
+      await once(child, 'exit')
+    }
+
+    it('unlinks a socket left by a dead server and keeps a live one', async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'spindb-sock-'))
+      try {
+        const dead = join(dir, 'dead.sock')
+        await leaveDeadSocket(dead)
+        assert.equal(existsSync(dead), true)
+        assert.equal(await probeUnixSocket({ path: dead }), 'refused')
+        assert.equal(
+          await removeStaleUnixSocket({ path: dead, pidAlive: true }),
+          false,
+        )
+        assert.equal(existsSync(dead), true)
+        assert.equal(
+          await removeStaleUnixSocket({ path: dead, pidAlive: false }),
+          true,
+        )
+        assert.equal(existsSync(dead), false)
+        assert.equal(await probeUnixSocket({ path: dead }), 'missing')
+
+        const live = join(dir, 'live.sock')
+        const server = net.createServer((socket) => socket.end())
+        server.listen(live)
+        await once(server, 'listening')
+        try {
+          assert.equal(await probeUnixSocket({ path: live }), 'accepting')
+          assert.equal(
+            await removeStaleUnixSocket({ path: live, pidAlive: false }),
+            false,
+          )
+          assert.equal(existsSync(live), true)
+        } finally {
+          server.close()
+        }
+      } finally {
+        await rm(dir, { recursive: true, force: true })
+      }
+    })
+  },
+)
