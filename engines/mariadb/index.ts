@@ -59,7 +59,11 @@ import {
 import { parseTSVToQueryResult } from '../../core/query-parser'
 import { getLibraryEnv, detectLibraryError } from '../../core/library-env'
 import { assertDataDirVersionMatches } from '../../core/mysql-family-datadir-version'
-import { isTcpPortAccepting, pollUntilReady } from '../../core/readiness-poll'
+import {
+  isTcpPortAccepting,
+  pollUntilReady,
+  removeStaleUnixSocket,
+} from '../../core/readiness-poll'
 
 const ENGINE = 'mariadb'
 const engineDef = getEngineDefaults(ENGINE)
@@ -466,6 +470,7 @@ export class MariaDBEngine extends BaseEngine {
   ): Promise<{ port: number; connectionString: string }> {
     const { name, port, version } = container
 
+    await this.removeStaleSocket(name)
     const socketPresent = !isWindows() && existsSync(this.socketPath(name))
     if (socketPresent || (await this.livePid(name))) {
       if (!(await this.matchesInstance(container))) {
@@ -633,6 +638,21 @@ export class MariaDBEngine extends BaseEngine {
     return join(paths.getContainerPath(name, { engine: ENGINE }), 'mysql.sock')
   }
 
+  // A server that aborted during startup (for example on missing privilege
+  // tables) or was killed leaves mysql.sock behind. With no live PID and the
+  // socket refusing connections, nothing can be identified or lost, so the
+  // file is unlinked as mariadbd itself would. A live PID or an answering
+  // socket still requires a confirmed identity.
+  private async removeStaleSocket(name: string): Promise<void> {
+    if (isWindows()) return
+    const path = this.socketPath(name)
+    const removed = await removeStaleUnixSocket({
+      path,
+      pidAlive: (await this.livePid(name)) !== null,
+    })
+    if (removed) logDebug(`Removed stale MariaDB socket ${path}`)
+  }
+
   private async livePid(name: string): Promise<number | null> {
     const pidFile = paths.getContainerPidPath(name, { engine: ENGINE })
     try {
@@ -720,6 +740,7 @@ export class MariaDBEngine extends BaseEngine {
 
   async stop(container: ContainerConfig): Promise<void> {
     const { name, port } = container
+    await this.removeStaleSocket(name)
     const pid = await this.livePid(name)
     if (
       !pid &&
