@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.78.9] - 2026-12-03
+
+### Fixed
+
+- MariaDB start, stop and delete remove a `mysql.sock` left by a server that is no longer running (an aborted startup or a killed process) when no instance PID is alive and the socket refuses connections, as mariadbd itself does. Previously the leftover socket blocked every later start, stop and delete with an identity refusal. A live PID or a socket that accepts connections still requires a confirmed instance identity.
+
 ## [0.78.8] - 2026-12-02
 
 ### Added

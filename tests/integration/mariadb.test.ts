@@ -9,6 +9,9 @@ import { describe, it, before, after } from 'node:test'
 import { rejects } from 'node:assert/strict'
 import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { existsSync } from 'node:fs'
 import { StopRefusedError } from '../../core/error-handler'
 import { join, dirname } from 'path'
 import { fileURLToPath } from 'url'
@@ -891,6 +894,45 @@ describe('MariaDB Integration Tests', () => {
 
     console.log('   ✓ Container is already stopped (would show warning in CLI)')
   })
+
+  it(
+    'clears a socket left by a dead server before stop and start',
+    { skip: process.platform === 'win32' },
+    async () => {
+      const config = await containerManager.getConfig(renamedContainerName)
+      assert(config !== null, 'Container config should exist')
+      const engine = getEngine(ENGINE)
+      const socket = join(
+        paths.getContainerPath(renamedContainerName, { engine: ENGINE }),
+        'mysql.sock',
+      )
+      // An aborted or killed mariadbd leaves its socket file behind.
+      async function leaveDeadSocket(): Promise<void> {
+        const child = spawn(
+          process.execPath,
+          [
+            '-e',
+            `require('net').createServer().listen(${JSON.stringify(socket)}, () => process.kill(process.pid, 'SIGKILL'))`,
+          ],
+          { stdio: 'ignore' },
+        )
+        await once(child, 'exit')
+        assert(existsSync(socket), 'The dead server should leave its socket')
+      }
+
+      await leaveDeadSocket()
+      await engine.stop(config!)
+      assert(!existsSync(socket), 'Stop should remove the stale socket')
+
+      await leaveDeadSocket()
+      await engine.start(config!)
+      assert(
+        (await engine.status(config!)).running,
+        'Start should replace the stale socket with a running server',
+      )
+      await engine.stop(config!)
+    },
+  )
 
   it('should delete container with --force', async () => {
     console.log(`\n🗑️  Force deleting container "${renamedContainerName}"...`)
