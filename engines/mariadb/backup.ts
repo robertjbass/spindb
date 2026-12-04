@@ -60,11 +60,41 @@ async function getDumpPath(container: ContainerConfig): Promise<string> {
 }
 
 /**
+ * Build the mariadb-dump argument list for a local backup. Without
+ * `--routines` and `--events` the dump keeps tables, views and triggers but
+ * silently drops stored procedures, functions and scheduled events. Owners
+ * (DEFINER clauses) are kept as written: a local backup restores into a
+ * server where the same accounts exist. `outputPath` writes the dump to a file;
+ * without it the dump goes to stdout for the compressed format.
+ */
+export function buildMariaDbBackupArgs(options: {
+  port: number
+  user: string
+  database: string
+  outputPath?: string
+}): string[] {
+  const { port, user, database, outputPath } = options
+  return [
+    '-h',
+    '127.0.0.1',
+    '-P',
+    String(port),
+    '-u',
+    user,
+    '--single-transaction', // Consistent snapshot without locking the source
+    '--routines', // Stored procedures and functions
+    '--events', // Scheduled events
+    ...(outputPath ? ['--result-file', outputPath] : []),
+    database,
+  ]
+}
+
+/**
  * Create a backup of a MariaDB database
  *
  * CLI equivalent:
- * - SQL format: mariadb-dump -h 127.0.0.1 -P {port} -u root --single-transaction --result-file={outputPath} {database}
- * - Dump format: mariadb-dump -h 127.0.0.1 -P {port} -u root --single-transaction {database} | gzip > {outputPath}
+ * - SQL format: mariadb-dump -h 127.0.0.1 -P {port} -u root --single-transaction --routines --events --result-file={outputPath} {database}
+ * - Dump format: mariadb-dump -h 127.0.0.1 -P {port} -u root --single-transaction --routines --events {database} | gzip > {outputPath}
  */
 export async function createBackup(
   container: ContainerConfig,
@@ -119,18 +149,12 @@ async function createSqlBackup(
       }
     }
 
-    const args = [
-      '-h',
-      '127.0.0.1',
-      '-P',
-      String(port),
-      '-u',
-      auth.user,
-      '--single-transaction', // Consistent snapshot without locking the source
-      '--result-file',
-      outputPath,
+    const args = buildMariaDbBackupArgs({
+      port,
+      user: auth.user,
       database,
-    ]
+      outputPath,
+    })
 
     const spawnOptions: SpawnOptions = {
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -181,16 +205,7 @@ async function createCompressedBackup(
   outputPath: string,
   auth: { user: string; password?: string },
 ): Promise<BackupResult> {
-  const args = [
-    '-h',
-    '127.0.0.1',
-    '-P',
-    String(port),
-    '-u',
-    auth.user,
-    '--single-transaction', // Consistent snapshot without locking the source
-    database,
-  ]
+  const args = buildMariaDbBackupArgs({ port, user: auth.user, database })
 
   const spawnOptions: SpawnOptions = {
     stdio: ['pipe', 'pipe', 'pipe'],

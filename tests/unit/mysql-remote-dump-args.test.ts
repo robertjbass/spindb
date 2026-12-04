@@ -2,6 +2,7 @@ import { describe, it } from 'node:test'
 import { buildMysqlRemoteDumpArgs } from '../../engines/mysql/index'
 import { MYSQL_VERSION_MAP } from '../../engines/mysql/version-maps'
 import { assert, assertDeepEqual, assertEqual } from '../utils/assertions'
+import { buildMysqlBackupArgs } from '../../engines/mysql/backup'
 
 const baseOptions = {
   host: 'mysql.example.com',
@@ -127,6 +128,25 @@ describe('MySQL dump flag support', () => {
         isSupported,
         `MySQL ${version} predates --column-statistics (8.0.2); the remote dump builder needs a version guard`,
       )
+    }
+  })
+})
+
+describe('MySQL local backup args', () => {
+  it('includes routines and events in both backup formats', () => {
+    for (const outputPath of ['/tmp/appdb.sql', undefined]) {
+      const args = buildMysqlBackupArgs({
+        port: 3306,
+        user: 'root',
+        database: 'appdb',
+        outputPath,
+      })
+
+      assert(
+        args.includes('--routines') && args.includes('--events'),
+        'a backup without these flags silently drops stored procedures, functions and events',
+      )
+      assertEqual(args[args.length - 1], 'appdb', 'database must be last')
     }
   })
 })
