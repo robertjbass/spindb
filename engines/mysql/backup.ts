@@ -62,11 +62,41 @@ async function getMysqldumpPath(containerVersion: string): Promise<string> {
 }
 
 /**
+ * Build the mysqldump argument list for a local backup. Without `--routines`
+ * and `--events` the dump keeps tables, views and triggers but silently drops
+ * stored procedures, functions and scheduled events. Owners (DEFINER clauses)
+ * are kept as written: a local backup restores into a server where the same
+ * accounts exist. `outputPath` writes the dump to a file; without it the dump
+ * goes to stdout for the compressed format.
+ */
+export function buildMysqlBackupArgs(options: {
+  port: number
+  user: string
+  database: string
+  outputPath?: string
+}): string[] {
+  const { port, user, database, outputPath } = options
+  return [
+    '-h',
+    '127.0.0.1',
+    '-P',
+    String(port),
+    '-u',
+    user,
+    '--set-gtid-purged=OFF', // Allows restoring to different MySQL instances
+    '--routines', // Stored procedures and functions
+    '--events', // Scheduled events
+    ...(outputPath ? ['--result-file', outputPath] : []),
+    database,
+  ]
+}
+
+/**
  * Create a backup of a MySQL database
  *
  * CLI equivalent:
- * - SQL format: mysqldump -h 127.0.0.1 -P {port} -u root --result-file={outputPath} {database}
- * - Dump format: mysqldump -h 127.0.0.1 -P {port} -u root {database} | gzip > {outputPath}
+ * - SQL format: mysqldump -h 127.0.0.1 -P {port} -u root --set-gtid-purged=OFF --routines --events --result-file={outputPath} {database}
+ * - Dump format: mysqldump -h 127.0.0.1 -P {port} -u root --set-gtid-purged=OFF --routines --events {database} | gzip > {outputPath}
  */
 export async function createBackup(
   container: ContainerConfig,
@@ -121,18 +151,12 @@ async function createSqlBackup(
       }
     }
 
-    const args = [
-      '-h',
-      '127.0.0.1',
-      '-P',
-      String(port),
-      '-u',
-      auth.user,
-      '--set-gtid-purged=OFF', // Allows restoring to different MySQL instances
-      '--result-file',
-      outputPath,
+    const args = buildMysqlBackupArgs({
+      port,
+      user: auth.user,
       database,
-    ]
+      outputPath,
+    })
 
     const spawnOptions: SpawnOptions = {
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -191,16 +215,7 @@ async function createCompressedBackup(
   outputPath: string,
   auth: { user: string; password?: string },
 ): Promise<BackupResult> {
-  const args = [
-    '-h',
-    '127.0.0.1',
-    '-P',
-    String(port),
-    '-u',
-    auth.user,
-    '--set-gtid-purged=OFF', // Allows restoring to different MySQL instances
-    database,
-  ]
+  const args = buildMysqlBackupArgs({ port, user: auth.user, database })
 
   const spawnOptions: SpawnOptions = {
     stdio: ['pipe', 'pipe', 'pipe'],

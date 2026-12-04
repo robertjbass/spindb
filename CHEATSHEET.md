@@ -351,6 +351,14 @@ before, and it applies only to a dump taken from a connection string, never to
 `mariadb-dump --compress`, because that combination can hang instead of
 reporting a connection error.
 
+A MySQL or MariaDB `spindb backup` (both formats, and the database copy and
+export paths built on it) includes stored procedures, functions and scheduled
+events, not only tables, views and triggers. DEFINER clauses are kept as
+written, so restore as an account that may create objects for those owners
+(the local root account does). Restoring an event does not turn the event
+scheduler on: MariaDB starts with it off, MySQL with it on. A dump taken from a
+connection string (`--from-url`) does not add routines or events yet.
+
 On PostgreSQL, MySQL, MariaDB, CockroachDB, and ClickHouse, `spindb backup -d
 <name>` checks that the database exists before dumping. When the server's
 listing proves it absent, the backup exits non-zero instead of passing the dump
