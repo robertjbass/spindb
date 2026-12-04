@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.78.10] - 2026-12-04
+
+### Fixed
+
+- MySQL and MariaDB backups include stored procedures, functions and scheduled events. `spindb backup` (SQL and compressed formats) and the database copy and export paths built on it now pass `--routines` and `--events` to `mysqldump` and `mariadb-dump`; previously they kept tables, views and triggers but dropped routines and events. Restores apply them, including `--into-existing`. Backups taken before this release still lack them.
+
 ## [0.78.9] - 2026-12-03
 
 ### Fixed

@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test'
 import { buildMariaDbRemoteDumpArgs } from '../../engines/mariadb/index'
 import { assert, assertDeepEqual, assertEqual } from '../utils/assertions'
+import { buildMariaDbBackupArgs } from '../../engines/mariadb/backup'
 
 const baseOptions = {
   host: 'mariadb.example.com',
@@ -96,5 +97,24 @@ describe('MariaDB remote dump args', () => {
       'appdb',
       'the database must stay the final positional argument',
     )
+  })
+})
+
+describe('MariaDB local backup args', () => {
+  it('includes routines and events in both backup formats', () => {
+    for (const outputPath of ['/tmp/appdb.sql', undefined]) {
+      const args = buildMariaDbBackupArgs({
+        port: 3306,
+        user: 'root',
+        database: 'appdb',
+        outputPath,
+      })
+
+      assert(
+        args.includes('--routines') && args.includes('--events'),
+        'a backup without these flags silently drops stored procedures, functions and events',
+      )
+      assertEqual(args[args.length - 1], 'appdb', 'database must be last')
+    }
   })
 })
