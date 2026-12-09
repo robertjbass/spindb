@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.78.11] - 2026-12-09
+
+### Security
+
+- Select Valkey 9.0.9 and 8.0.14 by exact version (hostdb 0.51.5). They carry the upstream fixes for the December 2026 Valkey security advisories. The 8, 8.0, 9 and 9.0 aliases continue to select 8.0.10 and 9.0.5, so existing instances keep their binary.
+
 ## [0.78.10] - 2026-12-04
 
 ### Fixed
