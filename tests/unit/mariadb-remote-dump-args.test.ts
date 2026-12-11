@@ -1,5 +1,14 @@
 import { describe, it } from 'node:test'
-import { buildMariaDbRemoteDumpArgs } from '../../engines/mariadb/index'
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'fs/promises'
+import { tmpdir } from 'os'
+import { join } from 'path'
+import {
+  buildMariaDbRemoteDumpArgs,
+  mariadbEngine,
+} from '../../engines/mariadb/index'
+import { paths } from '../../config/paths'
+import { configManager } from '../../core/config-manager'
+import { Engine, type ContainerConfig } from '../../types'
 import { assert, assertDeepEqual, assertEqual } from '../utils/assertions'
 import { buildMariaDbBackupArgs } from '../../engines/mariadb/backup'
 
@@ -117,4 +126,48 @@ describe('MariaDB local backup args', () => {
       assertEqual(args[args.length - 1], 'appdb', 'database must be last')
     }
   })
+})
+
+describe('MariaDB instance identity check', () => {
+  it(
+    'uses the client beside the container server when config.json has no mariadb entry',
+    { skip: process.platform === 'win32' },
+    async (context) => {
+      // C-775: a cloud container whose config.json registered only
+      // mariadb-admin timed out on start and refused stop, because the
+      // identity check looked up the client globally only.
+      const root = await mkdtemp(join(tmpdir(), 'spindb-mariadb-client-'))
+      try {
+        const binPath = join(root, 'mariadb-11.8.9-linux-x64')
+        const dataDir = join(root, 'data')
+        await mkdir(join(binPath, 'bin'), { recursive: true })
+        await mkdir(dataDir)
+        const client = join(binPath, 'bin', 'mariadb')
+        await writeFile(client, '#!/bin/sh\necho 1\n')
+        await chmod(client, 0o755)
+
+        context.mock.method(mariadbEngine, 'getBinaryPath', () => binPath)
+        context.mock.method(paths, 'getContainerDataPath', () => dataDir)
+        context.mock.method(configManager, 'getBinaryPath', async () => null)
+
+        const container = {
+          name: 'c775-identity-check',
+          engine: Engine.MariaDB,
+          version: '11.8.9',
+          port: 3399,
+          database: 'app',
+        } as ContainerConfig
+
+        const status = await mariadbEngine.status(container)
+
+        assertEqual(
+          status.running,
+          true,
+          'the identity check must run the mariadb client shipped with the container version',
+        )
+      } finally {
+        await rm(root, { recursive: true, force: true })
+      }
+    },
+  )
 })

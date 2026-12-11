@@ -257,12 +257,25 @@ export class MySQLEngine extends BaseEngine {
     }
   }
 
-  private async pingLocalAdmin(
-    containerName: string,
-    port: number,
-  ): Promise<void> {
-    const mysql = await this.getMysqlClientPath()
-    const auth = await this.getLocalAdminAuth(containerName)
+  // Prefer the client shipped beside the server this container runs: the
+  // globally registered client can be missing or pruned from config.json.
+  private async getContainerClientPath(
+    container: ContainerConfig,
+  ): Promise<string> {
+    const ext = platformService.getExecutableExtension()
+    const bundled = join(
+      this.getBinaryPath(container.version),
+      'bin',
+      `mysql${ext}`,
+    )
+    if (existsSync(bundled)) return bundled
+    return this.getMysqlClientPath()
+  }
+
+  private async pingLocalAdmin(container: ContainerConfig): Promise<void> {
+    const { port } = container
+    const mysql = await this.getContainerClientPath(container)
+    const auth = await this.getLocalAdminAuth(container.name)
 
     await execFileAsync(
       mysql,
@@ -283,12 +296,10 @@ export class MySQLEngine extends BaseEngine {
     )
   }
 
-  private async shutdownLocalAdmin(
-    containerName: string,
-    port: number,
-  ): Promise<void> {
-    const mysql = await this.getMysqlClientPath()
-    const auth = await this.getLocalAdminAuth(containerName)
+  private async shutdownLocalAdmin(container: ContainerConfig): Promise<void> {
+    const { port } = container
+    const mysql = await this.getContainerClientPath(container)
+    const auth = await this.getLocalAdminAuth(container.name)
 
     await execFileAsync(
       mysql,
@@ -712,7 +723,7 @@ export class MySQLEngine extends BaseEngine {
 
         const ready = await pollUntilReady(
           async () => {
-            await this.pingLocalAdmin(container.name, port)
+            await this.pingLocalAdmin(container)
             return true
           },
           { timeoutMs: START_READY_TIMEOUT_MS, shouldStop: () => settled },
@@ -758,14 +769,14 @@ export class MySQLEngine extends BaseEngine {
     if (pid === null) {
       logDebug('No valid PID, checking if MySQL is responding on port')
       try {
-        await this.pingLocalAdmin(name, port)
+        await this.pingLocalAdmin(container)
       } catch {
         logDebug('MySQL not responding, nothing to stop')
         return
       }
 
       logWarning(`MySQL responding on port ${port} but no valid PID file`)
-      const gracefulSuccess = await this.gracefulShutdown(name, port)
+      const gracefulSuccess = await this.gracefulShutdown(container)
       if (!gracefulSuccess) {
         throw new SpinDBError(
           ErrorCodes.PROCESS_STOP_TIMEOUT,
@@ -777,7 +788,7 @@ export class MySQLEngine extends BaseEngine {
       return
     }
 
-    const gracefulSuccess = await this.gracefulShutdown(name, port, pid)
+    const gracefulSuccess = await this.gracefulShutdown(container, pid)
     if (gracefulSuccess) {
       await this.cleanupPidFile(pidFile)
       logDebug('MySQL stopped gracefully')
@@ -821,14 +832,13 @@ export class MySQLEngine extends BaseEngine {
   }
 
   private async gracefulShutdown(
-    containerName: string,
-    port: number,
+    container: ContainerConfig,
     pid?: number,
     timeoutMs = 30000,
   ): Promise<boolean> {
     try {
       logDebug('Attempting authenticated MySQL shutdown')
-      await this.shutdownLocalAdmin(containerName, port)
+      await this.shutdownLocalAdmin(container)
     } catch (error) {
       const e = error as Error
       logDebug(`Authenticated shutdown failed: ${e.message}`)
@@ -937,7 +947,7 @@ export class MySQLEngine extends BaseEngine {
   }
 
   async status(container: ContainerConfig): Promise<StatusResult> {
-    const { name, port } = container
+    const { name } = container
     const pidFile = paths.getContainerPidPath(name, { engine: ENGINE })
 
     if (!existsSync(pidFile)) {
@@ -945,7 +955,7 @@ export class MySQLEngine extends BaseEngine {
     }
 
     try {
-      await this.pingLocalAdmin(name, port)
+      await this.pingLocalAdmin(container)
       return { running: true, message: 'MySQL is running' }
     } catch {
       return { running: false, message: 'MySQL is not responding' }

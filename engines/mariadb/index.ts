@@ -668,6 +668,21 @@ export class MariaDBEngine extends BaseEngine {
     }
   }
 
+  // Prefer the client shipped beside the server this container runs: the
+  // globally registered client can be missing or pruned from config.json.
+  private async getContainerClientPath(
+    container: ContainerConfig,
+  ): Promise<string> {
+    const ext = platformService.getExecutableExtension()
+    const bundled = join(
+      this.getBinaryPath(container.version),
+      'bin',
+      `mariadb${ext}`,
+    )
+    if (existsSync(bundled)) return bundled
+    return this.getMariadbClientPath()
+  }
+
   private async runInstanceCheck(
     container: ContainerConfig,
     shutdown: boolean,
@@ -691,7 +706,7 @@ export class MariaDBEngine extends BaseEngine {
     const sql = shutdown
       ? `BEGIN NOT ATOMIC IF ${identity} THEN SHUTDOWN; ELSE SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='MariaDB instance identity mismatch'; END IF; END`
       : `SELECT ${identity}`
-    const client = await this.getMariadbClientPath()
+    const client = await this.getContainerClientPath(container)
     const auth = await this.getLocalAdminAuth(name)
     const transport = isWindows()
       ? ['--protocol=TCP', '-h', '127.0.0.1', '-P', String(port)]

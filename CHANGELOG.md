@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.78.12] - 2026-12-10
+
+### Fixed
+
+- MariaDB start, status and stop run the `mariadb` client shipped beside the container's own server binary for the instance identity check, falling back to the globally registered client only when that file is missing. Previously a `~/.spindb/config.json` without a usable `mariadb` path made `spindb start` wait 60 seconds and fail with "MariaDB readiness could not be confirmed before timeout" while the server was healthy, and made `spindb stop` refuse. MySQL readiness, status and stop now pick the `mysql` client the same way.
+
 ## [0.78.11] - 2026-12-09
 
 ### Security
