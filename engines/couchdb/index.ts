@@ -1007,19 +1007,10 @@ export class CouchDBEngine extends BaseEngine {
             // Non-fatal
           }
 
-          // Readiness is the ANONYMOUS waitForReady (/_up + read + write probes)
-          // only. We deliberately do NOT do an admin-auth probe at start: a
-          // deployment frequently manages the admin password out-of-band
-          // (Layerbase Cloud patches [admins] AFTER start), so an admin probe
-          // races the credential write and 401s; repeated across restarts that
-          // trips CouchDB's brute-force lockout (403 "Account is temporarily
-          // locked"), which then rejects even the correct credentials and breaks
-          // backup/restore. require_valid_user=false means the anonymous probes
-          // fully confirm the node is serving reads and writes.
           const ready = await this.waitForReady(port, savedAdminAuth)
           if (settled) return
 
-          if (ready) {
+          if (ready === true) {
             settled = true
             resolve({
               port,
@@ -1036,6 +1027,14 @@ export class CouchDBEngine extends BaseEngine {
               }
             }
 
+            if (ready === 'unauthorized') {
+              reject(
+                new Error(
+                  'CouchDB rejected the readiness check. Verify the saved admin credentials before restarting.',
+                ),
+              )
+              return
+            }
             reject(
               new Error(
                 `CouchDB failed to start within timeout.\n` +
@@ -1068,15 +1067,27 @@ export class CouchDBEngine extends BaseEngine {
       // Non-fatal
     }
 
-    // Anonymous readiness only - no admin-auth probe (see the start path above:
-    // it races out-of-band credential management and trips CouchDB's lockout).
     const ready = await this.waitForReady(port, savedAdminAuth)
 
-    if (ready) {
+    if (ready === true) {
       return {
         port,
         connectionString: this.getConnectionString(container),
       }
+    }
+
+    if (ready === 'unauthorized') {
+      if (proc.exitCode === null && proc.signalCode === null)
+        proc.kill('SIGTERM')
+      try {
+        if ((await readFile(pidFile, 'utf8')).trim() === String(proc.pid))
+          await unlink(pidFile)
+      } catch (error) {
+        logDebug(`CouchDB PID cleanup: ${String(error)}`)
+      }
+      throw new Error(
+        'CouchDB rejected the readiness check. Verify the saved admin credentials before restarting.',
+      )
     }
 
     throw new Error(
@@ -1108,13 +1119,13 @@ export class CouchDBEngine extends BaseEngine {
     port: number,
     adminAuth: LocalCouchDBAuth | null = null,
     timeoutMs = 30000,
-  ): Promise<boolean> {
+  ): Promise<boolean | 'unauthorized'> {
     const startTime = Date.now()
     const checkInterval = 500
 
     while (Date.now() - startTime < timeoutMs) {
       try {
-        const upResponse = await couchdbApiRequest(
+        let upResponse = await couchdbApiRequest(
           port,
           'GET',
           '/_up',
@@ -1123,6 +1134,22 @@ export class CouchDBEngine extends BaseEngine {
           null,
         )
 
+        // Cloud may rotate the admin password after boot. Only send saved
+        // credentials when CouchDB explicitly requires authentication, and
+        // stop on a rejection so a stale password cannot trigger a lockout.
+        const challenged = upResponse.status === 401
+        if (challenged && adminAuth) {
+          upResponse = await couchdbApiRequest(
+            port,
+            'GET',
+            '/_up',
+            undefined,
+            undefined,
+            adminAuth,
+          )
+          if (upResponse.status === 401 || upResponse.status === 403)
+            return 'unauthorized'
+        }
         let upOk = false
         if (upResponse.status === 200) {
           const upData = upResponse.data as { status?: string } | null
@@ -1138,8 +1165,13 @@ export class CouchDBEngine extends BaseEngine {
             '/_spindb_readiness_probe',
             undefined,
             undefined,
-            null,
+            challenged ? adminAuth : null,
           )
+          if (
+            challenged &&
+            (readProbe.status === 401 || readProbe.status === 403)
+          )
+            return 'unauthorized'
           if (readProbe.status !== 404 && readProbe.status !== 401) {
             logDebug(
               `CouchDB _up ok but read probe returned ${readProbe.status} ` +
@@ -1172,6 +1204,11 @@ export class CouchDBEngine extends BaseEngine {
             adminAuth,
           )
           if (
+            challenged &&
+            (putResponse.status === 401 || putResponse.status === 403)
+          )
+            return 'unauthorized'
+          if (
             putResponse.status === 201 ||
             putResponse.status === 412 ||
             putResponse.status === 202 ||
@@ -1184,18 +1221,19 @@ export class CouchDBEngine extends BaseEngine {
             // Best-effort cleanup (only meaningful when the PUT created the
             // probe DB). If the DELETE fails, the next probe sees 412 (already
             // exists) and still treats the cluster as ready.
-            try {
-              await couchdbApiRequest(
-                port,
-                'DELETE',
-                probeDbPath,
-                undefined,
-                undefined,
-                adminAuth,
-              )
-            } catch {
-              /* probe cleanup is best-effort */
-            }
+            if (putResponse.status === 201 || putResponse.status === 202)
+              try {
+                await couchdbApiRequest(
+                  port,
+                  'DELETE',
+                  probeDbPath,
+                  undefined,
+                  undefined,
+                  adminAuth,
+                )
+              } catch {
+                /* probe cleanup is best-effort */
+              }
             logDebug(`CouchDB ready (read + write) on port ${port}`)
             return true
           }

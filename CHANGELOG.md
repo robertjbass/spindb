@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.78.13] - 2026-12-16
+
+### Fixed
+
+- CouchDB restarts use saved credentials when the health endpoint requires authentication. The readiness check leaves existing probe databases intact.
+
 ## [0.78.12] - 2026-12-10
 
 ### Fixed

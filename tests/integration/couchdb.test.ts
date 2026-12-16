@@ -391,7 +391,7 @@ describe('CouchDB Integration Tests', () => {
       { _id: 'user5', name: 'Eve', age: 32 },
     ]
     const { tmpdir } = await import('os')
-    const { mkdir, rm, writeFile } = await import('fs/promises')
+    const { mkdir, readFile, rm, writeFile } = await import('fs/promises')
     const backupPath = join(tmpdir(), `couchdb-auth-backup-${Date.now()}.json`)
     const engine = getEngine(ENGINE)
 
@@ -442,13 +442,39 @@ describe('CouchDB Integration Tests', () => {
       const stopped = await waitForStopped(containerName, ENGINE, 60000)
       assert(stopped, 'Container should stop before auth restart')
 
+      const ini = join(
+        paths.getContainerPath(containerName, { engine: ENGINE }),
+        'local.ini',
+      )
+      const settings = await readFile(ini, 'utf8')
+      await writeFile(
+        ini,
+        settings.replaceAll(
+          'require_valid_user = false',
+          'require_valid_user = true',
+        ),
+      )
+
       const restartedConfig = await containerManager.getConfig(containerName)
       assert(restartedConfig !== null, 'Restarted config should exist')
       await engine.start(restartedConfig!)
       await containerManager.updateConfig(containerName, { status: 'running' })
-      assert(
-        await waitForReady(ENGINE, port),
-        'Auth-enabled container should be ready',
+      const health = `http://127.0.0.1:${port}/_up`
+      assertEqual(
+        (await fetch(health)).status,
+        401,
+        'Anonymous health stays protected',
+      )
+      const credentials = Buffer.from(
+        `${auth.username}:${auth.password}`,
+      ).toString('base64')
+      const response = await fetch(health, {
+        headers: { Authorization: `Basic ${credentials}` },
+      })
+      assertEqual(
+        response.status,
+        200,
+        'Saved admin can read health after restart',
       )
     }
 
