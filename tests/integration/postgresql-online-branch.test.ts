@@ -315,7 +315,13 @@ test(
             '15',
           ])
       }
-      await rm(root, { recursive: true, force: true })
+      // Windows can hold source.log briefly after pg_ctl reports shutdown.
+      // Retry transient filesystem errors only, and surface persistent locks.
+      await rm(root, {
+        recursive: true,
+        force: true,
+        maxRetries: process.platform === 'win32' ? 10 : 0,
+      })
     }
   },
 )
