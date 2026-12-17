@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.79.0] - 2026-12-17
+
+### Added
+
+- `spindb branch init` modes. Local Mode (default) keeps the base as the local staging database and primary: the staging branch and the optional `--production-branch` both use it, and every other branch forks from it. Mirror Mode (`--mode mirror --production-branch main --staging-branch dev`) maps production to the base, gives staging its own database, and forks feature branches from `--fork-from` (default: staging).
+- `branch init` flags `--on-switch stop|delete`, `--reset-staging-on-new-feature` (Mirror Mode), `--no-hooks`, `--base`, and `--engine` with `--db-version`, `--port`, `--database` to create the base container in the same step. Every walkthrough answer is now a flag, and `--json` returns the full config.
+- `branch sync --json` reports `createdContainers`, `resetContainers`, `stopped` and `deleted`; `branch status` shows the mode and branch roles.
+
+### Changed
+
+- `.spindb/branch.json` is written as version 2. Version 1 files keep working unchanged as Local Mode, and version 2 files keep a `mainBranch` field so older spindb still reads them.
+- `branch init` without a base name errors with a fix hint when there is no TTY, instead of failing on a prompt.
+
 ## [0.78.13] - 2026-12-16
 
 ### Fixed

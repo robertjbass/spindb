@@ -116,13 +116,14 @@ See **[BRANCHING-INTEGRATION.md](BRANCHING-INTEGRATION.md)** for the concrete de
 Tie your **git branch** to a **database branch** automatically, the way Neon/Vercel preview branches work. As you switch git branches, the matching database branch is swapped onto a **stable port**, so your app's `DATABASE_URL` never changes.
 
 ```bash
-# One-time, from your project repo: pick the container that backs this repo
-spindb branch init --base myapp        # writes .spindb/branch.json + installs a post-checkout hook
+# One-time, from your project repo: name the container that backs this repo
+spindb branch init myapp                       # existing container; writes .spindb/branch.json + installs a post-checkout hook
+spindb branch init myapp --engine postgresql   # or create the container in the same step
 
 # From now on, just use git:
 git checkout -b feature/login          # hook → DB branch "myapp__feature-login" goes live on the stable port
 #   ... your app keeps connecting to the same DATABASE_URL ...
-git checkout main                      # hook → the base DB is live again on the stable port
+git checkout dev                       # hook → the base DB is live again on the stable port
 
 spindb branch status                   # show config, current git branch, active DB, hook state
 spindb branch prune                    # delete DB branches whose git branch is gone
@@ -130,10 +131,35 @@ spindb branch hooks install            # (re)install the hook — teammates run 
 spindb branch hooks uninstall
 ```
 
+### Modes
+
+`branch init` takes the base database name (required) and a mode. Everything the `lbase repo init` walkthrough asks is also a flag, so setup is scriptable.
+
+| | Local Mode (default) | Mirror Mode (`--mode mirror`) |
+| --- | --- | --- |
+| Base container | your local staging DB, the primary | your production copy |
+| Staging branch (`--staging-branch`) | uses the base. Default: the current branch | gets its own DB, `<base>__<staging>`, forked from the base |
+| Production branch (`--production-branch`) | optional; **reuses the staging (base) DB**, there is no separate production DB locally | uses the base |
+| Feature branches fork from | the base | `--fork-from <branch>` (default: staging; production or any named branch works) |
+| `--reset-staging-on-new-feature` | not available | opt-in: re-fork staging from production before each new feature DB (wipes staging data) |
+
+```bash
+spindb branch init myapp                                  # Local Mode on the current branch
+spindb branch init myapp --production-branch main --staging-branch dev
+spindb branch init myapp --mode mirror --production-branch main --staging-branch dev
+spindb branch init myapp --mode mirror --production-branch main --staging-branch dev --fork-from main
+spindb branch init myapp --engine postgresql --db-version 17 --port 5432 --json
+```
+
+Other flags: `--on-switch stop|delete` (what happens to the DB you leave; `delete` only ever removes feature DBs without child branches, never the base, staging or fork-parent DB), `--no-hooks` (write the config only), `--json`. Create-only flags (`--db-version`, `--port`, `--database`) need `--engine`; `--engine` refuses a name that already exists. Without a name, `branch init` shows a container picker in a terminal and errors with a fix hint in `--json` mode or without a TTY.
+
+Mirror Mode requires both `--production-branch` and `--staging-branch`; spindb does not guess them.
+
 ### How it works
 
 - **One live at a time.** Every git-branch DB is created from the base with the base's port baked in, but only the branch for the current git branch is *running* on that port. spindb only treats running containers as occupying a port, so the stopped siblings sharing it is fine.
-- **Deterministic naming.** The git "main" branch (whatever was current at `init`) maps to the base container itself; other branches map to `<base>__<sanitized-branch>` (e.g. `feature/login` → `myapp__feature-login`).
-- **Minimal state.** The only file written is `.spindb/branch.json` at the repo root (`baseContainer`, `engine`, `stablePort`, `mainBranch`). Commit it to share the convention — teammates just run `spindb branch hooks install`. Which branches exist and which is active are derived from spindb's registry, so there's nothing to drift.
+- **Deterministic naming.** Branches that use the base (see Modes) map to the base container itself; other branches map to `<base>__<sanitized-branch>` (e.g. `feature/login` → `myapp__feature-login`). A fork parent that was never checked out is created from the base first.
+- **On switch.** The DB you leave is stopped (default) or, with `--on-switch delete`, deleted when it is a feature DB without child branches. Gone git branches are cleaned by `spindb branch prune`.
+- **Minimal state.** The only file written is `.spindb/branch.json` at the repo root (`version: 2`, `mode`, `baseContainer`, `engine`, `stablePort`, `stagingBranch`, `productionBranch`, `forkFrom`, `onSwitch`, `resetStagingOnNewFeature`, plus `mainBranch` for older spindb). **Commit it** (it is not gitignored); teammates run `spindb branch hooks install` after cloning. Version 1 files keep working as Local Mode. Which branches exist and which is active are derived from spindb's registry, so there's nothing to drift.
 - **Chain-safe hook.** `branch init` adds a managed block to `.git/hooks/post-checkout` (preserving any existing hook). The block is POSIX `sh`, so it also runs under Git Bash on Windows, and it only fires on a branch checkout — never blocking the checkout if spindb isn't installed.
 - **Server engines only.** The stable-port model doesn't apply to file-based engines (SQLite/DuckDB), which have no port — `branch init` rejects them.

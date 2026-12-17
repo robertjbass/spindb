@@ -12,7 +12,13 @@ import {
   uninstallHooks,
   hooksInstalled,
   loadConfig,
+  normalizeConfig,
+  buildRepoConfig,
+  planSync,
+  isRepoContainer,
+  protectedContainers,
   type RepoBranchConfig,
+  type RepoModeOptions,
 } from '../../core/git-branch-sync'
 import { Engine } from '../../types'
 
@@ -40,13 +46,13 @@ describe('git-branch-sync: sanitizeBranchName', () => {
 })
 
 describe('git-branch-sync: containerNameForBranch', () => {
-  const config: RepoBranchConfig = {
+  const config = normalizeConfig({
     version: 1,
     baseContainer: 'app',
     engine: Engine.PostgreSQL,
     stablePort: 5432,
     mainBranch: 'main',
-  }
+  })
 
   it('maps the main branch to the base container', () => {
     assert.equal(containerNameForBranch(config, 'main'), 'app')
@@ -147,5 +153,279 @@ describe('git-branch-sync: repo config', () => {
     } finally {
       await rm(repo, { recursive: true, force: true })
     }
+  })
+})
+
+function build(modeOptions: RepoModeOptions, currentBranch = 'dev') {
+  return buildRepoConfig({
+    baseContainer: 'app',
+    engine: Engine.PostgreSQL,
+    stablePort: 5432,
+    currentBranch,
+    modeOptions,
+  })
+}
+
+const LOCAL = build({ productionBranch: 'main' })
+const MIRROR = build({
+  mode: 'mirror',
+  productionBranch: 'main',
+  stagingBranch: 'dev',
+})
+
+describe('git-branch-sync: normalizeConfig', () => {
+  it('reads a v1 file as Local Mode with the old main branch as staging', () => {
+    const config = normalizeConfig({
+      version: 1,
+      baseContainer: 'app',
+      engine: Engine.PostgreSQL,
+      stablePort: 5432,
+      mainBranch: 'main',
+    })
+    assert.equal(config.mode, 'local')
+    assert.equal(config.stagingBranch, 'main')
+    assert.equal(config.forkFrom, 'main')
+    assert.equal(config.onSwitch, 'stop')
+    assert.equal(config.productionBranch, undefined)
+  })
+})
+
+describe('git-branch-sync: buildRepoConfig', () => {
+  it('defaults to Local Mode on the current branch', () => {
+    const config = build({}, 'develop')
+    assert.equal(config.mode, 'local')
+    assert.equal(config.stagingBranch, 'develop')
+    assert.equal(config.forkFrom, 'develop')
+    assert.equal(config.mainBranch, 'develop')
+    assert.equal(config.onSwitch, 'stop')
+  })
+
+  it('maps both production and staging to the base in Local Mode', () => {
+    assert.equal(containerNameForBranch(LOCAL, 'main'), 'app')
+    assert.equal(containerNameForBranch(LOCAL, 'dev'), 'app')
+    assert.equal(containerNameForBranch(LOCAL, 'feat/x'), 'app__feat-x')
+  })
+
+  it('gives staging its own DB in Mirror Mode', () => {
+    assert.equal(MIRROR.forkFrom, 'dev')
+    assert.equal(MIRROR.mainBranch, 'main')
+    assert.equal(containerNameForBranch(MIRROR, 'main'), 'app')
+    assert.equal(containerNameForBranch(MIRROR, 'dev'), 'app__dev')
+  })
+
+  it('requires both branch names in Mirror Mode', () => {
+    assert.throws(
+      () => build({ mode: 'mirror', productionBranch: 'main' }),
+      /--production-branch main --staging-branch dev/,
+    )
+    assert.throws(
+      () =>
+        build({
+          mode: 'mirror',
+          productionBranch: 'main',
+          stagingBranch: 'main',
+        }),
+      /must be different/,
+    )
+  })
+
+  it('rejects Mirror-only flags in Local Mode', () => {
+    assert.throws(() => build({ forkFrom: 'main' }), /--fork-from/)
+    assert.throws(
+      () => build({ resetStagingOnNewFeature: true }),
+      /--reset-staging-on-new-feature/,
+    )
+  })
+
+  it('rejects unknown mode and on-switch values', () => {
+    assert.throws(() => build({ mode: 'cloud' }), /Invalid --mode/)
+    assert.throws(() => build({ onSwitch: 'drop' }), /Invalid --on-switch/)
+  })
+})
+
+describe('git-branch-sync: isRepoContainer', () => {
+  it('matches the base and git-tagged children of any depth', () => {
+    assert.equal(isRepoContainer(MIRROR, { name: 'app' }), true)
+    assert.equal(
+      isRepoContainer(MIRROR, { name: 'app__feat-x', gitBranch: 'feat/x' }),
+      true,
+    )
+    assert.equal(isRepoContainer(MIRROR, { name: 'app__manual' }), false)
+    assert.equal(
+      isRepoContainer(MIRROR, { name: 'other__x', gitBranch: 'x' }),
+      false,
+    )
+  })
+})
+
+describe('git-branch-sync: planSync', () => {
+  function plan(
+    config: RepoBranchConfig,
+    gitBranch: string,
+    state: { existing: string[]; running?: string[]; withChildren?: string[] },
+  ) {
+    return planSync({
+      config,
+      gitBranch,
+      existing: new Set(state.existing),
+      running: new Set(state.running ?? []),
+      withChildren: new Set(state.withChildren ?? []),
+    })
+  }
+
+  it('Local: new feature forks from the base and stops the running base', () => {
+    assert.deepEqual(
+      plan(LOCAL, 'feat/x', { existing: ['app'], running: ['app'] }),
+      [
+        {
+          type: 'create',
+          name: 'app__feat-x',
+          parent: 'app',
+          gitBranch: 'feat/x',
+        },
+        { type: 'stop', name: 'app' },
+        { type: 'start', name: 'app__feat-x' },
+      ],
+    )
+  })
+
+  it('Local: checking out production reuses the base', () => {
+    assert.deepEqual(
+      plan(LOCAL, 'main', {
+        existing: ['app', 'app__feat-x'],
+        running: ['app__feat-x'],
+      }),
+      [
+        { type: 'stop', name: 'app__feat-x' },
+        { type: 'start', name: 'app' },
+      ],
+    )
+  })
+
+  it('Mirror: first staging checkout forks staging from production', () => {
+    assert.deepEqual(
+      plan(MIRROR, 'dev', { existing: ['app'], running: ['app'] }),
+      [
+        { type: 'create', name: 'app__dev', parent: 'app', gitBranch: 'dev' },
+        { type: 'stop', name: 'app' },
+        { type: 'start', name: 'app__dev' },
+      ],
+    )
+  })
+
+  it('Mirror: a feature creates the missing staging parent first', () => {
+    assert.deepEqual(plan(MIRROR, 'feat/x', { existing: ['app'] }), [
+      { type: 'create', name: 'app__dev', parent: 'app', gitBranch: 'dev' },
+      {
+        type: 'create',
+        name: 'app__feat-x',
+        parent: 'app__dev',
+        gitBranch: 'feat/x',
+      },
+      { type: 'start', name: 'app__feat-x' },
+    ])
+  })
+
+  it('Mirror: fork from production when configured', () => {
+    const config = build({
+      mode: 'mirror',
+      productionBranch: 'main',
+      stagingBranch: 'dev',
+      forkFrom: 'main',
+    })
+    assert.deepEqual(plan(config, 'feat/x', { existing: ['app'] }), [
+      {
+        type: 'create',
+        name: 'app__feat-x',
+        parent: 'app',
+        gitBranch: 'feat/x',
+      },
+      { type: 'start', name: 'app__feat-x' },
+    ])
+  })
+
+  it('Mirror: resets staging before a new feature only when opted in', () => {
+    const config = { ...MIRROR, resetStagingOnNewFeature: true }
+    assert.deepEqual(
+      plan(config, 'feat/x', {
+        existing: ['app', 'app__dev'],
+        running: ['app__dev'],
+      }),
+      [
+        { type: 'reset', name: 'app__dev' },
+        {
+          type: 'create',
+          name: 'app__feat-x',
+          parent: 'app__dev',
+          gitBranch: 'feat/x',
+        },
+        { type: 'stop', name: 'app__dev' },
+        { type: 'start', name: 'app__feat-x' },
+      ],
+    )
+    // An existing feature DB is reused untouched: no reset.
+    assert.deepEqual(
+      plan(config, 'feat/x', { existing: ['app', 'app__dev', 'app__feat-x'] }),
+      [{ type: 'start', name: 'app__feat-x' }],
+    )
+  })
+
+  it('onSwitch delete removes only unprotected feature DBs without children', () => {
+    const config = { ...LOCAL, onSwitch: 'delete' as const }
+    assert.deepEqual(
+      plan(config, 'feat/y', {
+        existing: ['app', 'app__feat-x', 'app__feat-y'],
+        running: ['app__feat-x'],
+      }),
+      [
+        { type: 'delete', name: 'app__feat-x' },
+        { type: 'start', name: 'app__feat-y' },
+      ],
+    )
+    assert.deepEqual(
+      plan(config, 'feat/y', {
+        existing: ['app', 'app__feat-x', 'app__feat-y'],
+        running: ['app__feat-x'],
+        withChildren: ['app__feat-x'],
+      })[0],
+      { type: 'stop', name: 'app__feat-x' },
+    )
+    assert.deepEqual(
+      plan(config, 'feat/y', {
+        existing: ['app', 'app__feat-y'],
+        running: ['app'],
+      })[0],
+      { type: 'stop', name: 'app' },
+    )
+  })
+
+  it('refuses a detached HEAD instead of treating it as a branch', () => {
+    const config = {
+      ...MIRROR,
+      onSwitch: 'delete' as const,
+      resetStagingOnNewFeature: true,
+    }
+    assert.throws(
+      () =>
+        plan(config, 'HEAD', {
+          existing: ['app', 'app__dev', 'app__feat-x'],
+          running: ['app__feat-x'],
+        }),
+      /Detached HEAD/,
+    )
+  })
+
+  it('protects base, staging and the fork parent', () => {
+    const config = build({
+      mode: 'mirror',
+      productionBranch: 'main',
+      stagingBranch: 'dev',
+      forkFrom: 'release',
+    })
+    assert.deepEqual([...protectedContainers(config)].sort(), [
+      'app',
+      'app__dev',
+      'app__release',
+    ])
   })
 })

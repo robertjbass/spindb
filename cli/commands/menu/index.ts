@@ -328,9 +328,13 @@ async function handleGitBranching(): Promise<void> {
     return
   }
 
+  console.log(keyValue('  Mode', st.config.mode))
   console.log(keyValue('  Base', st.config.baseContainer))
   console.log(keyValue('  Stable port', String(st.config.stablePort)))
-  console.log(keyValue('  Main branch', st.config.mainBranch))
+  if (st.config.productionBranch) {
+    console.log(keyValue('  Production branch', st.config.productionBranch))
+  }
+  console.log(keyValue('  Staging branch', st.config.stagingBranch))
   console.log(keyValue('  Current branch', st.gitBranch))
   console.log(keyValue('  Maps to', st.target))
   console.log(keyValue('  Active now', st.active ?? '(none running)'))

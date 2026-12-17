@@ -9,9 +9,13 @@
  * fixed port (the base container's port). On `git checkout`, a `post-checkout`
  * hook runs `spindb branch sync`, which:
  *   1. computes the container name for the current git branch (deterministic),
- *   2. creates it from the base (copy-on-write) if it doesn't exist yet,
- *   3. stops whichever repo branch is currently on the stable port,
+ *   2. creates it (copy-on-write) from its fork parent if it doesn't exist yet,
+ *      applying the repo's mode (Local or Mirror, see RepoBranchConfig),
+ *   3. stops (or, with onSwitch "delete", deletes) whichever repo branch is
+ *      currently on the stable port,
  *   4. starts the target on the stable port.
+ *
+ * The decision is a pure function (`planSync`) so every mode is unit-tested.
  *
  * All git-branch databases carry the same `stablePort` in their container.json;
  * since spindb only treats *running* containers as occupying a port, the
@@ -37,17 +41,165 @@ import { branchManager } from './branch-manager'
 import { getEngine } from '../engines'
 import { logDebug } from './error-handler'
 import type { ContainerConfig, Engine } from '../types'
-import { isFileBasedEngine, isRemoteContainer } from '../types'
+import {
+  assertExhaustive,
+  isFileBasedEngine,
+  isRemoteContainer,
+} from '../types'
 
+export type BranchMode = 'local' | 'mirror'
+export type OnSwitch = 'stop' | 'delete'
+
+export const BRANCH_MODES: readonly BranchMode[] = ['local', 'mirror']
+export const ON_SWITCH_POLICIES: readonly OnSwitch[] = ['stop', 'delete']
+
+/**
+ * `.spindb/branch.json`, always handled in its normalized v2 shape.
+ *
+ * - Local Mode (default): the base container is the local staging database and
+ *   the primary. The staging branch and (optionally) the production branch both
+ *   map to it; every other branch forks from it.
+ * - Mirror Mode: the production branch maps to the base container, the staging
+ *   branch gets its own database forked from it, and feature branches fork
+ *   from `forkFrom` (any git branch name).
+ */
 export type RepoBranchConfig = {
-  version: 1
-  /** The container that backs this repo; the git "main" branch maps to it. */
+  version: 2
+  mode: BranchMode
+  /** The container that backs this repo (staging in Local, production in Mirror). */
   baseContainer: string
   engine: Engine
   /** Fixed port the active branch always listens on (= base's port at init). */
   stablePort: number
-  /** Git branch that maps to the base container directly (e.g. 'main'). */
+  stagingBranch: string
+  productionBranch?: string
+  /** Git branch whose database new feature databases are forked from. */
+  forkFrom: string
+  onSwitch: OnSwitch
+  /** Mirror Mode only: re-fork staging from production before each new feature DB. */
+  resetStagingOnNewFeature: boolean
+  /**
+   * Compatibility copy for spindb < 0.72, which maps this branch to the base
+   * and forks everything else from the base.
+   */
   mainBranch: string
+}
+
+/** The pre-0.72 file shape. */
+type RepoBranchConfigV1 = {
+  version: 1
+  baseContainer: string
+  engine: Engine
+  stablePort: number
+  mainBranch: string
+}
+
+/** Read either file version into the v2 shape. v1 files behave exactly as before. */
+export function normalizeConfig(
+  raw: RepoBranchConfigV1 | RepoBranchConfig,
+): RepoBranchConfig {
+  if (raw.version === 2) return raw
+  return {
+    version: 2,
+    mode: 'local',
+    baseContainer: raw.baseContainer,
+    engine: raw.engine,
+    stablePort: raw.stablePort,
+    stagingBranch: raw.mainBranch,
+    forkFrom: raw.mainBranch,
+    onSwitch: 'stop',
+    resetStagingOnNewFeature: false,
+    mainBranch: raw.mainBranch,
+  }
+}
+
+export type RepoModeOptions = {
+  mode?: string
+  stagingBranch?: string
+  productionBranch?: string
+  forkFrom?: string
+  onSwitch?: string
+  resetStagingOnNewFeature?: boolean
+}
+
+/**
+ * Validate `branch init` answers and build the config. Pure, so every flag
+ * combination is unit-tested without a repo or a database.
+ */
+export function buildRepoConfig(options: {
+  baseContainer: string
+  engine: Engine
+  stablePort: number
+  currentBranch: string
+  modeOptions: RepoModeOptions
+}): RepoBranchConfig {
+  const { baseContainer, engine, stablePort, currentBranch } = options
+  const o = options.modeOptions
+  const mode = (o.mode ?? 'local') as BranchMode
+  if (!BRANCH_MODES.includes(mode)) {
+    throw new Error(`Invalid --mode "${o.mode}". Use "local" or "mirror".`)
+  }
+  const onSwitch = (o.onSwitch ?? 'stop') as OnSwitch
+  if (!ON_SWITCH_POLICIES.includes(onSwitch)) {
+    throw new Error(
+      `Invalid --on-switch "${o.onSwitch}". Use "stop" (keep the database) or "delete".`,
+    )
+  }
+
+  if (mode === 'local') {
+    const stagingBranch = o.stagingBranch ?? currentBranch
+    if (o.forkFrom && o.forkFrom !== stagingBranch) {
+      throw new Error(
+        '--fork-from only applies to Mirror Mode; in Local Mode every branch forks from the staging database. Drop it or add --mode mirror.',
+      )
+    }
+    if (o.resetStagingOnNewFeature) {
+      throw new Error(
+        '--reset-staging-on-new-feature only applies to Mirror Mode (Local Mode has no production database to reset from). Drop it or add --mode mirror.',
+      )
+    }
+    const productionBranch =
+      o.productionBranch && o.productionBranch !== stagingBranch
+        ? o.productionBranch
+        : undefined
+    return {
+      version: 2,
+      mode,
+      baseContainer,
+      engine,
+      stablePort,
+      stagingBranch,
+      ...(productionBranch ? { productionBranch } : {}),
+      forkFrom: stagingBranch,
+      onSwitch,
+      resetStagingOnNewFeature: false,
+      mainBranch: stagingBranch,
+    }
+  }
+
+  if (!o.productionBranch || !o.stagingBranch) {
+    throw new Error(
+      'Mirror Mode needs both branch names, e.g. --production-branch main --staging-branch dev.',
+    )
+  }
+  if (o.productionBranch === o.stagingBranch) {
+    throw new Error(
+      'In Mirror Mode --production-branch and --staging-branch must be different branches. For a single primary database use --mode local.',
+    )
+  }
+  return {
+    version: 2,
+    mode,
+    baseContainer,
+    engine,
+    stablePort,
+    stagingBranch: o.stagingBranch,
+    productionBranch: o.productionBranch,
+    forkFrom: o.forkFrom ?? o.stagingBranch,
+    onSwitch,
+    resetStagingOnNewFeature: Boolean(o.resetStagingOnNewFeature),
+    mainBranch: o.productionBranch,
+  }
 }
 
 const HOOK_START = '# >>> spindb branch sync (managed) >>>'
@@ -82,7 +234,7 @@ export async function findRepoRoot(
   }
 }
 
-async function getCurrentBranch(repoRoot: string): Promise<string> {
+export async function getCurrentBranch(repoRoot: string): Promise<string> {
   return git(repoRoot, ['rev-parse', '--abbrev-ref', 'HEAD'])
 }
 
@@ -114,7 +266,7 @@ export async function loadConfig(
   const path = configPath(repoRoot)
   if (!existsSync(path)) return null
   try {
-    return JSON.parse(await readFile(path, 'utf8')) as RepoBranchConfig
+    return normalizeConfig(JSON.parse(await readFile(path, 'utf8')))
   } catch (error) {
     throw new Error(
       `Failed to parse ${path}: ${(error as Error).message}. Re-run "spindb branch init".`,
@@ -143,13 +295,117 @@ export function sanitizeBranchName(gitBranch: string): string {
   return cleaned || 'branch'
 }
 
-/** The container name for a given git branch (the base for the main branch). */
+/** The container name for a given git branch. */
 export function containerNameForBranch(
   config: RepoBranchConfig,
   gitBranch: string,
 ): string {
-  if (gitBranch === config.mainBranch) return config.baseContainer
-  return `${config.baseContainer}__${sanitizeBranchName(gitBranch)}`
+  const { baseContainer } = config
+  if (gitBranch === config.productionBranch) return baseContainer
+  if (gitBranch === config.stagingBranch && config.mode === 'local') {
+    return baseContainer
+  }
+  return `${baseContainer}__${sanitizeBranchName(gitBranch)}`
+}
+
+/**
+ * Databases that are never deleted by `onSwitch: delete` or `prune`: the base,
+ * the staging database and the fork parent.
+ */
+export function protectedContainers(config: RepoBranchConfig): Set<string> {
+  return new Set([
+    config.baseContainer,
+    containerNameForBranch(config, config.stagingBranch),
+    containerNameForBranch(config, config.forkFrom),
+  ])
+}
+
+/** Whether a registry entry belongs to this repo's git branching. */
+export function isRepoContainer(
+  config: RepoBranchConfig,
+  container: Pick<ContainerConfig, 'name' | 'gitBranch'>,
+): boolean {
+  return (
+    container.name === config.baseContainer ||
+    (Boolean(container.gitBranch) &&
+      container.name.startsWith(`${config.baseContainer}__`))
+  )
+}
+
+export type SyncAction =
+  | { type: 'create'; name: string; parent: string; gitBranch: string }
+  | { type: 'reset'; name: string }
+  | { type: 'stop'; name: string }
+  | { type: 'delete'; name: string }
+  | { type: 'start'; name: string }
+
+/**
+ * Decide what a sync does, given the registry state. Pure: the executor in
+ * `sync()` carries the actions out in order.
+ */
+export function planSync(options: {
+  config: RepoBranchConfig
+  gitBranch: string
+  /** Names of repo containers that exist. */
+  existing: ReadonlySet<string>
+  /** Names of repo containers that are running. */
+  running: ReadonlySet<string>
+  /** Names of containers that have child branches. */
+  withChildren: ReadonlySet<string>
+}): SyncAction[] {
+  const { config, gitBranch, existing, running, withChildren } = options
+  if (gitBranch === 'HEAD') {
+    // Detached HEAD (rebase, bisect, tag or sha checkout) is not a branch:
+    // treating it as one would create "<base>__HEAD" and could delete or reset
+    // the databases being left.
+    throw new Error(
+      'Detached HEAD: nothing to sync. Check out a branch, then run "spindb branch sync".',
+    )
+  }
+  const base = config.baseContainer
+  const target = containerNameForBranch(config, gitBranch)
+  const staging = containerNameForBranch(config, config.stagingBranch)
+  const actions: SyncAction[] = []
+  const created = new Set<string>()
+
+  if (!existing.has(target)) {
+    const isStaging = target === staging
+    const parentBranch = isStaging ? config.productionBranch! : config.forkFrom
+    let parent = isStaging ? base : containerNameForBranch(config, parentBranch)
+    if (parent === target) parent = base
+
+    if (!existing.has(parent)) {
+      // The fork parent was never checked out: fork it from the base first.
+      actions.push({
+        type: 'create',
+        name: parent,
+        parent: base,
+        gitBranch: parentBranch,
+      })
+      created.add(parent)
+    }
+    if (
+      !isStaging &&
+      config.mode === 'mirror' &&
+      config.resetStagingOnNewFeature &&
+      existing.has(staging) &&
+      !created.has(staging)
+    ) {
+      actions.push({ type: 'reset', name: staging })
+    }
+    actions.push({ type: 'create', name: target, parent, gitBranch })
+  }
+
+  const keep = protectedContainers(config)
+  for (const name of running) {
+    if (name === target) continue
+    const deletable =
+      config.onSwitch === 'delete' && !keep.has(name) && !withChildren.has(name)
+    actions.push({ type: deletable ? 'delete' : 'stop', name })
+  }
+
+  actions.push({ type: 'start', name: target })
+  return actions
 }
 
 // ---- post-checkout hook management (chain-safe) ----
@@ -227,22 +483,38 @@ async function stopContainer(config: ContainerConfig): Promise<void> {
   await containerManager.updateConfig(config.name, { status: 'stopped' })
 }
 
-/** The base plus all git-managed branches forked from it. */
+/** The base plus all git-managed branches of this repo. */
 async function repoContainers(
   config: RepoBranchConfig,
 ): Promise<ContainerConfig[]> {
   const all = await containerManager.list()
-  return all.filter(
-    (c) =>
-      c.name === config.baseContainer ||
-      (c.branchParent === config.baseContainer && Boolean(c.gitBranch)),
-  )
+  return all.filter((c) => isRepoContainer(config, c))
+}
+
+async function requireRepoConfig(cwd: string): Promise<{
+  repoRoot: string
+  config: RepoBranchConfig
+}> {
+  const repoRoot = await findRepoRoot(cwd)
+  if (!repoRoot) {
+    throw new Error('Not a git repository.')
+  }
+  const config = await loadConfig(repoRoot)
+  if (!config) {
+    throw new Error(
+      'No branch config for this repo. Run "spindb branch init <base>" first.',
+    )
+  }
+  return { repoRoot, config }
 }
 
 // ---- public operations ----
 
 export async function initRepo(options: {
   baseContainer: string
+  modeOptions?: RepoModeOptions
+  /** Install the post-checkout hook (default true). */
+  hooks?: boolean
   cwd?: string
 }): Promise<{ repoRoot: string; config: RepoBranchConfig }> {
   const cwd = options.cwd ?? process.cwd()
@@ -255,7 +527,9 @@ export async function initRepo(options: {
 
   const base = await containerManager.getConfig(options.baseContainer)
   if (!base) {
-    throw new Error(`Container "${options.baseContainer}" not found`)
+    throw new Error(
+      `Container "${options.baseContainer}" not found. Pass --engine <engine> to create it in this step, or pick an existing container from "spindb list".`,
+    )
   }
   if (isRemoteContainer(base)) {
     throw new Error('Cannot use a linked remote container as a branch base.')
@@ -271,16 +545,17 @@ export async function initRepo(options: {
     )
   }
 
-  const mainBranch = await getCurrentBranch(repoRoot)
-  const config: RepoBranchConfig = {
-    version: 1,
+  const config = buildRepoConfig({
     baseContainer: base.name,
     engine: base.engine,
     stablePort: base.port,
-    mainBranch,
-  }
+    currentBranch: await getCurrentBranch(repoRoot),
+    modeOptions: options.modeOptions ?? {},
+  })
   await saveConfig(repoRoot, config)
-  await installHooks(repoRoot)
+  if (options.hooks !== false) {
+    await installHooks(repoRoot)
+  }
   return { repoRoot, config }
 }
 
@@ -289,6 +564,12 @@ export type SyncResult = {
   container: string
   isBase: boolean
   created: boolean
+  /** Databases created by this sync (the target and any missing fork parent). */
+  createdContainers: string[]
+  /** Staging database re-forked from production before the new feature DB. */
+  resetContainers: string[]
+  stopped: string[]
+  deleted: string[]
   connectionString: string
 }
 
@@ -296,70 +577,104 @@ export async function sync(options: {
   cwd?: string
   fromHook?: boolean
 }): Promise<SyncResult> {
-  const cwd = options.cwd ?? process.cwd()
-  const repoRoot = await findRepoRoot(cwd)
-  if (!repoRoot) {
-    throw new Error('Not a git repository.')
-  }
-  const config = await loadConfig(repoRoot)
-  if (!config) {
-    throw new Error(
-      'No branch config for this repo. Run "spindb branch init --base <container>" first.',
-    )
-  }
+  const { repoRoot, config } = await requireRepoConfig(
+    options.cwd ?? process.cwd(),
+  )
 
   if (!(await containerManager.exists(config.baseContainer))) {
     throw new Error(`Base container "${config.baseContainer}" not found.`)
   }
 
   const gitBranch = await getCurrentBranch(repoRoot)
-  const target = containerNameForBranch(config, gitBranch)
-  const isBase = target === config.baseContainer
+  const all = await containerManager.list()
+  const mine = all.filter((c) => isRepoContainer(config, c))
+  const running = new Set<string>()
+  for (const c of mine) {
+    if (await processManager.isRunning(c.name, { engine: c.engine })) {
+      running.add(c.name)
+    }
+  }
+  const actions = planSync({
+    config,
+    gitBranch,
+    existing: new Set(mine.map((c) => c.name)),
+    running,
+    withChildren: new Set(
+      all.filter((c) => c.branchParent).map((c) => c.branchParent!),
+    ),
+  })
 
-  // Create the branch from the base on first checkout of this git branch.
-  let created = false
-  if (
-    !isBase &&
-    !(await containerManager.exists(target, { engine: config.engine }))
-  ) {
-    await branchManager.createBranch({
-      source: config.baseContainer,
-      name: target,
-      port: config.stablePort,
-      start: false,
-      gitBranch,
-    })
-    created = true
+  const result: Omit<SyncResult, 'connectionString'> = {
+    gitBranch,
+    container: containerNameForBranch(config, gitBranch),
+    isBase: containerNameForBranch(config, gitBranch) === config.baseContainer,
+    created: false,
+    createdContainers: [],
+    resetContainers: [],
+    stopped: [],
+    deleted: [],
   }
 
-  // Stop whichever repo branch is currently on the stable port (not the target).
-  for (const c of await repoContainers(config)) {
-    if (c.name === target) continue
-    if (await processManager.isRunning(c.name, { engine: c.engine })) {
-      await stopContainer(c)
+  for (const action of actions) {
+    switch (action.type) {
+      case 'create':
+        await branchManager.createBranch({
+          source: action.parent,
+          name: action.name,
+          port: config.stablePort,
+          start: false,
+          gitBranch: action.gitBranch,
+        })
+        result.createdContainers.push(action.name)
+        if (action.name === result.container) result.created = true
+        break
+      case 'reset':
+        await branchManager.resetBranch(action.name)
+        result.resetContainers.push(action.name)
+        break
+      case 'stop':
+      case 'delete': {
+        const c = await containerManager.getConfig(action.name)
+        if (!c) break
+        if (action.type === 'delete') {
+          await branchManager.deleteBranch(action.name, { cascade: false })
+          result.deleted.push(action.name)
+        } else if (
+          await processManager.isRunning(c.name, { engine: c.engine })
+        ) {
+          await stopContainer(c)
+          result.stopped.push(action.name)
+        }
+        break
+      }
+      case 'start': {
+        const c = await containerManager.getConfig(action.name)
+        if (!c) {
+          throw new Error(
+            `Target container "${action.name}" not found after sync.`,
+          )
+        }
+        if (!(await processManager.isRunning(c.name, { engine: c.engine }))) {
+          await startContainer(c)
+        }
+        break
+      }
+      default:
+        assertExhaustive(action)
     }
   }
 
-  // Start the target on the stable port.
-  const targetConfig = await containerManager.getConfig(target)
+  const targetConfig = await containerManager.getConfig(result.container)
   if (!targetConfig) {
-    throw new Error(`Target container "${target}" not found after sync.`)
+    throw new Error(
+      `Target container "${result.container}" not found after sync.`,
+    )
   }
-  const running = await processManager.isRunning(target, {
-    engine: targetConfig.engine,
-  })
-  if (!running) {
-    await startContainer(targetConfig)
-  }
-
   logDebug(
-    `git-branch-sync: ${gitBranch} -> ${target} on port ${config.stablePort}`,
+    `git-branch-sync: ${gitBranch} -> ${result.container} on port ${config.stablePort}`,
   )
   return {
-    gitBranch,
-    container: target,
-    isBase,
-    created,
+    ...result,
     connectionString: getEngine(targetConfig.engine).getConnectionString(
       targetConfig,
     ),
@@ -369,26 +684,17 @@ export async function sync(options: {
 export async function prune(options: {
   cwd?: string
 }): Promise<{ deleted: string[] }> {
-  const cwd = options.cwd ?? process.cwd()
-  const repoRoot = await findRepoRoot(cwd)
-  if (!repoRoot) {
-    throw new Error('Not a git repository.')
-  }
-  const config = await loadConfig(repoRoot)
-  if (!config) {
-    throw new Error('No branch config for this repo. Run "spindb branch init".')
-  }
+  const { repoRoot, config } = await requireRepoConfig(
+    options.cwd ?? process.cwd(),
+  )
 
   const gitBranches = new Set(await listLocalBranches(repoRoot))
-  const activeContainer = containerNameForBranch(
-    config,
-    await getCurrentBranch(repoRoot),
-  )
+  const keep = protectedContainers(config)
+  keep.add(containerNameForBranch(config, await getCurrentBranch(repoRoot)))
 
   const deleted: string[] = []
   for (const c of await repoContainers(config)) {
-    if (c.name === config.baseContainer) continue // never prune the base
-    if (c.name === activeContainer) continue // never prune the active branch
+    if (keep.has(c.name)) continue
     if (!c.gitBranch) continue
     if (!gitBranches.has(c.gitBranch)) {
       await branchManager.deleteBranch(c.name, { cascade: true })
