@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.80.0] - 2026-12-17
+
+### Added
+
+- New opt-in version lines from hostdb 0.52.0, selectable by exact version or line prefix: MariaDB 13.1 (13.1.2), Redis 8.12 (8.12.2), Valkey 9.2 (9.2.2) and MySQL 26.10 (26.10.0.1, no Intel Mac build). Other aliases are unchanged unless listed below.
+- New patch releases by exact version: DuckDB 2.0.1, MariaDB 10.11.20 and 11.4.14, Meilisearch 1.57.0, Redis 8.4.10 and 7.4.12.
+
+### Changed
+
+- SQLite `3`, the default, now resolves to 3.55.0.
+
+### Security
+
+- The Valkey `8`, `8.0`, `9` and `9.0` aliases now select 8.0.14 and 9.0.9, the releases with the December 2026 security fixes. Existing containers keep their pinned binary until they are recreated or repinned.
+
 ## [0.79.0] - 2026-12-17
 
 ### Added
