@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.81.0] - 2026-12-17
+
+### Fixed
+
+- `branch sync` no longer moves a repo database to another port when the stable port is busy. It now fails with an error, so your app's connection string keeps pointing at the right database. Previously, an engine-reported port conflict could restart the database on a new port and save that port.
+
 ## [0.80.0] - 2026-12-17
 
 ### Added
