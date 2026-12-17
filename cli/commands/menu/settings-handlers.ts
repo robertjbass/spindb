@@ -295,6 +295,111 @@ async function handleUpdateCheckSettings(): Promise<void> {
 }
 
 /**
+ * Start on login (opt-in). The menu only turns the login item on or off;
+ * registering repos and databases stays on the CLI, where the repo path is
+ * the current directory.
+ */
+async function handleStartOnLoginSettings(): Promise<void> {
+  const m = await import('../../../core/start-on-login')
+  const settings = await m.getSettings()
+  const registered = [
+    ...settings.repos.map((r) => `repo ${r}`),
+    ...settings.containers,
+  ]
+
+  console.clear()
+  console.log(header('Start on Login'))
+  console.log()
+  console.log(
+    chalk.gray(
+      '  Off unless you turn it on. At login it only starts the registered',
+    ),
+  )
+  console.log(
+    chalk.gray(
+      "  databases (for a git repo, its checked-out branch's database).",
+    ),
+  )
+  console.log()
+  console.log(
+    `  Current status: ${settings.enabled ? chalk.green('On') : chalk.yellow('Off')}`,
+  )
+  console.log()
+  if (registered.length === 0) {
+    console.log(chalk.gray('  Nothing registered yet. Register with:'))
+    console.log(
+      chalk.gray(
+        '    spindb config start-on-login add          # in a git repo',
+      ),
+    )
+    console.log(
+      chalk.gray(
+        '    spindb config start-on-login add <name>   # one database',
+      ),
+    )
+  } else {
+    console.log(chalk.gray('  Registered:'))
+    for (const r of registered) console.log(chalk.gray(`    ${r}`))
+  }
+  console.log()
+
+  const choices: MenuChoice[] = [
+    {
+      name: settings.enabled
+        ? `Turn on ${chalk.green('(current)')}`
+        : 'Turn on',
+      value: 'enable',
+    },
+    {
+      name: !settings.enabled
+        ? `Turn off ${chalk.green('(current)')}`
+        : 'Turn off',
+      value: 'disable',
+    },
+    new inquirer.Separator(),
+    {
+      name: `${chalk.blue('\u2190')} Back`,
+      value: 'back',
+    },
+  ]
+
+  const { action } = await escapeablePrompt<{ action: string }>([
+    {
+      type: 'list',
+      name: 'action',
+      message: 'Start on login:',
+      choices,
+      pageSize: getPageSize(),
+    },
+  ])
+
+  if (action === 'back') return
+
+  console.log()
+  try {
+    if (action === 'enable') {
+      const launch = m.resolveLaunchCommand()
+      const { path } = await m.installLoginItem(launch)
+      await m.saveSettings({ ...settings, enabled: true, launch })
+      console.log(uiSuccess('Start on login is on'))
+      console.log(chalk.gray(`  Login item: ${path}`))
+    } else {
+      await m.uninstallLoginItem()
+      await m.saveSettings({
+        enabled: false,
+        repos: settings.repos,
+        containers: settings.containers,
+      })
+      console.log(uiInfo('Start on login is off'))
+    }
+  } catch (error) {
+    console.log(chalk.red(`  ${(error as Error).message}`))
+  }
+  console.log()
+  await pressEnterToContinue()
+}
+
+/**
  * Handle the main settings menu.
  * This is accessible from the main menu and from `spindb config` / `spindb configure`.
  */
@@ -307,6 +412,7 @@ export async function handleSettings(): Promise<void> {
     ])
     const currentIconMode = config.preferences?.iconMode || 'ascii'
     const updateCheckEnabled = cached.autoCheckEnabled !== false
+    const startOnLogin = config.startOnLogin?.enabled === true
 
     console.clear()
     console.log(header('Settings'))
@@ -330,6 +436,10 @@ export async function handleSettings(): Promise<void> {
       {
         name: `Update checks: ${updateCheckEnabled ? chalk.green('enabled') : chalk.yellow('disabled')}`,
         value: 'update-check',
+      },
+      {
+        name: `Start on login: ${startOnLogin ? chalk.green('on') : chalk.gray('off')}`,
+        value: 'start-on-login',
       },
       new inquirer.Separator(),
       {
@@ -363,6 +473,9 @@ export async function handleSettings(): Promise<void> {
         break
       case 'update-check':
         await handleUpdateCheckSettings()
+        break
+      case 'start-on-login':
+        await handleStartOnLoginSettings()
         break
       case 'back':
         return

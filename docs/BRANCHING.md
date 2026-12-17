@@ -167,3 +167,20 @@ Mirror Mode requires both `--production-branch` and `--staging-branch`; spindb d
 - **Minimal state.** The only file written is `.spindb/branch.json` at the repo root (`version: 2`, `mode`, `baseContainer`, `engine`, `stablePort`, `stagingBranch`, `productionBranch`, `forkFrom`, `onSwitch`, `resetStagingOnNewFeature`, plus `mainBranch` for older spindb). **Commit it** (it is not gitignored); teammates run `spindb branch hooks install` after cloning. Version 1 files keep working as Local Mode. Which branches exist and which is active are derived from spindb's registry, so there's nothing to drift.
 - **Chain-safe hook.** `branch init` adds a managed block to `.git/hooks/post-checkout` (preserving any existing hook). The block is POSIX `sh`, so it also runs under Git Bash on Windows, and it only fires on a branch checkout — never blocking the checkout if spindb isn't installed.
 - **Server engines only.** The stable-port model doesn't apply to file-based engines (SQLite/DuckDB), which have no port — `branch init` rejects them.
+- **The stable port never moves.** If another process holds it, `branch sync` fails with an error instead of starting the database on a different port your app would not connect to.
+
+### Start on login (opt-in)
+
+Off unless you turn it on. Register what should come up when you log in, then enable the login item:
+
+```bash
+spindb config start-on-login add            # this repo (after branch init)
+spindb config start-on-login add cache      # any other database, by name
+spindb config start-on-login enable         # install the login item
+spindb config start-on-login status         # what would start, and any problems
+spindb config start-on-login disable        # remove the login item (registrations are kept)
+```
+
+At login, spindb starts the database of each registered repo's checked-out branch (the one `branch sync` last put on the stable port) and each registered database. It only starts: it never creates, resets, stops or deletes anything, it never moves a port, and it skips with a log line anything it cannot start (a missing repo, a detached HEAD, a branch whose database does not exist yet, a busy port). The log is `~/.spindb/logs/start-on-login.log`.
+
+The login item is a LaunchAgent on macOS, a systemd user unit (or an XDG autostart entry without user systemd) on Linux, and an `HKCU\...\Run` value on Windows; none needs admin rights. It records the absolute Node and spindb paths at `enable`, so after a Node upgrade `status` reports stale paths: run `enable` again.

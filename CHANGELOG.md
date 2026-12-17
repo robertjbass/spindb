@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.81.0] - 2026-12-17
+
+### Added
+
+- Opt-in start on login: `spindb config start-on-login add` registers a git repo set up with `branch init` (its checked-out branch's database starts) or `add <name>` a database; `enable` installs one login item for your user (macOS LaunchAgent, Linux systemd user unit or XDG autostart entry, Windows `HKCU` Run value) and `disable` removes it. Off by default; nothing else turns it on. At login it only starts databases, on their own ports, and logs what it skipped to `~/.spindb/logs/start-on-login.log`. `status` (with `--json`) shows what would start and flags stale Node paths after an upgrade. The settings menu has an on/off toggle.
+
+### Fixed
+
+- `branch sync` no longer moves a repo database to another port when the stable port is busy; it fails with an error instead, so the app's connection string keeps pointing at the right database.
+
 ## [0.80.0] - 2026-12-17
 
 ### Added

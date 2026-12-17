@@ -13,6 +13,7 @@ import { uiError, uiSuccess, header, uiInfo } from '../ui/theme'
 import { getEngineIcon } from '../constants'
 import { createSpinner } from '../ui/spinner'
 import { handleSettings } from './menu/settings-handlers'
+import { startOnLoginCommand } from './start-on-login'
 import type { BinaryTool } from '../../types'
 
 // Helper to display a tool's config
@@ -313,6 +314,7 @@ export const configCommand = new Command('config')
         }
       }),
   )
+  .addCommand(startOnLoginCommand)
   .addCommand(
     new Command('update-check')
       .description('Enable or disable automatic update checks on startup')

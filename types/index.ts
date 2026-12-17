@@ -731,6 +731,21 @@ export type SpinDBConfig = {
   }
   // User preferences (icon mode, etc.)
   preferences?: SpinDBPreferences
+  // Opt-in "start on login" (off unless `spindb config start-on-login enable`)
+  startOnLogin?: StartOnLoginSettings
+}
+
+/**
+ * What starts at login. `repos` are absolute git repo roots set up with
+ * `spindb branch init` (their checked-out branch's database starts);
+ * `containers` are plain container names. `launch` is the exact command the
+ * OS login item runs, recorded at enable so `status` can spot stale paths.
+ */
+export type StartOnLoginSettings = {
+  enabled: boolean
+  repos: string[]
+  containers: string[]
+  launch?: { node: string; args: string[]; env: Record<string, string> }
 }
 
 /**

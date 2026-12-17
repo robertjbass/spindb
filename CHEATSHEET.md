@@ -996,6 +996,11 @@ spindb config path psql                 # Show path for a tool
 spindb config update-check              # Show update check status
 spindb config update-check on           # Enable update checks
 spindb config update-check off          # Disable update checks
+spindb config start-on-login             # Opt-in start on login: status (off by default)
+spindb config start-on-login add         # Start this git repo's active branch DB at login
+spindb config start-on-login add mydb    # Start a database at login
+spindb config start-on-login rm mydb     # Unregister (rm --repo <path> for a repo)
+spindb config start-on-login enable      # Install the login item (disable removes it)
 ```
 
 ### Environment variables
