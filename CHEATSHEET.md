@@ -583,7 +583,10 @@ spindb branch delete mydb --cascade     # Delete a branch and its whole subtree
 Your git branch drives your database branch on a **stable port**, so your `DATABASE_URL` never changes. Server engines only.
 
 ```bash
-spindb branch init --base mydb          # Wire this repo: writes .spindb/branch.json + post-checkout hook
+spindb branch init mydb                 # Wire this repo (Local Mode): writes .spindb/branch.json + post-checkout hook
+spindb branch init mydb --engine postgresql --port 5432   # Create the base in the same step
+spindb branch init mydb --mode mirror --production-branch main --staging-branch dev
+#   --fork-from <branch>  --on-switch stop|delete  --reset-staging-on-new-feature  --no-hooks  --json
 # from now on, just use git:
 git checkout -b feature/x               # hook swaps mydb__feature-x onto the stable port
 git checkout main                       # hook swaps the base back
