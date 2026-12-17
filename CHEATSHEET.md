@@ -49,10 +49,14 @@ spindb start mydb --no-auth             # Disable auth: restore default no-auth 
 spindb start mydb --memory-budget-mb 256  # Run lean within a 256MB budget (0 clears it, persisted)
 spindb start mydb --no-recreate-database  # Leave a dropped primary database missing (default recreates it)
 spindb start mydb --strict-port         # Fail if the configured port is in use instead of moving
+spindb start --was-running              # Start everything that was running before a restart (same ports)
+spindb start --was-running --dry-run --json  # Only list them, for scripts
 spindb stop mydb                        # Stop container
 spindb stop --all                       # Stop all containers
 spindb delete mydb -f                   # Force delete (stops if running, skips prompt)
 spindb list                             # List all containers
+spindb list --running                   # Only containers running now
+spindb list --was-running               # Running when the machine last shut down or restarted
 spindb info mydb                        # Show container details
 spindb ports                            # Show ports for all containers
 spindb ports mydb                       # Show ports for one container
@@ -1238,6 +1242,34 @@ spindb delete mydb -f && spindb create mydb --start
 ```
 
 ## Scripting & Automation
+
+### Bring databases back after a restart
+
+spindb never installs anything that runs at login. A database counts as "was running" when its saved status is still running but its process is gone: it was up when the machine shut down, restarted or crashed, and was never stopped with `spindb stop`.
+
+```bash
+spindb list --was-running               # See what was running
+spindb start --was-running              # Start it all again, each on its own port
+```
+
+To do this automatically at login, add that command to your own login setup, for example:
+
+```bash
+# macOS or Linux shell profile (~/.zprofile, ~/.profile): runs once per login shell
+spindb start --was-running >/dev/null 2>&1 &
+
+# Linux, systemd user unit (~/.config/systemd/user/spindb-was-running.service), then:
+#   systemctl --user enable spindb-was-running
+# [Service]
+# Type=oneshot
+# RemainAfterExit=yes
+# KillMode=process        # keep the started databases alive when the run exits
+# ExecStart=/absolute/path/to/spindb start --was-running
+# [Install]
+# WantedBy=default.target
+```
+
+On macOS a LaunchAgent with `RunAtLoad` works the same way; on Windows, a Task Scheduler task "At log on" running `spindb start --was-running`. Use absolute paths there: login environments have a minimal `PATH`.
 
 ### Scripting Patterns
 
