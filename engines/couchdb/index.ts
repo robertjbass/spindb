@@ -347,6 +347,26 @@ export function patchCouchDBConfig(
 }
 
 /**
+ * Which readiness request CouchDB rejected, with its status and reason
+ * (e.g. `GET /_up: 401 unauthorized (Name or password is incorrect.)`).
+ * A 401 means the credentials were not accepted at that moment; a 403
+ * "locked" means CouchDB's brute-force lockout tripped.
+ */
+function describeRejection(
+  request: string,
+  response: { status: number; data: unknown },
+): string {
+  const data = response.data as { error?: unknown; reason?: unknown } | null
+  const error = typeof data?.error === 'string' ? ` ${data.error}` : ''
+  const reason = typeof data?.reason === 'string' ? ` (${data.reason})` : ''
+  return `${request}: ${response.status}${error}${reason}`
+}
+
+function readinessRejectedMessage(detail: string): string {
+  return `CouchDB rejected the readiness check (${detail}). Verify the saved admin credentials before restarting.`
+}
+
+/**
  * Generate container-specific vm.args with unique Erlang node name
  * Each CouchDB instance needs a unique node name to avoid conflicts
  */
@@ -1027,12 +1047,8 @@ export class CouchDBEngine extends BaseEngine {
               }
             }
 
-            if (ready === 'unauthorized') {
-              reject(
-                new Error(
-                  'CouchDB rejected the readiness check. Verify the saved admin credentials before restarting.',
-                ),
-              )
+            if (typeof ready === 'object') {
+              reject(new Error(readinessRejectedMessage(ready.rejected)))
               return
             }
             reject(
@@ -1076,7 +1092,7 @@ export class CouchDBEngine extends BaseEngine {
       }
     }
 
-    if (ready === 'unauthorized') {
+    if (typeof ready === 'object') {
       if (proc.exitCode === null && proc.signalCode === null)
         proc.kill('SIGTERM')
       try {
@@ -1085,9 +1101,7 @@ export class CouchDBEngine extends BaseEngine {
       } catch (error) {
         logDebug(`CouchDB PID cleanup: ${String(error)}`)
       }
-      throw new Error(
-        'CouchDB rejected the readiness check. Verify the saved admin credentials before restarting.',
-      )
+      throw new Error(readinessRejectedMessage(ready.rejected))
     }
 
     throw new Error(
@@ -1119,7 +1133,7 @@ export class CouchDBEngine extends BaseEngine {
     port: number,
     adminAuth: LocalCouchDBAuth | null = null,
     timeoutMs = 30000,
-  ): Promise<boolean | 'unauthorized'> {
+  ): Promise<boolean | { rejected: string }> {
     const startTime = Date.now()
     const checkInterval = 500
 
@@ -1148,7 +1162,7 @@ export class CouchDBEngine extends BaseEngine {
             adminAuth,
           )
           if (upResponse.status === 401 || upResponse.status === 403)
-            return 'unauthorized'
+            return { rejected: describeRejection('GET /_up', upResponse) }
         }
         let upOk = false
         if (upResponse.status === 200) {
@@ -1171,7 +1185,9 @@ export class CouchDBEngine extends BaseEngine {
             challenged &&
             (readProbe.status === 401 || readProbe.status === 403)
           )
-            return 'unauthorized'
+            return {
+              rejected: describeRejection('GET read probe', readProbe),
+            }
           if (readProbe.status !== 404 && readProbe.status !== 401) {
             logDebug(
               `CouchDB _up ok but read probe returned ${readProbe.status} ` +
@@ -1207,7 +1223,9 @@ export class CouchDBEngine extends BaseEngine {
             challenged &&
             (putResponse.status === 401 || putResponse.status === 403)
           )
-            return 'unauthorized'
+            return {
+              rejected: describeRejection('PUT write probe', putResponse),
+            }
           if (
             putResponse.status === 201 ||
             putResponse.status === 412 ||
