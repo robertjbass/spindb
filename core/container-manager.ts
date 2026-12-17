@@ -403,6 +403,24 @@ export class ContainerManager {
     return containers
   }
 
+  /**
+   * Server containers whose saved status is still "running" but whose
+   * process is gone: what was running when the machine last shut down or
+   * restarted (or what crashed). Only an explicit stop saves "stopped", and
+   * list() reports the live status without saving it, so the saved value
+   * survives until the next start or stop.
+   */
+  async listWasRunning(): Promise<ContainerConfig[]> {
+    const wasRunning: ContainerConfig[] = []
+    for (const c of await this.list()) {
+      if (c.status !== 'stopped') continue
+      if (isRemoteContainer(c) || isFileBasedEngine(c.engine)) continue
+      const saved = await this.getConfig(c.name, { engine: c.engine })
+      if (saved?.status === 'running') wasRunning.push(c)
+    }
+    return wasRunning
+  }
+
   async delete(name: string, options: DeleteOptions = {}): Promise<void> {
     const { force = false } = options
 
