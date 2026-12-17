@@ -1,5 +1,39 @@
 # Changelog
 
+## [0.80.0] - 2026-12-17
+
+### Added
+
+- New opt-in version lines from hostdb 0.52.0, selectable by exact version or line prefix: MariaDB 13.1 (13.1.2), Redis 8.12 (8.12.2), Valkey 9.2 (9.2.2) and MySQL 26.10 (26.10.0.1, no Intel Mac build). Other aliases are unchanged unless listed below.
+- New patch releases by exact version: DuckDB 2.0.1, MariaDB 10.11.20 and 11.4.14, Meilisearch 1.57.0, Redis 8.4.10 and 7.4.12.
+
+### Changed
+
+- SQLite `3`, the default, now resolves to 3.55.0.
+
+### Security
+
+- The Valkey `8`, `8.0`, `9` and `9.0` aliases now select 8.0.14 and 9.0.9, the releases with the December 2026 security fixes. Existing containers keep their pinned binary until they are recreated or repinned.
+
+### Fixed
+
+- Git-driven branching no longer drops data because of a setting in the committed `.spindb/branch.json`. `onSwitch: "delete"` and `resetStagingOnNewFeature` now also need this clone's own opt-in (`git config spindb.onSwitch delete`, `git config spindb.resetStagingOnNewFeature true`); `branch init` sets it for the clone that runs it. Without it, sync stops the database you leave, keeps staging and prints a notice.
+- `branch sync` refuses, with an error naming both branches, when two git branches map to the same database name (`dev/test` and `dev-test`), instead of resetting or forking from the other branch's data.
+- `branch prune` never deletes a database whose git branch still exists. Previously pruning a gone fork parent cascaded into its children; now that parent is kept and reported in `skipped` while a child is in use.
+
+## [0.79.0] - 2026-12-17
+
+### Added
+
+- `spindb branch init` modes. Local Mode (default) keeps the base as the local staging database and primary: the staging branch and the optional `--production-branch` both use it, and every other branch forks from it. Mirror Mode (`--mode mirror --production-branch main --staging-branch dev`) maps production to the base, gives staging its own database, and forks feature branches from `--fork-from` (default: staging).
+- `branch init` flags `--on-switch stop|delete`, `--reset-staging-on-new-feature` (Mirror Mode), `--no-hooks`, `--base`, and `--engine` with `--db-version`, `--port`, `--database` to create the base container in the same step. Every walkthrough answer is now a flag, and `--json` returns the full config.
+- `branch sync --json` reports `createdContainers`, `resetContainers`, `stopped` and `deleted`; `branch status` shows the mode and branch roles.
+
+### Changed
+
+- `.spindb/branch.json` is written as version 2. Version 1 files keep working unchanged as Local Mode, and version 2 files keep a `mainBranch` field so older spindb still reads them.
+- `branch init` without a base name errors with a fix hint when there is no TTY, instead of failing on a prompt.
+
 ## [0.78.13] - 2026-12-16
 
 ### Fixed
