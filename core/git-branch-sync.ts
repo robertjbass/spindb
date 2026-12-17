@@ -36,7 +36,8 @@ import { join, isAbsolute } from 'path'
 import { spawnAsync } from './spawn-utils'
 import { containerManager } from './container-manager'
 import { processManager } from './process-manager'
-import { startContainerWithRetry } from './start-with-retry'
+import { startWithRetry } from './start-with-retry'
+import { isPortInUseError } from './fs-error-utils'
 import { branchManager } from './branch-manager'
 import { getEngine } from '../engines'
 import { logDebug } from './error-handler'
@@ -580,7 +581,24 @@ export async function uninstallHooks(repoRoot: string): Promise<void> {
 // ---- container lifecycle (mirrors branch-manager; kept local to avoid a cycle) ----
 
 async function startContainer(config: ContainerConfig): Promise<void> {
-  await startContainerWithRetry(getEngine(config.engine), config)
+  // Strict: every repo DB shares the stable port, so a busy port must fail
+  // loudly instead of moving this DB to a port the app never connects to.
+  const result = await startWithRetry({
+    engine: getEngine(config.engine),
+    config,
+    strictPort: true,
+  })
+  if (!result.success) {
+    if (isPortInUseError(result.error)) {
+      throw new Error(
+        `Port ${config.port} is in use by another process, so ${config.name} cannot take the stable port. Free it (see: lsof -i :${config.port}) and run "spindb branch sync" again.`,
+      )
+    }
+    throw (
+      result.error ??
+      new Error(`Failed to start ${config.name} on port ${config.port}`)
+    )
+  }
   await containerManager.updateConfig(config.name, { status: 'running' })
 }
 

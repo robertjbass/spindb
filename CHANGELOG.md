@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.81.0] - 2026-12-17
+
+### Added
+
+- `spindb list --running` lists only containers running now, and `spindb list --was-running` lists the ones that were running when the machine last shut down or restarted (saved status still running, no live process; `spindb stop` clears it). Both support `--json`.
+- `spindb start --was-running` starts all of those again, one at a time, each on its own port (never moved). With `--dry-run` it only lists them, and `--json` reports `started` and `failed`. spindb installs nothing that runs at login; CHEATSHEET.md has a short recipe for adding it to your own login setup.
+
+### Fixed
+
+- `branch sync` no longer moves a repo database to another port when the stable port is busy. It now fails with an error, so your app's connection string keeps pointing at the right database. Previously, an engine-reported port conflict could restart the database on a new port and save that port.
+
 ## [0.80.0] - 2026-12-17
 
 ### Added

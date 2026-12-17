@@ -1,4 +1,5 @@
 import { Command } from 'commander'
+import { spawn } from 'child_process'
 import chalk from 'chalk'
 import { containerManager } from '../../core/container-manager'
 import { processManager } from '../../core/process-manager'
@@ -28,6 +29,148 @@ export function reportStartNotices(
     if (options.json) console.error(notice)
     else console.log(uiWarning(notice))
   }
+}
+
+type WasRunningOutcome = {
+  name: string
+  engine: string
+  port: number
+  connectionString?: string
+  error?: string
+}
+
+/**
+ * Start one container through this same CLI (`spindb start <name> --json
+ * --strict-port`), so every start path (binaries, pins, auth, readiness)
+ * stays in one place. Strict: a database comes back on the port it had.
+ */
+async function startViaCli(
+  name: string,
+): Promise<{ ok: boolean; json: Record<string, unknown> | null }> {
+  const args = [
+    ...process.execArgv,
+    process.argv[1],
+    'start',
+    name,
+    '--json',
+    '--strict-port',
+    '--force',
+  ]
+  const { stdout, code } = await new Promise<{ stdout: string; code: number }>(
+    (resolvePromise, reject) => {
+      const child = spawn(process.execPath, args, {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      let out = ''
+      child.stdout.on('data', (chunk: Buffer) => {
+        out += chunk.toString()
+      })
+      child.on('error', reject)
+      child.on('close', (exitCode) =>
+        resolvePromise({ stdout: out, code: exitCode ?? 1 }),
+      )
+    },
+  )
+  let json: Record<string, unknown> | null = null
+  const lines = stdout.trim().split('\n')
+  for (let i = lines.length - 1; i >= 0 && !json; i--) {
+    try {
+      const parsed = JSON.parse(lines[i])
+      if (parsed && typeof parsed === 'object') json = parsed
+    } catch {
+      // not the JSON line
+    }
+  }
+  if (!json) {
+    try {
+      json = JSON.parse(stdout)
+    } catch {
+      // pretty-printed or no JSON at all
+    }
+  }
+  return { ok: code === 0, json }
+}
+
+/**
+ * `spindb start --was-running`: start every server container that was
+ * running when the machine last shut down or restarted (saved status
+ * "running", no live process). With --dry-run, only list them, for scripts.
+ */
+async function startWasRunning(options: {
+  name?: string
+  json?: boolean
+  dryRun?: boolean
+}): Promise<void> {
+  if (options.name) {
+    return exitWithError({
+      message: 'Pass a container name or --was-running, not both.',
+      json: options.json,
+    })
+  }
+  const targets = await containerManager.listWasRunning()
+  const summary = targets.map((c) => ({
+    name: c.name,
+    engine: c.engine,
+    port: c.port,
+  }))
+
+  if (options.dryRun) {
+    if (options.json) {
+      console.log(JSON.stringify({ dryRun: true, wasRunning: summary }))
+    } else if (summary.length === 0) {
+      console.log(
+        uiInfo('Nothing was left running at the last shutdown or restart.'),
+      )
+    } else {
+      console.log(uiInfo('Would start:'))
+      for (const c of summary) {
+        console.log(
+          chalk.gray('  ') +
+            chalk.cyan(c.name.padEnd(24)) +
+            chalk.white(c.engine.padEnd(14)) +
+            chalk.green(String(c.port)),
+        )
+      }
+    }
+    return
+  }
+
+  const started: WasRunningOutcome[] = []
+  const failed: WasRunningOutcome[] = []
+  if (summary.length === 0 && !options.json) {
+    console.log(
+      uiInfo('Nothing was left running at the last shutdown or restart.'),
+    )
+  }
+
+  // Sequential: several cold starts at once compete for disk and CPU, and
+  // two databases sharing a port must not race for it.
+  for (const c of summary) {
+    const spinner = options.json ? null : createSpinner(`Starting ${c.name}...`)
+    spinner?.start()
+    const { ok, json } = await startViaCli(c.name)
+    if (ok) {
+      const connectionString =
+        typeof json?.connectionString === 'string'
+          ? json.connectionString
+          : undefined
+      started.push({ ...c, ...(connectionString ? { connectionString } : {}) })
+      spinner?.succeed(`Started ${c.name} on port ${c.port}`)
+    } else {
+      const error =
+        typeof json?.error === 'string' ? json.error : 'start failed'
+      failed.push({ ...c, error })
+      spinner?.fail(`Failed to start ${c.name}`)
+      if (!options.json) console.log(chalk.gray(`  ${error}`))
+    }
+  }
+
+  if (options.json) {
+    console.log(
+      JSON.stringify({ success: failed.length === 0, started, failed }),
+    )
+  }
+  if (failed.length > 0) process.exit(1)
 }
 
 export const startCommand = new Command('start')
@@ -60,6 +203,11 @@ export const startCommand = new Command('start')
     'Suppress PostgreSQL scheduled jobs for this server process only',
   )
   .option(
+    '--was-running',
+    'Start every container that was running when the machine last shut down or restarted (on its own port, never moved)',
+  )
+  .option('--dry-run', 'With --was-running: only list what would start')
+  .option(
     '--no-recreate-database',
     'Leave a missing primary database missing instead of recreating it empty (engines that can detect it; reported as primaryDatabase.state)',
   )
@@ -75,9 +223,24 @@ export const startCommand = new Command('start')
         strictPort?: boolean
         recreateDatabase?: boolean
         scheduledJobs?: boolean
+        wasRunning?: boolean
+        dryRun?: boolean
       },
     ) => {
       try {
+        if (options.wasRunning) {
+          return await startWasRunning({
+            name,
+            json: options.json,
+            dryRun: options.dryRun,
+          })
+        }
+        if (options.dryRun) {
+          return exitWithError({
+            message: '--dry-run works only with --was-running.',
+            json: options.json,
+          })
+        }
         let containerName = name
 
         if (!containerName) {
