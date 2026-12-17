@@ -794,6 +794,9 @@ branchCommand
           ),
         )
         console.log(chalk.gray('  ') + chalk.cyan(result.connectionString))
+        for (const notice of result.notices) {
+          console.log(uiWarning(notice))
+        }
       }
     } catch (error) {
       return exitWithError({
@@ -844,6 +847,9 @@ branchCommand
       console.log(keyValue('Maps to', st.target))
       console.log(keyValue('Active now', st.active ?? '(none running)'))
       console.log(keyValue('Hook installed', st.hooksInstalled ? 'yes' : 'no'))
+      for (const notice of st.notices) {
+        console.log(uiWarning(notice))
+      }
       console.log()
     } catch (error) {
       return exitWithError({
@@ -863,17 +869,22 @@ branchCommand
         ? null
         : createSpinner('Pruning orphaned branches...')
       spinner?.start()
-      const { deleted } = await gitPrune({})
+      const { deleted, skipped } = await gitPrune({})
       spinner?.succeed(
         deleted.length > 0
           ? `Pruned ${deleted.length} branch(es)`
           : 'Nothing to prune',
       )
       if (options.json) {
-        console.log(JSON.stringify({ success: true, deleted }))
+        console.log(JSON.stringify({ success: true, deleted, skipped }))
       } else {
         for (const name of deleted) {
           console.log(chalk.gray('  removed ') + name)
+        }
+        for (const skip of skipped) {
+          console.log(
+            chalk.gray('  kept ') + skip.name + chalk.gray(`: ${skip.reason}`),
+          )
         }
       }
     } catch (error) {

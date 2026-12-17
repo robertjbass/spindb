@@ -250,6 +250,94 @@ async function listLocalBranches(repoRoot: string): Promise<string[]> {
     .filter(Boolean)
 }
 
+// ---- local opt-in for destructive settings ----
+
+/**
+ * `.spindb/branch.json` is committed, so any branch you check out can change
+ * it. Settings that drop data (`onSwitch: delete`, `resetStagingOnNewFeature`)
+ * therefore only take effect when this clone opted in through its own,
+ * never-committed git config. `branch init` writes these keys.
+ */
+export const LOCAL_ON_SWITCH_KEY = 'spindb.onSwitch'
+export const LOCAL_RESET_STAGING_KEY = 'spindb.resetStagingOnNewFeature'
+
+export type LocalOptIn = {
+  onSwitch?: string
+  resetStagingOnNewFeature?: string
+}
+
+/**
+ * The config sync actually runs with: destructive repo settings fall back to
+ * the safe behavior unless the local opt-in matches. Pure, so it is unit-tested.
+ */
+export function applyLocalOptIn(
+  config: RepoBranchConfig,
+  local: LocalOptIn,
+): { config: RepoBranchConfig; notices: string[] } {
+  const notices: string[] = []
+  let effective = config
+  if (config.onSwitch === 'delete' && local.onSwitch !== 'delete') {
+    effective = { ...effective, onSwitch: 'stop' }
+    notices.push(
+      `onSwitch "delete" in .spindb/branch.json is not enabled on this clone, so the database you leave is stopped. Enable it with: git config ${LOCAL_ON_SWITCH_KEY} delete`,
+    )
+  }
+  if (
+    config.resetStagingOnNewFeature &&
+    local.resetStagingOnNewFeature !== 'true'
+  ) {
+    effective = { ...effective, resetStagingOnNewFeature: false }
+    notices.push(
+      `resetStagingOnNewFeature in .spindb/branch.json is not enabled on this clone, so staging is kept. Enable it with: git config ${LOCAL_RESET_STAGING_KEY} true`,
+    )
+  }
+  return { config: effective, notices }
+}
+
+async function readLocalGitConfig(
+  repoRoot: string,
+  key: string,
+): Promise<string | undefined> {
+  try {
+    return (
+      (await git(repoRoot, ['config', '--local', '--get', key])) || undefined
+    )
+  } catch {
+    return undefined
+  }
+}
+
+export async function readLocalOptIn(repoRoot: string): Promise<LocalOptIn> {
+  return {
+    onSwitch: await readLocalGitConfig(repoRoot, LOCAL_ON_SWITCH_KEY),
+    resetStagingOnNewFeature: await readLocalGitConfig(
+      repoRoot,
+      LOCAL_RESET_STAGING_KEY,
+    ),
+  }
+}
+
+async function writeLocalOptIn(
+  repoRoot: string,
+  config: RepoBranchConfig,
+): Promise<void> {
+  const entries: [string, string | undefined][] = [
+    [LOCAL_ON_SWITCH_KEY, config.onSwitch === 'delete' ? 'delete' : undefined],
+    [
+      LOCAL_RESET_STAGING_KEY,
+      config.resetStagingOnNewFeature ? 'true' : undefined,
+    ],
+  ]
+  for (const [key, value] of entries) {
+    if (value) {
+      await git(repoRoot, ['config', '--local', key, value])
+    } else {
+      // Exits non-zero when the key is already unset.
+      await git(repoRoot, ['config', '--local', '--unset', key]).catch(() => {})
+    }
+  }
+}
+
 // ---- repo config (.spindb/branch.json) ----
 
 function configDir(repoRoot: string): string {
@@ -352,8 +440,23 @@ export function planSync(options: {
   running: ReadonlySet<string>
   /** Names of containers that have child branches. */
   withChildren: ReadonlySet<string>
+  /** Container name -> the git branch recorded on it, when one is. */
+  owners?: ReadonlyMap<string, string | undefined>
 }): SyncAction[] {
   const { config, gitBranch, existing, running, withChildren } = options
+  const owners = options.owners ?? new Map<string, string | undefined>()
+  // Different git branches can sanitize to the same container name
+  // (`dev/test` and `dev-test`). Never reuse, reset or fork from a database
+  // that belongs to another git branch.
+  const assertOwnedBy = (name: string, branch: string) => {
+    if (name === config.baseContainer) return
+    const owner = owners.get(name)
+    if (existing.has(name) && owner && owner !== branch) {
+      throw new Error(
+        `Database "${name}" belongs to git branch "${owner}", but "${branch}" maps to the same name. Rename one of the git branches, or delete "${name}" with "spindb branch delete ${name}" if its data is no longer needed.`,
+      )
+    }
+  }
   if (gitBranch === 'HEAD') {
     // Detached HEAD (rebase, bisect, tag or sha checkout) is not a branch:
     // treating it as one would create "<base>__HEAD" and could delete or reset
@@ -368,11 +471,13 @@ export function planSync(options: {
   const actions: SyncAction[] = []
   const created = new Set<string>()
 
+  assertOwnedBy(target, gitBranch)
   if (!existing.has(target)) {
     const isStaging = target === staging
     const parentBranch = isStaging ? config.productionBranch! : config.forkFrom
     let parent = isStaging ? base : containerNameForBranch(config, parentBranch)
     if (parent === target) parent = base
+    if (parent !== base) assertOwnedBy(parent, parentBranch)
 
     if (!existing.has(parent)) {
       // The fork parent was never checked out: fork it from the base first.
@@ -391,6 +496,7 @@ export function planSync(options: {
       existing.has(staging) &&
       !created.has(staging)
     ) {
+      assertOwnedBy(staging, config.stagingBranch)
       actions.push({ type: 'reset', name: staging })
     }
     actions.push({ type: 'create', name: target, parent, gitBranch })
@@ -553,6 +659,8 @@ export async function initRepo(options: {
     modeOptions: options.modeOptions ?? {},
   })
   await saveConfig(repoRoot, config)
+  // Whoever runs init chose these settings, so this clone opts in.
+  await writeLocalOptIn(repoRoot, config)
   if (options.hooks !== false) {
     await installHooks(repoRoot)
   }
@@ -570,6 +678,8 @@ export type SyncResult = {
   resetContainers: string[]
   stopped: string[]
   deleted: string[]
+  /** Destructive repo settings skipped because this clone did not opt in. */
+  notices: string[]
   connectionString: string
 }
 
@@ -577,8 +687,12 @@ export async function sync(options: {
   cwd?: string
   fromHook?: boolean
 }): Promise<SyncResult> {
-  const { repoRoot, config } = await requireRepoConfig(
+  const { repoRoot, config: repoConfig } = await requireRepoConfig(
     options.cwd ?? process.cwd(),
+  )
+  const { config, notices } = applyLocalOptIn(
+    repoConfig,
+    await readLocalOptIn(repoRoot),
   )
 
   if (!(await containerManager.exists(config.baseContainer))) {
@@ -602,6 +716,7 @@ export async function sync(options: {
     withChildren: new Set(
       all.filter((c) => c.branchParent).map((c) => c.branchParent!),
     ),
+    owners: new Map(mine.map((c) => [c.name, c.gitBranch])),
   })
 
   const result: Omit<SyncResult, 'connectionString'> = {
@@ -613,6 +728,7 @@ export async function sync(options: {
     resetContainers: [],
     stopped: [],
     deleted: [],
+    notices,
   }
 
   for (const action of actions) {
@@ -681,27 +797,99 @@ export async function sync(options: {
   }
 }
 
+export type PruneSkip = { name: string; reason: string }
+
+/**
+ * Decide what `prune` deletes. A database is deleted only when its git branch
+ * is gone AND every database branched from it (at any depth) is deletable for
+ * the same reason, so a database whose git branch still exists is never
+ * removed through its parent. Returns deletions children-first. Pure.
+ */
+export function planPrune(options: {
+  config: RepoBranchConfig
+  /** Every registered container (not only this repo's). */
+  containers: ReadonlyArray<
+    Pick<ContainerConfig, 'name' | 'gitBranch' | 'branchParent'>
+  >
+  /** Local git branch names (includes branches checked out in worktrees). */
+  gitBranches: ReadonlySet<string>
+  currentBranch: string
+}): { deletions: string[]; skipped: PruneSkip[] } {
+  const { config, containers, gitBranches, currentBranch } = options
+  const keep = protectedContainers(config)
+  keep.add(containerNameForBranch(config, currentBranch))
+
+  const isGone = (c: (typeof containers)[number]) =>
+    isRepoContainer(config, c) &&
+    !keep.has(c.name) &&
+    Boolean(c.gitBranch) &&
+    !gitBranches.has(c.gitBranch!)
+
+  const children = new Map<string, string[]>()
+  for (const c of containers) {
+    if (!c.branchParent) continue
+    children.set(c.branchParent, [
+      ...(children.get(c.branchParent) ?? []),
+      c.name,
+    ])
+  }
+  const byName = new Map(containers.map((c) => [c.name, c]))
+
+  /** Descendants, children before parents. */
+  const descendants = (name: string, seen = new Set<string>()): string[] => {
+    const out: string[] = []
+    for (const child of children.get(name) ?? []) {
+      if (seen.has(child)) continue
+      seen.add(child)
+      out.push(...descendants(child, seen), child)
+    }
+    return out
+  }
+
+  const deletions: string[] = []
+  const skipped: PruneSkip[] = []
+  for (const c of containers) {
+    if (!isGone(c)) continue
+    const subtree = descendants(c.name)
+    const blocker = subtree.find((d) => {
+      const dc = byName.get(d)
+      return !dc || !isGone(dc)
+    })
+    if (blocker) {
+      skipped.push({
+        name: c.name,
+        reason: `"${blocker}" was branched from it and is still in use`,
+      })
+      continue
+    }
+    for (const name of [...subtree, c.name]) {
+      if (!deletions.includes(name)) deletions.push(name)
+    }
+  }
+  return { deletions, skipped }
+}
+
 export async function prune(options: {
   cwd?: string
-}): Promise<{ deleted: string[] }> {
+}): Promise<{ deleted: string[]; skipped: PruneSkip[] }> {
   const { repoRoot, config } = await requireRepoConfig(
     options.cwd ?? process.cwd(),
   )
 
-  const gitBranches = new Set(await listLocalBranches(repoRoot))
-  const keep = protectedContainers(config)
-  keep.add(containerNameForBranch(config, await getCurrentBranch(repoRoot)))
+  const { deletions, skipped } = planPrune({
+    config,
+    containers: await containerManager.list(),
+    gitBranches: new Set(await listLocalBranches(repoRoot)),
+    currentBranch: await getCurrentBranch(repoRoot),
+  })
 
   const deleted: string[] = []
-  for (const c of await repoContainers(config)) {
-    if (keep.has(c.name)) continue
-    if (!c.gitBranch) continue
-    if (!gitBranches.has(c.gitBranch)) {
-      await branchManager.deleteBranch(c.name, { cascade: true })
-      deleted.push(c.name)
-    }
+  for (const name of deletions) {
+    // Children come first, so no deletion ever cascades.
+    await branchManager.deleteBranch(name, { cascade: false })
+    deleted.push(name)
   }
-  return { deleted }
+  return { deleted, skipped }
 }
 
 export type GitBranchStatus = {
@@ -711,6 +899,8 @@ export type GitBranchStatus = {
   target: string
   hooksInstalled: boolean
   active?: string
+  /** Destructive repo settings this clone has not opted in to. */
+  notices: string[]
 }
 
 export async function status(options: {
@@ -738,5 +928,6 @@ export async function status(options: {
     target: containerNameForBranch(config, gitBranch),
     hooksInstalled: await hooksInstalled(repoRoot),
     active,
+    notices: applyLocalOptIn(config, await readLocalOptIn(repoRoot)).notices,
   }
 }
