@@ -457,7 +457,24 @@ describe('CouchDB Integration Tests', () => {
 
       const restartedConfig = await containerManager.getConfig(containerName)
       assert(restartedConfig !== null, 'Restarted config should exist')
-      await engine.start(restartedConfig!)
+      try {
+        await engine.start(restartedConfig!)
+      } catch (error) {
+        // Rare CI-only rejection of valid credentials right after restart:
+        // print CouchDB's own log so the next failure shows the cause.
+        const logFile = join(
+          paths.getContainerPath(containerName, { engine: ENGINE }),
+          'log',
+          'couchdb.log',
+        )
+        const log = await readFile(logFile, 'utf8').catch(
+          (readError: Error) => `(no log: ${readError.message})`,
+        )
+        console.log(
+          `CouchDB log tail for ${containerName}:\n${log.split('\n').slice(-80).join('\n')}`,
+        )
+        throw error
+      }
       await containerManager.updateConfig(containerName, { status: 'running' })
       const health = `http://127.0.0.1:${port}/_up`
       assertEqual(
