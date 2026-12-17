@@ -155,11 +155,15 @@ Other flags: `--on-switch stop|delete` (what happens to the DB you leave; `delet
 
 Mirror Mode requires both `--production-branch` and `--staging-branch`; spindb does not guess them.
 
+**Settings that drop data need a local opt-in.** `.spindb/branch.json` is committed, so any branch you check out can change it. `onSwitch: "delete"` and `resetStagingOnNewFeature` only take effect on a clone whose own git config enables them; otherwise sync stops the DB you leave, keeps staging and prints a notice. `branch init` sets the opt-in on the clone that runs it; teammates who want the same behavior run `git config spindb.onSwitch delete` or `git config spindb.resetStagingOnNewFeature true`.
+
+**Name collisions are refused.** Two git branches that sanitize to the same container name (`dev/test` and `dev-test`) never share, reset or fork from each other's DB: sync stops with an error naming both branches.
+
 ### How it works
 
 - **One live at a time.** Every git-branch DB is created from the base with the base's port baked in, but only the branch for the current git branch is *running* on that port. spindb only treats running containers as occupying a port, so the stopped siblings sharing it is fine.
 - **Deterministic naming.** Branches that use the base (see Modes) map to the base container itself; other branches map to `<base>__<sanitized-branch>` (e.g. `feature/login` → `myapp__feature-login`). A fork parent that was never checked out is created from the base first.
-- **On switch.** The DB you leave is stopped (default) or, with `--on-switch delete`, deleted when it is a feature DB without child branches. Gone git branches are cleaned by `spindb branch prune`.
+- **On switch.** The DB you leave is stopped (default) or, with `--on-switch delete`, deleted when it is a feature DB without child branches. Gone git branches are cleaned by `spindb branch prune`, which never deletes a DB whose git branch still exists: a gone DB that has a child still in use is kept and listed as `skipped`.
 - **Minimal state.** The only file written is `.spindb/branch.json` at the repo root (`version: 2`, `mode`, `baseContainer`, `engine`, `stablePort`, `stagingBranch`, `productionBranch`, `forkFrom`, `onSwitch`, `resetStagingOnNewFeature`, plus `mainBranch` for older spindb). **Commit it** (it is not gitignored); teammates run `spindb branch hooks install` after cloning. Version 1 files keep working as Local Mode. Which branches exist and which is active are derived from spindb's registry, so there's nothing to drift.
 - **Chain-safe hook.** `branch init` adds a managed block to `.git/hooks/post-checkout` (preserving any existing hook). The block is POSIX `sh`, so it also runs under Git Bash on Windows, and it only fires on a branch checkout — never blocking the checkout if spindb isn't installed.
 - **Server engines only.** The stable-port model doesn't apply to file-based engines (SQLite/DuckDB), which have no port — `branch init` rejects them.

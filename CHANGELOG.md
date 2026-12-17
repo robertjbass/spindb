@@ -15,6 +15,12 @@
 
 - The Valkey `8`, `8.0`, `9` and `9.0` aliases now select 8.0.14 and 9.0.9, the releases with the December 2026 security fixes. Existing containers keep their pinned binary until they are recreated or repinned.
 
+### Fixed
+
+- Git-driven branching no longer drops data because of a setting in the committed `.spindb/branch.json`. `onSwitch: "delete"` and `resetStagingOnNewFeature` now also need this clone's own opt-in (`git config spindb.onSwitch delete`, `git config spindb.resetStagingOnNewFeature true`); `branch init` sets it for the clone that runs it. Without it, sync stops the database you leave, keeps staging and prints a notice.
+- `branch sync` refuses, with an error naming both branches, when two git branches map to the same database name (`dev/test` and `dev-test`), instead of resetting or forking from the other branch's data.
+- `branch prune` never deletes a database whose git branch still exists. Previously pruning a gone fork parent cascaded into its children; now that parent is kept and reported in `skipped` while a child is in use.
+
 ## [0.79.0] - 2026-12-17
 
 ### Added

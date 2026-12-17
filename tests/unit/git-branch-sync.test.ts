@@ -17,6 +17,8 @@ import {
   planSync,
   isRepoContainer,
   protectedContainers,
+  applyLocalOptIn,
+  planPrune,
   type RepoBranchConfig,
   type RepoModeOptions,
 } from '../../core/git-branch-sync'
@@ -427,5 +429,102 @@ describe('git-branch-sync: planSync', () => {
       'app__dev',
       'app__release',
     ])
+  })
+})
+
+describe('git-branch-sync: destructive settings need local opt-in', () => {
+  const repo = {
+    ...MIRROR,
+    onSwitch: 'delete' as const,
+    resetStagingOnNewFeature: true,
+  }
+
+  it('falls back to stop and keep staging without a local opt-in', () => {
+    const { config, notices } = applyLocalOptIn(repo, {})
+    assert.equal(config.onSwitch, 'stop')
+    assert.equal(config.resetStagingOnNewFeature, false)
+    assert.equal(notices.length, 2)
+  })
+
+  it('keeps the repo settings when this clone opted in', () => {
+    const { config, notices } = applyLocalOptIn(repo, {
+      onSwitch: 'delete',
+      resetStagingOnNewFeature: 'true',
+    })
+    assert.equal(config.onSwitch, 'delete')
+    assert.equal(config.resetStagingOnNewFeature, true)
+    assert.deepEqual(notices, [])
+  })
+})
+
+describe('git-branch-sync: container name collisions', () => {
+  it('refuses to reset a staging name owned by another git branch', () => {
+    const config = {
+      ...build({
+        mode: 'mirror',
+        productionBranch: 'main',
+        stagingBranch: 'dev-test',
+      }),
+      resetStagingOnNewFeature: true,
+    }
+    assert.throws(
+      () =>
+        planSync({
+          config,
+          gitBranch: 'feat/x',
+          existing: new Set(['app', 'app__dev-test']),
+          running: new Set(),
+          withChildren: new Set(),
+          owners: new Map([['app__dev-test', 'dev/test']]),
+        }),
+      /belongs to git branch "dev\/test"/,
+    )
+  })
+})
+
+describe('git-branch-sync: planPrune', () => {
+  const config = build({
+    mode: 'mirror',
+    productionBranch: 'main',
+    stagingBranch: 'dev',
+    forkFrom: 'release2',
+  })
+
+  it('never deletes a database whose git branch still exists via its parent', () => {
+    const result = planPrune({
+      config,
+      containers: [
+        { name: 'app' },
+        { name: 'app__release', gitBranch: 'release', branchParent: 'app' },
+        {
+          name: 'app__feat-x',
+          gitBranch: 'feat/x',
+          branchParent: 'app__release',
+        },
+      ],
+      gitBranches: new Set(['main', 'dev', 'feat/x']),
+      currentBranch: 'dev',
+    })
+    assert.deepEqual(result.deletions, [])
+    assert.equal(result.skipped[0]?.name, 'app__release')
+  })
+
+  it('deletes a gone subtree children first', () => {
+    const result = planPrune({
+      config,
+      containers: [
+        { name: 'app' },
+        { name: 'app__release', gitBranch: 'release', branchParent: 'app' },
+        {
+          name: 'app__feat-x',
+          gitBranch: 'feat/x',
+          branchParent: 'app__release',
+        },
+      ],
+      gitBranches: new Set(['main', 'dev']),
+      currentBranch: 'dev',
+    })
+    assert.deepEqual(result.deletions, ['app__feat-x', 'app__release'])
+    assert.deepEqual(result.skipped, [])
   })
 })
