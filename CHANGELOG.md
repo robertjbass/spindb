@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.81.1] - 2026-12-17
+
+### Changed
+
+- When CouchDB rejects the saved admin credentials while starting, the error now names the request it rejected, the HTTP status and CouchDB's reason (for example `GET /_up: 401 unauthorized (Name or password is incorrect.)`, or a 403 when the brute-force lockout tripped), so a wrong password and a lockout are told apart.
+
 ## [0.81.0] - 2026-12-17
 
 ### Added
