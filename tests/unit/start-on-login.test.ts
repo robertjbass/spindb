@@ -178,13 +178,15 @@ describe('start-on-login: login item generators', () => {
   it('builds a oneshot systemd user unit with quoted, escaped args', () => {
     const unit = systemdUnit(LAUNCH)
     assert.match(unit, /Type=oneshot/)
+    assert.match(unit, /RemainAfterExit=yes/)
+    assert.match(unit, /KillMode=process/)
     assert.match(unit, /WantedBy=default\.target/)
     assert.match(
       unit,
       /ExecStart="\/opt\/node\/bin\/node" "\/opt\/spindb & co\/bin\.js" "config"/,
     )
     // % and $ would otherwise be expanded by systemd
-    assert.match(unit, /Environment="SPINDB_HOME=\/home\/u\/50%%\$\$x"/)
+    assert.match(unit, /Environment="SPINDB_HOME=\/home\/u\/50%%\$x"/)
   })
 
   it('builds an XDG autostart entry that sets env through env(1)', () => {

@@ -164,26 +164,37 @@ ${envEntries}
 `
 }
 
-/** systemd quoting: double quotes, escape \ and ", and $ / % specifiers. */
-function systemdQuote(value: string): string {
-  const inner = value
+/**
+ * systemd quoting: double quotes, escape \ and ", double % (specifiers).
+ * `$` is expanded only on ExecStart lines, so only those double it.
+ */
+function systemdQuote(value: string, options: { exec: boolean }): string {
+  let inner = value
     .replace(/\\/g, '\\\\')
     .replace(/"/g, '\\"')
-    .replace(/\$/g, '$$$$')
     .replace(/%/g, '%%')
+  if (options.exec) inner = inner.replace(/\$/g, '$$$$')
   return `"${inner}"`
 }
 
 export function systemdUnit(launch: LaunchCommand): string {
-  const exec = [launch.node, ...launch.args].map(systemdQuote).join(' ')
+  const exec = [launch.node, ...launch.args]
+    .map((a) => systemdQuote(a, { exec: true }))
+    .join(' ')
   const env = Object.entries(launch.env)
-    .map(([k, v]) => `Environment=${systemdQuote(`${k}=${v}`)}`)
+    .map(
+      ([k, v]) => `Environment=${systemdQuote(`${k}=${v}`, { exec: false })}`,
+    )
     .join('\n')
   return `[Unit]
 Description=Start spindb databases at login (spindb config start-on-login)
 
 [Service]
 Type=oneshot
+# The databases are detached children of this run. Without these, systemd
+# kills everything left in the unit's cgroup the moment the run exits.
+RemainAfterExit=yes
+KillMode=process
 ${env}
 ExecStart=${exec}
 
