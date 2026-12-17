@@ -399,6 +399,22 @@ describe('git-branch-sync: planSync', () => {
     )
   })
 
+  it('refuses a detached HEAD instead of treating it as a branch', () => {
+    const config = {
+      ...MIRROR,
+      onSwitch: 'delete' as const,
+      resetStagingOnNewFeature: true,
+    }
+    assert.throws(
+      () =>
+        plan(config, 'HEAD', {
+          existing: ['app', 'app__dev', 'app__feat-x'],
+          running: ['app__feat-x'],
+        }),
+      /Detached HEAD/,
+    )
+  })
+
   it('protects base, staging and the fork parent', () => {
     const config = build({
       mode: 'mirror',

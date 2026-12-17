@@ -354,6 +354,14 @@ export function planSync(options: {
   withChildren: ReadonlySet<string>
 }): SyncAction[] {
   const { config, gitBranch, existing, running, withChildren } = options
+  if (gitBranch === 'HEAD') {
+    // Detached HEAD (rebase, bisect, tag or sha checkout) is not a branch:
+    // treating it as one would create "<base>__HEAD" and could delete or reset
+    // the databases being left.
+    throw new Error(
+      'Detached HEAD: nothing to sync. Check out a branch, then run "spindb branch sync".',
+    )
+  }
   const base = config.baseContainer
   const target = containerNameForBranch(config, gitBranch)
   const staging = containerNameForBranch(config, config.stagingBranch)
