@@ -13,6 +13,7 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   generateCouchDBConfig,
+  hasUnhashedAdmin,
   patchCouchDBConfig,
 } from '../../engines/couchdb/index'
 
@@ -272,5 +273,39 @@ describe('CouchDB [log] writer', () => {
     const existing = ['[chttpd]', 'port = 5984'].join('\n')
     const patched = patchCouchDBConfig(existing, { port: 11500 })
     assert.doesNotMatch(patched, /\[log\]/)
+  })
+})
+
+describe('hasUnhashedAdmin', () => {
+  const ini = [
+    '[chttpd]',
+    'require_valid_user = true',
+    '',
+    '[admins]',
+    '; CouchDB 3.x requires admin account for privileged API operations',
+    'newadmin = plainpw',
+    'admin = -pbkdf2:sha256-6db893ca9ea6,abc,600000',
+    'legacy = -pbkdf2-abc,def,10',
+    '',
+    '[log]',
+    'newadmin = not-an-admin-line',
+  ].join('\n')
+
+  it('flags an admin CouchDB has not hashed yet', () => {
+    assert.equal(hasUnhashedAdmin(ini, 'newadmin'), true)
+  })
+
+  it('treats hashed admins as ready', () => {
+    assert.equal(hasUnhashedAdmin(ini, 'admin'), false)
+    assert.equal(hasUnhashedAdmin(ini, 'legacy'), false)
+  })
+
+  it('ignores users outside [admins] and missing sections', () => {
+    assert.equal(hasUnhashedAdmin(ini, 'someone'), false)
+    assert.equal(hasUnhashedAdmin('[chttpd]\nport = 1', 'admin'), false)
+  })
+
+  it('reads an [admins] section at the end of the file', () => {
+    assert.equal(hasUnhashedAdmin('[admins]\nadmin = admin\n', 'admin'), true)
   })
 })

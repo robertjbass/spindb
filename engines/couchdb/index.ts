@@ -367,6 +367,29 @@ function readinessRejectedMessage(detail: string): string {
 }
 
 /**
+ * Whether local.ini's `[admins]` section still holds `username` with a
+ * plaintext password. CouchDB 3.5 hashes a newly added admin in the
+ * background after the HTTP API is already serving, and writes the
+ * `-pbkdf2...` hash back to local.ini when done; until then that admin's
+ * logins get 401 "Name or password is incorrect". Hashed values start with
+ * `-` (`-pbkdf2-`, `-pbkdf2:sha256-`, `-hashed-`).
+ */
+export function hasUnhashedAdmin(
+  iniContent: string,
+  username: string,
+): boolean {
+  const section = iniContent.match(
+    /^\[admins\][^\n]*\n([\s\S]*?)(?=^\[|(?![\s\S]))/m,
+  )
+  if (!section) return false
+  for (const line of section[1].split('\n')) {
+    const match = line.match(/^\s*([^;=\s][^=]*?)\s*=\s*(.*?)\s*$/)
+    if (match && match[1] === username) return !match[2].startsWith('-')
+  }
+  return false
+}
+
+/**
  * Generate container-specific vm.args with unique Erlang node name
  * Each CouchDB instance needs a unique node name to avoid conflicts
  */
@@ -1027,7 +1050,13 @@ export class CouchDBEngine extends BaseEngine {
             // Non-fatal
           }
 
-          const ready = await this.waitForReady(port, savedAdminAuth)
+          const ready = await this.waitForReady({
+            port,
+            adminAuth: savedAdminAuth,
+            // No configPath: where Windows CouchDB persists the admin hash is
+            // unverified (not etc/local.ini, per CI), so skip the hash wait
+            // here. The boot race this guards against was only seen on Linux.
+          })
           if (settled) return
 
           if (ready === true) {
@@ -1083,7 +1112,11 @@ export class CouchDBEngine extends BaseEngine {
       // Non-fatal
     }
 
-    const ready = await this.waitForReady(port, savedAdminAuth)
+    const ready = await this.waitForReady({
+      port,
+      adminAuth: savedAdminAuth,
+      configPath,
+    })
 
     if (ready === true) {
       return {
@@ -1093,14 +1126,10 @@ export class CouchDBEngine extends BaseEngine {
     }
 
     if (typeof ready === 'object') {
-      if (proc.exitCode === null && proc.signalCode === null)
-        proc.kill('SIGTERM')
-      try {
-        if ((await readFile(pidFile, 'utf8')).trim() === String(proc.pid))
-          await unlink(pidFile)
-      } catch (error) {
-        logDebug(`CouchDB PID cleanup: ${String(error)}`)
-      }
+      // The launcher execs the Erlang VM, which shuts down slowly on SIGTERM.
+      // Wait for it (stop() force-kills after a grace period and clears the
+      // port and PID file) so the next start does not collide with it.
+      await this.stop(container)
       throw new Error(readinessRejectedMessage(ready.rejected))
     }
 
@@ -1129,13 +1158,24 @@ export class CouchDBEngine extends BaseEngine {
   //      machinery (shard-creation) is also bootstrapped. Without this
   //      third stage the reader can be ready while writes still 5xx, and
   //      any caller doing `PUT /<dbname>` (e.g. restore, tests) fails.
-  private async waitForReady(
-    port: number,
-    adminAuth: LocalCouchDBAuth | null = null,
+  private async waitForReady({
+    port,
+    adminAuth = null,
+    configPath,
     timeoutMs = 30000,
-  ): Promise<boolean | { rejected: string }> {
+  }: {
+    port: number
+    adminAuth?: LocalCouchDBAuth | null
+    configPath?: string
+    timeoutMs?: number
+  }): Promise<boolean | { rejected: string }> {
     const startTime = Date.now()
     const checkInterval = 500
+    // Upper bound on waiting for CouchDB to hash a new admin (normally well
+    // under a second). Past it, log in anyway: if the hash never lands in
+    // configPath, a real login beats a silent timeout.
+    const maxHashWaitMs = 10000
+    let hashWaitStart: number | null = null
 
     while (Date.now() - startTime < timeoutMs) {
       try {
@@ -1153,6 +1193,25 @@ export class CouchDBEngine extends BaseEngine {
         // stop on a rejection so a stale password cannot trigger a lockout.
         const challenged = upResponse.status === 401
         if (challenged && adminAuth) {
+          // A just-added admin cannot log in until CouchDB has hashed it
+          // (see hasUnhashedAdmin). Wait for the hash to land in local.ini
+          // instead of sending a login that is bound to fail.
+          const iniContent = configPath
+            ? await readFile(configPath, 'utf8').catch(() => '')
+            : ''
+          const unhashed = hasUnhashedAdmin(iniContent, adminAuth.username)
+          if (unhashed) hashWaitStart ??= Date.now()
+          if (
+            unhashed &&
+            hashWaitStart !== null &&
+            Date.now() - hashWaitStart < maxHashWaitMs
+          ) {
+            logDebug(
+              `CouchDB admin "${adminAuth.username}" not hashed yet on port ${port}, waiting...`,
+            )
+            await new Promise((resolve) => setTimeout(resolve, checkInterval))
+            continue
+          }
           upResponse = await couchdbApiRequest(
             port,
             'GET',
