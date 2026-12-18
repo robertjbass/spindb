@@ -32,6 +32,7 @@ import { processManager } from './process-manager'
 import { startContainerWithRetry } from './start-with-retry'
 import { cloneDirectory, type CopyMethod } from './cow-copy'
 import { logDebug } from './error-handler'
+import { isZombieProcess } from './process-liveness'
 import { getEngine } from '../engines'
 import { sqliteRegistry } from '../engines/sqlite/registry'
 import { duckdbRegistry } from '../engines/duckdb/registry'
@@ -142,7 +143,8 @@ function processHasExited(pid: number): boolean {
   }
   try {
     process.kill(pid, 0)
-    return false
+    // An unreaped zombie has exited; only a non-init PID 1 leaves one behind.
+    return isZombieProcess(pid)
   } catch (error: unknown) {
     if ((error as NodeJS.ErrnoException).code === 'ESRCH') return true
     throw error

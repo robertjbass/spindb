@@ -23,6 +23,15 @@ type FindPortOptions = {
   excludePorts?: number[]
 }
 
+/**
+ * The port to try first. Without an explicit preferred port, a caller that
+ * passed an engine's port range gets the start of that range, never the
+ * global default (PostgreSQL's 5432): a MySQL branch must not land on 5432.
+ */
+export function resolvePreferredPort(options: FindPortOptions): number {
+  return options.preferredPort ?? options.portRange?.start ?? defaults.port
+}
+
 export class PortManager {
   async isPortAvailable(port: number): Promise<boolean> {
     return new Promise((resolve) => {
@@ -49,7 +58,7 @@ export class PortManager {
   }
 
   async findAvailablePort(options: FindPortOptions = {}): Promise<PortResult> {
-    const preferredPort = options.preferredPort ?? defaults.port
+    const preferredPort = resolvePreferredPort(options)
     const portRange = options.portRange ?? defaults.portRange
 
     // First try the preferred port
@@ -136,7 +145,7 @@ export class PortManager {
   async findAvailablePortExcludingContainers(
     options: FindPortOptions = {},
   ): Promise<PortResult> {
-    const preferredPort = options.preferredPort ?? defaults.port
+    const preferredPort = resolvePreferredPort(options)
     const portRange = options.portRange ?? defaults.portRange
     const containerPorts = await this.getContainerPorts()
     const unavailable = new Set<number>([

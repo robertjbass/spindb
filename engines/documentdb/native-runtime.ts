@@ -13,6 +13,7 @@ import { join, resolve } from 'path'
 import { userInfo } from 'os'
 import { setTimeout as delay } from 'timers/promises'
 import { spawnAsync } from '../../core/spawn-utils'
+import { isZombieProcess } from '../../core/process-liveness'
 import {
   buildGatewayConfig,
   buildPeerAuthentication,
@@ -460,8 +461,12 @@ export class DocumentDBNativeRuntime {
         }
       }
       const procPath = `/proc/${pid}/cmdline`
+      // An exited gateway left as a zombie (non-reaping PID 1) is gone: its
+      // /proc cmdline is empty, so it must not be read as another process.
       const present = () =>
-        process.platform === 'darwin' ? alive() : existsSync(procPath)
+        process.platform === 'darwin'
+          ? alive()
+          : existsSync(procPath) && !isZombieProcess(pid)
       if (present()) {
         const expected = [
           this.tool('documentdb_gateway'),
