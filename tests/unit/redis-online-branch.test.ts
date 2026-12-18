@@ -103,6 +103,19 @@ describe('live branch memory preflight', () => {
     assert.equal(headroom?.availableBytes, 412 * MIB)
   })
 
+  it('caps an unlimited cgroup v1 child by its hierarchical limit', async () => {
+    const headroom = await readMemoryHeadroom({
+      pid: 7,
+      platform: 'linux',
+      read: reader({
+        '/proc/7/cgroup': '9:memory:/docker/x\n',
+        '/sys/fs/cgroup/memory/docker/x/memory.limit_in_bytes': `${2 ** 63 - 4096}\n`,
+        '/sys/fs/cgroup/memory/docker/x/memory.stat': `hierarchical_memory_limit ${512 * MIB}\ntotal_rss ${100 * MIB}\n`,
+      }),
+    })
+    assert.equal(headroom?.availableBytes, 412 * MIB)
+  })
+
   it('skips the check off Linux', async () => {
     assert.equal(
       await readMemoryHeadroom({
@@ -415,6 +428,16 @@ describe('live branch config and credentials', () => {
     assert.equal(
       retargetCredentialUrl('redis://u:p@db.example.com:6379/0', 6380),
       'redis://u:p@db.example.com:6379/0',
+    )
+    assert.equal(
+      retargetCredentialUrl('redis://u:p@10.0.0.5:6379/0', 6380, {
+        bindAddress: '10.0.0.5',
+      }),
+      'redis://u:p@10.0.0.5:6380/0',
+    )
+    assert.equal(
+      retargetCredentialUrl('redis://u:p@0.0.0.0:6379/0', 6380),
+      'redis://u:p@0.0.0.0:6380/0',
     )
   })
 })

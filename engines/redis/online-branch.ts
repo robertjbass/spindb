@@ -161,9 +161,12 @@ async function cgroupV1Headroom(
   for (const dir of candidates) {
     const raw = (await read(`${dir}/memory.limit_in_bytes`))?.trim()
     if (!raw) continue
-    const limit = Number(raw)
-    if (!Number.isFinite(limit) || limit >= CGROUP_V1_UNLIMITED) return null
     const memoryStat = await read(`${dir}/memory.stat`)
+    // hierarchical_memory_limit is the tightest limit on the group and every
+    // ancestor, so an unlimited child under a capped parent is still capped.
+    const hierarchical = statField(memoryStat, 'hierarchical_memory_limit')
+    const limit = Math.min(Number(raw), hierarchical ?? Infinity)
+    if (!Number.isFinite(limit) || limit >= CGROUP_V1_UNLIMITED) return null
     const rss =
       statField(memoryStat, 'total_rss') ?? statField(memoryStat, 'rss')
     if (rss === null) continue
@@ -560,9 +563,12 @@ export async function copyOnlineRespContainer(
 
     // A save that fails on a full disk leaves the source refusing writes
     // (MISCONF) until a later save succeeds, so check space before saving:
-    // the save's temp file plus the branch copy.
-    const estimate =
-      (await fileSize(rdbPath)) ?? (Number(memory.used_memory_dataset) || used)
+    // the save's temp file plus the branch copy. The last RDB can be far
+    // smaller than the dataset has grown to, so take the larger of the two.
+    const estimate = Math.max(
+      (await fileSize(rdbPath)) ?? 0,
+      Number(memory.used_memory_dataset) || used,
+    )
     const neededDisk = 2 * estimate + DISK_MARGIN_BYTES
     for (const where of [dir, targetPath]) {
       const free = await freeBytes(where)
@@ -747,13 +753,30 @@ export async function completeLiveBranchStart(
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
 
-/** Point a credential URL that targets this machine at the branch's port. */
-export function retargetCredentialUrl(value: string, port: number): string {
-  const hostPort = value.match(/^(127\.0\.0\.1|localhost|\[::1\]):\d+$/)
-  if (hostPort) return `${hostPort[1]}:${port}`
+/**
+ * Point a credential URL that targets this machine at the branch's port. The
+ * container's own bind address counts as this machine: saved URLs are built
+ * from it, and the branch copies it from the source.
+ */
+export function retargetCredentialUrl(
+  value: string,
+  port: number,
+  options: { bindAddress?: string } = {},
+): string {
+  const local = new Set([...LOOPBACK_HOSTS, '0.0.0.0', '[::]'])
+  const bind = options.bindAddress
+  if (bind) {
+    local.add(bind)
+    // URL hostnames keep IPv6 addresses in brackets.
+    if (bind.includes(':') && !bind.startsWith('[')) local.add(`[${bind}]`)
+  }
+  const hostPort = value.match(/^(.+):\d+$/)
+  if (hostPort && !value.includes('/') && local.has(hostPort[1])) {
+    return `${hostPort[1]}:${port}`
+  }
   try {
     const url = new URL(value)
-    if (!LOOPBACK_HOSTS.has(url.hostname)) return value
+    if (!local.has(url.hostname)) return value
     url.port = String(port)
     return url.toString()
   } catch {
@@ -798,7 +821,9 @@ export async function retargetRespBranchCredentials(
         const url = line.match(/^(\s*DB_URL\s*=\s*)(.*)$/)
         if (url) {
           const value = decodeEnvValue(url[2].trim())
-          const updated = retargetCredentialUrl(value, container.port)
+          const updated = retargetCredentialUrl(value, container.port, {
+            bindAddress: container.bindAddress,
+          })
           if (updated === value) return line
           return `${url[1]}${/[\n\r=\\]/.test(updated) ? JSON.stringify(updated) : updated}`
         }
