@@ -670,6 +670,7 @@ export class ContainerManager {
         const engineDefaults = getEngineDefaults(engine)
         const { port } = await portManager.findAvailablePortExcludingContainers(
           {
+            preferredPort: engineDefaults.defaultPort,
             portRange: engineDefaults.portRange,
             // Never reuse the source's port. Branching briefly stops a running
             // source to snapshot it; without this the source's now-free port

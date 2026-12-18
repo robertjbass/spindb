@@ -1,5 +1,7 @@
 import { describe, it } from 'node:test'
-import { PortManager } from '../../core/port-manager'
+import { PortManager, resolvePreferredPort } from '../../core/port-manager'
+import { getEngineDefaults } from '../../config/engine-defaults'
+import { Engine } from '../../types'
 import { assert, assertEqual } from '../utils/assertions'
 
 describe('PortManager', () => {
@@ -277,5 +279,40 @@ describe('Port Error Messages', () => {
       caughtError!.message.includes('5432-5440'),
       'Error should include the specific port range tried',
     )
+  })
+})
+
+describe('resolvePreferredPort', () => {
+  it('uses the engine range start, never 5432, when only a range is given', () => {
+    // Regression: a MySQL branch without --port was assigned 5432.
+    const { portRange } = getEngineDefaults(Engine.MySQL)
+    assertEqual(
+      resolvePreferredPort({ portRange }),
+      3306,
+      'MySQL should prefer 3306',
+    )
+  })
+
+  it('keeps an explicit preferred port', () => {
+    assertEqual(
+      resolvePreferredPort({
+        preferredPort: 3310,
+        portRange: { start: 3306, end: 3400 },
+      }),
+      3310,
+      'Explicit preferred port wins',
+    )
+  })
+
+  it('every server engine prefers a port inside its own range', () => {
+    for (const engine of Object.values(Engine)) {
+      const { defaultPort, portRange } = getEngineDefaults(engine)
+      if (defaultPort === 0) continue
+      const port = resolvePreferredPort({ portRange })
+      assert(
+        port >= portRange.start && port <= portRange.end,
+        `${engine} preferred ${port} outside ${portRange.start}-${portRange.end}`,
+      )
+    }
   })
 })

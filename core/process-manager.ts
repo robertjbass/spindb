@@ -4,6 +4,7 @@ import { existsSync } from 'fs'
 import { open, readFile, rm, stat } from 'fs/promises'
 import { paths } from '../config/paths'
 import { logDebug } from './error-handler'
+import { isProcessAlive, isZombieProcess } from './process-liveness'
 import {
   platformService,
   isWindows,
@@ -472,7 +473,8 @@ export class ProcessManager {
       const content = await readFile(pidFile, 'utf8')
       const pid = parseInt(content.split('\n')[0], 10)
       process.kill(pid, 0)
-      return true
+      // A zombie (exited, never reaped by a non-init PID 1) is not running.
+      return !isZombieProcess(pid)
     } catch (error) {
       logDebug('PID file check failed', {
         containerName,
@@ -532,11 +534,8 @@ export class ProcessManager {
       return true
     }
 
-    try {
-      // Check if process is running
-      process.kill(pid, 0)
-    } catch {
-      // Process not running
+    if (!isProcessAlive(pid)) {
+      // Process not running (or a zombie that already exited)
       logDebug('Process not running', { containerName, pid })
       return true
     }
@@ -549,10 +548,8 @@ export class ProcessManager {
       // Wait for process to stop (up to 10 seconds)
       for (let i = 0; i < 20; i++) {
         await new Promise((resolve) => setTimeout(resolve, 500))
-        try {
-          process.kill(pid, 0)
-        } catch {
-          // Process stopped
+        if (!isProcessAlive(pid)) {
+          // Process stopped (a zombie has exited too)
           logDebug('Process stopped gracefully', { containerName, pid })
           return true
         }
@@ -564,15 +561,13 @@ export class ProcessManager {
 
       // Wait a bit more and verify process is dead
       await new Promise((resolve) => setTimeout(resolve, 1000))
-      try {
-        process.kill(pid, 0)
-        // Process still running after SIGKILL (rare: zombie or uninterruptible sleep)
+      if (isProcessAlive(pid)) {
+        // Process still running after SIGKILL (rare: uninterruptible sleep)
         logDebug('Process still running after SIGKILL', { containerName, pid })
         return false
-      } catch {
-        logDebug('Process killed with SIGKILL', { containerName, pid })
-        return true
       }
+      logDebug('Process killed with SIGKILL', { containerName, pid })
+      return true
     } catch (error) {
       logDebug('Failed to kill process', {
         containerName,
