@@ -105,7 +105,25 @@ describe('live branch memory preflight', () => {
       null,
     )
     assert.doesNotThrow(() =>
-      assertMemoryHeadroom({ rssBytes: 10 * 1024 * MIB, headroom: null }),
+      assertMemoryHeadroom({
+        rssBytes: 10 * 1024 * MIB,
+        headroom: null,
+        platform: 'darwin',
+      }),
+    )
+  })
+
+  it('refuses on Linux when free memory cannot be read', () => {
+    assert.throws(
+      () =>
+        assertMemoryHeadroom({
+          rssBytes: 100 * MIB,
+          headroom: null,
+          platform: 'linux',
+        }),
+      (error: unknown) =>
+        error instanceof SpinDBError &&
+        error.code === LIVE_BRANCH_ERROR_CODES.memoryUnknown,
     )
   })
 

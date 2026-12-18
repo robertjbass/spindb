@@ -49,6 +49,7 @@ export type RespEngine = Engine.Redis | Engine.Valkey
 
 export const LIVE_BRANCH_ERROR_CODES = {
   insufficientMemory: 'branch_live_insufficient_memory',
+  memoryUnknown: 'branch_live_memory_unknown',
   insufficientDisk: 'branch_live_insufficient_disk',
   saveFailed: 'branch_live_save_failed',
   copyFailed: 'branch_live_copy_failed',
@@ -220,13 +221,27 @@ export function requiredMemoryBytes(rssBytes: number): number {
   return 2 * rssBytes + LIVE_BRANCH_MEMORY_MARGIN_BYTES
 }
 
-/** Throws branch_live_insufficient_memory unless free >= 2 x RSS + 128 MiB. */
+/**
+ * Throws branch_live_insufficient_memory unless free >= 2 x RSS + 128 MiB.
+ * On Linux, where a fork can OOM-kill the source, unreadable headroom is a
+ * refusal (branch_live_memory_unknown); elsewhere the check is skipped.
+ */
 export function assertMemoryHeadroom(options: {
   rssBytes: number
   headroom: MemoryHeadroom | null
+  platform?: NodeJS.Platform
 }): void {
   const { rssBytes, headroom } = options
-  if (!headroom) return
+  const platform = options.platform ?? process.platform
+  if (!headroom) {
+    if (platform !== 'linux') return
+    throw new SpinDBError(
+      LIVE_BRANCH_ERROR_CODES.memoryUnknown,
+      `Live branch refused: free memory could not be read (cgroup and /proc/meminfo). ` +
+        `${NOT_STOPPED} Check that /proc and /sys/fs/cgroup are readable, then retry.`,
+      'error',
+    )
+  }
   const required = requiredMemoryBytes(rssBytes)
   if (headroom.availableBytes >= required) return
   throw new SpinDBError(
@@ -485,10 +500,10 @@ export async function copyOnlineRespContainer(
     const headroom = Number.isSafeInteger(pid)
       ? await readMemoryHeadroom({ pid, platform, read: deps.readFile })
       : null
-    if (!headroom) {
+    if (!headroom && platform !== 'linux') {
       logDebug(`${label} live branch: memory headroom unknown, check skipped`)
     }
-    assertMemoryHeadroom({ rssBytes: rss, headroom })
+    assertMemoryHeadroom({ rssBytes: rss, headroom, platform })
 
     const dir = await configGet(command, 'dir')
     const dbfilename = (await configGet(command, 'dbfilename')) || 'dump.rdb'
