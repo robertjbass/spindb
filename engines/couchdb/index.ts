@@ -1053,7 +1053,9 @@ export class CouchDBEngine extends BaseEngine {
           const ready = await this.waitForReady({
             port,
             adminAuth: savedAdminAuth,
-            configPath,
+            // Windows CouchDB loads (and hashes admins into) the copy in
+            // etc/local.ini, not the container's local.ini.
+            configPath: join(binDir, 'etc', 'local.ini'),
           })
           if (settled) return
 
