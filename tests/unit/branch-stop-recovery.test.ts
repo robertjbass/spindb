@@ -18,6 +18,12 @@ function setup(
 ) {
   const mock = context.mock
   const events: string[] = []
+  // These cases cover the stop-and-copy path; Redis is only the stand-in.
+  const online = redisEngine.supportsOnlineBranch
+  redisEngine.supportsOnlineBranch = false
+  context.after(() => {
+    redisEngine.supportsOnlineBranch = online
+  })
   const config: ContainerConfig = {
     name: 'source',
     engine: Engine.Redis,

@@ -46,6 +46,11 @@ import {
   restoreBackup,
 } from './restore'
 import { createBackup } from './backup'
+import {
+  completeLiveBranchStart,
+  copyOnlineRespContainer,
+  retargetRespBranchCredentials,
+} from '../redis/online-branch'
 import { getValkeyCliPath, VALKEY_CLI_NOT_FOUND_ERROR } from './cli-utils'
 import {
   Engine,
@@ -613,11 +618,37 @@ export class ValkeyEngine extends BaseEngine {
     )
   }
 
+  // Live branch: own BGSAVE, pinned RDB, fresh target (online-branch.ts).
+  // Windows keeps the stop-and-copy path: it has not been qualified there.
+  supportsOnlineBranch = !isWindows()
+
+  async copyOnlineContainerData(
+    source: ContainerConfig,
+    options: { targetPath: string },
+  ): Promise<void> {
+    await copyOnlineRespContainer(Engine.Valkey, source, options)
+  }
+
+  async prepareBranchedDataDir(container: ContainerConfig): Promise<void> {
+    await retargetRespBranchCredentials(Engine.Valkey, container)
+  }
+
   /**
    * Start Valkey server
    * CLI wrapper: valkey-server /path/to/valkey.conf
    */
   async start(
+    container: ContainerConfig,
+    onProgress?: ProgressCallback,
+  ): Promise<{ port: number; connectionString: string }> {
+    const result = await this.startServerProcess(container, onProgress)
+    // A live branch of an AOF source starts with AOF off; switch it back on
+    // now that the RDB is loaded.
+    await completeLiveBranchStart(Engine.Valkey, container)
+    return result
+  }
+
+  private async startServerProcess(
     container: ContainerConfig,
     onProgress?: ProgressCallback,
   ): Promise<{ port: number; connectionString: string }> {

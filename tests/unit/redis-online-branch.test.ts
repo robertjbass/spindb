@@ -1,0 +1,358 @@
+import { describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import {
+  assertMemoryHeadroom,
+  copyOnlineRespContainer,
+  LIVE_BRANCH_ERROR_CODES,
+  readMemoryHeadroom,
+  retargetCredentialUrl,
+  runFreshBgsave,
+  setConfigDirective,
+  type RespCommand,
+} from '../../engines/redis/online-branch'
+import { SpinDBError } from '../../core/error-handler'
+import { paths } from '../../config/paths'
+import { Engine, type ContainerConfig } from '../../types'
+
+const MIB = 1024 * 1024
+
+function reader(files: Record<string, string>) {
+  return async (path: string) => files[path] ?? null
+}
+
+describe('live branch memory preflight', () => {
+  it('uses cgroup v2 memory.max minus anon', async () => {
+    const headroom = await readMemoryHeadroom({
+      pid: 7,
+      platform: 'linux',
+      read: reader({
+        '/proc/7/cgroup': '0::/\n',
+        '/sys/fs/cgroup/memory.max': `${1536 * MIB}\n`,
+        '/sys/fs/cgroup/memory.stat': `anon ${400 * MIB}\nfile 5\n`,
+        '/proc/meminfo': `MemAvailable: ${8 * 1024 * 1024} kB\n`,
+      }),
+    })
+    assert.equal(headroom?.availableBytes, 1136 * MIB)
+    assert.match(headroom!.source, /cgroup/)
+  })
+
+  it('takes the tightest limit on an ancestor cgroup', async () => {
+    const headroom = await readMemoryHeadroom({
+      pid: 7,
+      platform: 'linux',
+      read: reader({
+        '/proc/7/cgroup': '0::/box/db\n',
+        '/sys/fs/cgroup/box/db/memory.max': 'max\n',
+        '/sys/fs/cgroup/box/memory.max': `${1024 * MIB}\n`,
+        '/sys/fs/cgroup/box/memory.stat': `anon ${900 * MIB}\n`,
+      }),
+    })
+    assert.equal(headroom?.availableBytes, 124 * MIB)
+  })
+
+  it('falls back to host MemAvailable with no cgroup limit, and never exceeds it', async () => {
+    const unlimited = await readMemoryHeadroom({
+      pid: 7,
+      platform: 'linux',
+      read: reader({
+        '/proc/7/cgroup': '0::/\n',
+        '/sys/fs/cgroup/memory.max': 'max\n',
+        '/proc/meminfo': 'MemTotal: 9 kB\nMemAvailable: 2048 kB\n',
+      }),
+    })
+    assert.deepEqual(unlimited, {
+      availableBytes: 2 * MIB,
+      source: 'host MemAvailable',
+    })
+
+    const hostTighter = await readMemoryHeadroom({
+      pid: 7,
+      platform: 'linux',
+      read: reader({
+        '/proc/7/cgroup': '0::/\n',
+        '/sys/fs/cgroup/memory.max': `${4096 * MIB}\n`,
+        '/sys/fs/cgroup/memory.stat': 'anon 0\n',
+        '/proc/meminfo': 'MemAvailable: 1024 kB\n',
+      }),
+    })
+    assert.equal(hostTighter?.availableBytes, 1 * MIB)
+  })
+
+  it('reads cgroup v1 limit minus total_rss', async () => {
+    const headroom = await readMemoryHeadroom({
+      pid: 7,
+      platform: 'linux',
+      read: reader({
+        '/proc/7/cgroup': '4:cpu,cpuacct:/docker/x\n9:memory:/docker/x\n',
+        '/sys/fs/cgroup/memory/docker/x/memory.limit_in_bytes': `${512 * MIB}\n`,
+        '/sys/fs/cgroup/memory/docker/x/memory.stat': `rss 1\ntotal_rss ${100 * MIB}\n`,
+      }),
+    })
+    assert.equal(headroom?.availableBytes, 412 * MIB)
+  })
+
+  it('skips the check off Linux', async () => {
+    assert.equal(
+      await readMemoryHeadroom({
+        pid: 7,
+        platform: 'darwin',
+        read: reader({}),
+      }),
+      null,
+    )
+    assert.doesNotThrow(() =>
+      assertMemoryHeadroom({ rssBytes: 10 * 1024 * MIB, headroom: null }),
+    )
+  })
+
+  it('requires 2 x RSS + 128 MiB and reports the numbers', () => {
+    const headroom = { availableBytes: 328 * MIB, source: 'test' }
+    assert.doesNotThrow(() =>
+      assertMemoryHeadroom({ rssBytes: 100 * MIB, headroom }),
+    )
+    assert.throws(
+      () => assertMemoryHeadroom({ rssBytes: 101 * MIB, headroom }),
+      (error: unknown) =>
+        error instanceof SpinDBError &&
+        error.code === LIVE_BRANCH_ERROR_CODES.insufficientMemory &&
+        /330 MiB/.test(error.message) &&
+        /328 MiB/.test(error.message) &&
+        /not stopped/.test(error.message),
+    )
+  })
+})
+
+/** A scripted server: each INFO persistence call returns the next state. */
+function fakeServer(options: {
+  states: Array<Record<string, string>>
+  bgsave?: Array<string | Error>
+}) {
+  const calls: string[] = []
+  const states = [...options.states]
+  const bgsave = [...(options.bgsave ?? ['Background saving started'])]
+  let clock = 0
+  const command: RespCommand = async (args) => {
+    calls.push(args.join(' '))
+    if (args[0] === 'INFO') {
+      const state = states.length > 1 ? states.shift()! : states[0]
+      return Buffer.from(
+        Object.entries(state)
+          .map(([k, v]) => `${k}:${v}`)
+          .join('\r\n'),
+      )
+    }
+    if (args[0] === 'BGSAVE') {
+      const reply = bgsave.length > 1 ? bgsave.shift()! : bgsave[0]
+      if (reply instanceof Error) throw reply
+      return reply
+    }
+    throw new Error(`unexpected ${args.join(' ')}`)
+  }
+  return {
+    calls,
+    deps: {
+      command,
+      now: () => clock,
+      sleep: async (ms: number) => {
+        clock += ms
+      },
+    },
+  }
+}
+
+const idle = (saves: number, status = 'ok') => ({
+  rdb_bgsave_in_progress: '0',
+  rdb_saves: String(saves),
+  rdb_last_save_time: '100',
+  rdb_last_bgsave_status: status,
+})
+const busy = (saves: number) => ({
+  ...idle(saves),
+  rdb_bgsave_in_progress: '1',
+})
+
+function isSaveRefusal(error: unknown): boolean {
+  return (
+    error instanceof SpinDBError &&
+    error.code === LIVE_BRANCH_ERROR_CODES.saveFailed
+  )
+}
+
+describe('live branch fresh BGSAVE', () => {
+  it('waits out a save already in progress before issuing its own', async () => {
+    const server = fakeServer({
+      states: [busy(4), busy(4), idle(5), busy(5), idle(6)],
+    })
+    await runFreshBgsave(server.deps, { timeoutMs: 10_000 })
+    const bgsaveAt = server.calls.indexOf('BGSAVE')
+    assert.equal(bgsaveAt, 3, 'BGSAVE only after the in-flight save finished')
+    assert.equal(server.calls.filter((c) => c === 'BGSAVE').length, 1)
+  })
+
+  it('retries when another save forks between the idle check and BGSAVE', async () => {
+    const server = fakeServer({
+      states: [idle(5), busy(5), idle(6), idle(7)],
+      bgsave: [
+        new Error('ERR Background save already in progress'),
+        'Background saving started',
+      ],
+    })
+    await runFreshBgsave(server.deps, { timeoutMs: 10_000 })
+    assert.equal(server.calls.filter((c) => c === 'BGSAVE').length, 2)
+  })
+
+  it('refuses when the counter does not advance after our save', async () => {
+    const server = fakeServer({ states: [idle(5), idle(5)] })
+    await assert.rejects(
+      runFreshBgsave(server.deps, { timeoutMs: 10_000 }),
+      isSaveRefusal,
+    )
+  })
+
+  it('refuses a save that finished with status err', async () => {
+    const server = fakeServer({ states: [idle(5), busy(6), idle(6, 'err')] })
+    await assert.rejects(
+      runFreshBgsave(server.deps, { timeoutMs: 10_000 }),
+      (error: unknown) =>
+        isSaveRefusal(error) &&
+        /rdb_last_bgsave_status:err/.test(String(error)),
+    )
+  })
+
+  it('refuses a failed fork without retrying', async () => {
+    const server = fakeServer({
+      states: [idle(5)],
+      bgsave: [
+        new Error('ERR Background save failed: fork: Cannot allocate memory'),
+      ],
+    })
+    await assert.rejects(
+      runFreshBgsave(server.deps, { timeoutMs: 10_000 }),
+      isSaveRefusal,
+    )
+    assert.equal(server.calls.filter((c) => c === 'BGSAVE').length, 1)
+  })
+
+  it('times out a save that never finishes', async () => {
+    const server = fakeServer({ states: [idle(5), busy(5)] })
+    await assert.rejects(
+      runFreshBgsave(server.deps, { timeoutMs: 1_000 }),
+      (error: unknown) =>
+        isSaveRefusal(error) && /within 1s/.test(String(error)),
+    )
+  })
+
+  it('waits for a scheduled save behind an AOF rewrite', async () => {
+    const server = fakeServer({
+      states: [
+        idle(5, 'err'),
+        idle(5, 'err'),
+        idle(5, 'err'),
+        busy(5),
+        idle(6),
+      ],
+      bgsave: ['Background saving scheduled'],
+    })
+    await runFreshBgsave(server.deps, { timeoutMs: 10_000 })
+  })
+})
+
+describe('live branch copy cleanup', () => {
+  it('removes the pin and the partial target when the copy fails', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'resp-live-'))
+    const sourcePath = join(root, 'source')
+    const sourceData = join(sourcePath, 'data')
+    const targetPath = join(root, 'target')
+    const original = paths.getContainerPath
+    paths.getContainerPath = (name: string) => join(root, name)
+    try {
+      await mkdir(sourceData, { recursive: true })
+      await mkdir(targetPath)
+      await writeFile(join(sourcePath, 'redis.conf'), 'appendonly yes\n')
+      await writeFile(join(sourcePath, 'container.json'), '{}')
+      await writeFile(join(sourceData, 'dump.rdb'), 'REDIS0011')
+      const server = fakeServer({ states: [idle(1), idle(2)] })
+      const command: RespCommand = async (args) => {
+        if (args[0] === 'INFO' && args[1] === 'server') {
+          return Buffer.from('process_id:1')
+        }
+        if (args[0] === 'INFO' && args[1] === 'memory') {
+          return Buffer.from('used_memory:1000\r\nused_memory_rss:1000')
+        }
+        if (args[0] === 'CONFIG' && args[1] === 'GET') {
+          const values: Record<string, string> = {
+            dir: sourceData,
+            dbfilename: 'dump.rdb',
+            appendonly: 'yes',
+            'oom-score-adj': 'yes',
+          }
+          return [Buffer.from(args[2]), Buffer.from(values[args[2]] ?? '')]
+        }
+        return server.deps.command(args)
+      }
+      const source = {
+        name: 'source',
+        engine: Engine.Redis,
+        port: 1,
+      } as ContainerConfig
+      await assert.rejects(
+        copyOnlineRespContainer(
+          Engine.Redis,
+          source,
+          { targetPath },
+          {
+            connect: async () => ({ command, close: () => {} }),
+            platform: 'darwin',
+            now: server.deps.now,
+            sleep: server.deps.sleep,
+            copyFile: async () => {
+              throw new Error('injected copy failure')
+            },
+          },
+        ),
+        (error: unknown) =>
+          error instanceof SpinDBError &&
+          error.code === LIVE_BRANCH_ERROR_CODES.copyFailed &&
+          /injected copy failure/.test(error.message),
+      )
+      assert.deepEqual(await readdir(sourceData), ['dump.rdb'])
+      assert.equal(existsSync(targetPath), false)
+    } finally {
+      paths.getContainerPath = original
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('live branch config and credentials', () => {
+  it('forces a single directive line', () => {
+    const config = 'port 1\nappendonly yes\n# appendonly yes\nAPPENDONLY yes\n'
+    const next = setConfigDirective(config, 'appendonly', 'no')
+    assert.equal(next.match(/^appendonly no$/gm)?.length, 1)
+    assert.doesNotMatch(next, /^appendonly yes/im)
+    assert.match(next, /# appendonly yes/)
+    assert.equal(
+      setConfigDirective('port 1', 'appendonly', 'no'),
+      'port 1\nappendonly no\n',
+    )
+  })
+
+  it('points local credential URLs at the branch port', () => {
+    assert.equal(
+      retargetCredentialUrl('127.0.0.1:6379', 6380),
+      '127.0.0.1:6380',
+    )
+    assert.equal(
+      retargetCredentialUrl('redis://u:p%40ss@127.0.0.1:6379/0', 6380),
+      'redis://u:p%40ss@127.0.0.1:6380/0',
+    )
+    assert.equal(
+      retargetCredentialUrl('redis://u:p@db.example.com:6379/0', 6380),
+      'redis://u:p@db.example.com:6379/0',
+    )
+  })
+})

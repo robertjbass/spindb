@@ -23,7 +23,7 @@ import {
   uiWarning,
   uiSuccess,
 } from '../ui/theme'
-import { exitWithError } from '../../core/error-handler'
+import { exitWithError, SpinDBError } from '../../core/error-handler'
 import {
   initRepo,
   sync as gitSync,
@@ -186,6 +186,7 @@ branchCommand
         return exitWithError({
           message: (error as Error).message,
           json: options.json,
+          errorCode: error instanceof SpinDBError ? error.code : undefined,
         })
       }
     },
@@ -279,6 +280,7 @@ branchCommand
         return exitWithError({
           message: (error as Error).message,
           json: options.json,
+          errorCode: error instanceof SpinDBError ? error.code : undefined,
         })
       }
     },
@@ -346,6 +348,7 @@ branchCommand
         return exitWithError({
           message: (error as Error).message,
           json: options.json,
+          errorCode: error instanceof SpinDBError ? error.code : undefined,
         })
       }
     },
@@ -379,6 +382,7 @@ branchCommand
         return exitWithError({
           message: (error as Error).message,
           json: options.json,
+          errorCode: error instanceof SpinDBError ? error.code : undefined,
         })
       }
     },
