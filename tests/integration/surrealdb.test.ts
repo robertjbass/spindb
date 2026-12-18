@@ -697,6 +697,7 @@ describe('SurrealDB Integration Tests', () => {
       2,
       TEST_PORTS.surrealdb.base + 40,
     )
+    console.log(`   Ports: source ${sourcePort}, target ${targetPort}`)
     const sourceName = generateTestName('surrealdb-auth-test-source')
     const targetName = generateTestName('surrealdb-auth-test-target')
     const { tmpdir } = await import('os')
