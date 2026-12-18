@@ -23,7 +23,7 @@ import {
   uiWarning,
   uiSuccess,
 } from '../ui/theme'
-import { exitWithError } from '../../core/error-handler'
+import { exitWithError, SpinDBError } from '../../core/error-handler'
 import {
   initRepo,
   sync as gitSync,
@@ -55,6 +55,10 @@ branchCommand
     '--path <path>',
     'File-based engines (SQLite/DuckDB) only: write the branch file to this path instead of the default container dir',
   )
+  .option(
+    '--offline',
+    'Stop, copy and restart a running source even when the engine can branch it live',
+  )
   .action(
     async (
       source: string | undefined,
@@ -64,6 +68,7 @@ branchCommand
         start?: boolean
         port?: string
         path?: string
+        offline?: boolean
       },
     ) => {
       try {
@@ -143,6 +148,7 @@ branchCommand
           start: options.start !== false,
           port,
           ...(options.path ? { path: options.path } : {}),
+          offline: options.offline === true,
         })
 
         const methodNote = result.method === 'reflink' ? ' (copy-on-write)' : ''
@@ -160,6 +166,7 @@ branchCommand
               port: result.config.port,
               started: result.started,
               method: result.method,
+              online: result.online,
               branchParent: result.config.branchParent,
               connectionString: result.connectionString,
               ...(result.warning ? { warning: result.warning } : {}),
@@ -186,6 +193,7 @@ branchCommand
         return exitWithError({
           message: (error as Error).message,
           json: options.json,
+          errorCode: error instanceof SpinDBError ? error.code : undefined,
         })
       }
     },
@@ -279,6 +287,7 @@ branchCommand
         return exitWithError({
           message: (error as Error).message,
           json: options.json,
+          errorCode: error instanceof SpinDBError ? error.code : undefined,
         })
       }
     },
@@ -292,8 +301,15 @@ branchCommand
   )
   .option('-f, --force', 'Skip confirmation prompt')
   .option('-j, --json', 'Output result as JSON')
+  .option(
+    '--offline',
+    'Stop, copy and restart a running source even when the engine can branch it live',
+  )
   .action(
-    async (name: string, options: { force?: boolean; json?: boolean }) => {
+    async (
+      name: string,
+      options: { force?: boolean; json?: boolean; offline?: boolean },
+    ) => {
       try {
         const config = await containerManager.getConfig(name)
         if (!config) {
@@ -324,7 +340,9 @@ branchCommand
           ? null
           : createSpinner(`Resetting ${name}...`)
         spinner?.start()
-        const result = await branchManager.resetBranch(name)
+        const result = await branchManager.resetBranch(name, {
+          offline: options.offline === true,
+        })
         spinner?.succeed(`Reset "${name}" to "${config.branchParent}"`)
 
         if (options.json) {
@@ -335,6 +353,7 @@ branchCommand
               branchParent: result.config.branchParent,
               method: result.method,
               started: result.started,
+              online: result.online,
               connectionString: result.connectionString,
               ...(result.warning ? { warning: result.warning } : {}),
             }),
@@ -346,6 +365,7 @@ branchCommand
         return exitWithError({
           message: (error as Error).message,
           json: options.json,
+          errorCode: error instanceof SpinDBError ? error.code : undefined,
         })
       }
     },
@@ -379,6 +399,7 @@ branchCommand
         return exitWithError({
           message: (error as Error).message,
           json: options.json,
+          errorCode: error instanceof SpinDBError ? error.code : undefined,
         })
       }
     },
