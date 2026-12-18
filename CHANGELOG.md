@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.81.3] - 2026-12-18
+
+### Changed
+
+- SurrealDB now writes its server output to the container log (`spindb logs`), and a failed start says whether the server exited and shows the last lines of that log, the port and the log path. If the server exits during start, spindb reports it right away instead of waiting out the 60s readiness timeout.
+
+### Fixed
+
+- **Redis and Valkey: the OOM killer now picks a fork child, not the database.** On Linux, generated configs set `oom-score-adj yes` with `oom-score-adj-values 0 200 800`, and existing configs gain both lines on their next start (an operator-set value is kept). When memory runs out during a BGSAVE or AOF rewrite, the save fails instead of the server being killed.
+- **Commands no longer stall without internet access.** `spindb list`, `start`, `stop` and other direct commands no longer start the background npm update check, which kept the process alive for 10 s or more when DNS was unreachable. The interactive menu still checks for updates.
+- `spindb stop` (and branch/reset paths that stop a server) no longer kills client processes connected to the database port: port cleanup now targets only the listening process on macOS and Linux.
+- `spindb branch` without `--port` now picks a port from the source engine's own range (for example 3306+ for MySQL) instead of PostgreSQL's 5432.
+- On Linux, a stopped engine left as a zombie by a non-reaping PID 1 (for example `sleep` in a container) now counts as exited, so `spindb stop` and `spindb branch` no longer fail with "Source recovery requires attention" or "gateway PID belongs to another process".
+
 ## [0.81.2] - 2026-12-17
 
 ### Fixed

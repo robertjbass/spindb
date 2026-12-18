@@ -14,8 +14,8 @@
  */
 
 import { spawn, type SpawnOptions } from 'child_process'
-import { existsSync, readdirSync } from 'fs'
-import { mkdir, writeFile, unlink, stat, readdir } from 'fs/promises'
+import { closeSync, existsSync, openSync, readdirSync } from 'fs'
+import { mkdir, writeFile, unlink, stat, readdir, readFile } from 'fs/promises'
 import { join } from 'path'
 import { BaseEngine } from '../base-engine'
 import { paths } from '../../config/paths'
@@ -319,13 +319,30 @@ export class SurrealDBEngine extends BaseEngine {
     // Spawn the server process
     // SurrealDB doesn't have a --background flag, so we detach it manually
     // Set cwd to container directory so history.txt goes there instead of user's cwd
-    // Use 'ignore' for all stdio to prevent pipes from keeping the event loop alive
-    const proc = spawn(surrealBinary!, args, {
-      stdio: ['ignore', 'ignore', 'ignore'],
-      detached: true,
-      cwd: containerDir,
-      // On Windows, hide the console window to prevent it from blocking
-      windowsHide: true,
+    // Server output goes to the container log through a file descriptor (not a
+    // pipe, which would keep the event loop alive) so a failed start leaves
+    // the server's own error behind.
+    const logFile = paths.getContainerLogPath(name, { engine: ENGINE })
+    const logFd = openSync(logFile, 'a')
+    let proc: ReturnType<typeof spawn>
+    try {
+      proc = spawn(surrealBinary!, args, {
+        stdio: ['ignore', logFd, logFd],
+        detached: true,
+        cwd: containerDir,
+        // On Windows, hide the console window to prevent it from blocking
+        windowsHide: true,
+      })
+    } finally {
+      closeSync(logFd)
+    }
+
+    // Record an early exit so a failed start reports it instead of waiting
+    // out the whole readiness timeout.
+    let earlyExit: string | null = null
+    proc.on('exit', (code, signal) => {
+      earlyExit = `code: ${code}, signal: ${signal}`
+      logDebug(`SurrealDB server exited during start (${earlyExit})`)
     })
 
     // Wait for the process to spawn
@@ -439,12 +456,25 @@ export class SurrealDBEngine extends BaseEngine {
 
     // Wait for server to be ready
     logDebug(`Waiting for SurrealDB server to be ready on port ${port}...`)
-    const ready = await this.waitForReady(container, version)
+    const ready = await this.waitForReady(container, version, {
+      hasExited: () => earlyExit !== null,
+    })
     logDebug(`waitForReady returned: ${ready}`)
 
     if (!ready) {
+      let logTail = ''
+      try {
+        const logContent = await readFile(logFile, 'utf-8')
+        logTail = logContent.trim().split('\n').slice(-10).join('\n')
+      } catch {
+        // Log file may not exist
+      }
+      const reason = earlyExit
+        ? `SurrealDB exited during start (${earlyExit})`
+        : 'SurrealDB failed to start within timeout'
       throw new Error(
-        `SurrealDB failed to start within timeout. Container: ${name}`,
+        `${reason}. Container: ${name}, port: ${port}. Log: ${logFile}` +
+          (logTail ? `\n${logTail}` : ''),
       )
     }
 
@@ -458,7 +488,10 @@ export class SurrealDBEngine extends BaseEngine {
   private async waitForReady(
     container: ContainerConfig,
     version: string,
-    timeoutMs = 60000,
+    {
+      timeoutMs = 60000,
+      hasExited = () => false,
+    }: { timeoutMs?: number; hasExited?: () => boolean } = {},
   ): Promise<boolean> {
     const { port } = container
     logDebug(`waitForReady called for port ${port}, version ${version}`)
@@ -480,6 +513,10 @@ export class SurrealDBEngine extends BaseEngine {
     let attempt = 0
     const perAttemptTimeout = 5000 // 5 second timeout per isready attempt
     while (Date.now() - startTime < timeoutMs) {
+      if (hasExited()) {
+        logWarning('SurrealDB server exited before it became ready')
+        return false
+      }
       attempt++
       logDebug(`Connection attempt ${attempt}...`)
       try {

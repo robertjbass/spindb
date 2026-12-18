@@ -1914,6 +1914,7 @@ async function handleStartContainer(
     try {
       const result = await portManager.findAvailablePort({
         preferredPort: config.port,
+        portRange: getEngineDefaults(config.engine).portRange,
       })
       newPort = result.port
     } catch {

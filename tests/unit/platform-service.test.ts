@@ -2,6 +2,8 @@ import { describe, it } from 'node:test'
 import {
   platformService,
   resolveHomeDir,
+  lsofListenerArgs,
+  parseLsofPids,
   Platform,
   Arch,
   type PlatformInfo,
@@ -460,5 +462,24 @@ describe('resolveHomeDir', () => {
       )
       assertEqual(result, '/Users/bob', 'Should use user home, not root')
     })
+  })
+})
+
+describe('lsof port lookup', () => {
+  it('asks lsof for TCP listeners only, never connected clients', () => {
+    // Regression: `lsof -ti tcp:PORT` also listed clients, and stop killed them.
+    const args = lsofListenerArgs(8080)
+    assert(args.includes('-iTCP:8080'), 'Should filter by TCP port')
+    assert(args.includes('-sTCP:LISTEN'), 'Should filter to LISTEN state')
+    assert(args.includes('-t'), 'Should print PIDs only')
+  })
+
+  it('parses PIDs and drops blanks, junk and duplicates', () => {
+    assertEqual(
+      parseLsofPids('123\n456\n\n123\nabc\n').join(','),
+      '123,456',
+      'Should keep unique numeric PIDs in order',
+    )
+    assertEqual(parseLsofPids('').length, 0, 'Empty output means no PIDs')
   })
 })

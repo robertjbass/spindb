@@ -11,12 +11,46 @@
  */
 
 import { homedir, platform as osPlatform, arch as osArch } from 'os'
-import { execSync, execFileSync, exec, spawn } from 'child_process'
+import { execSync, execFileSync, execFile, exec, spawn } from 'child_process'
 import { promisify } from 'util'
 import { existsSync } from 'fs'
 import { Platform, Arch } from '../types'
+import { isProcessAlive } from './process-liveness'
 
 const execAsync = promisify(exec)
+const execFileAsync = promisify(execFile)
+
+/**
+ * lsof arguments that list only the processes LISTENING on a TCP port.
+ * A bare `lsof -ti tcp:PORT` also lists every client connected to the port
+ * (on Linux that includes in-container apps), and callers kill what this
+ * returns on stop, so clients must never be in the list.
+ */
+export function lsofListenerArgs(port: number): string[] {
+  return ['-nP', '-t', `-iTCP:${port}`, '-sTCP:LISTEN']
+}
+
+/** Parse `lsof -t` output (one PID per line) into unique PIDs. */
+export function parseLsofPids(stdout: string): number[] {
+  const pids: number[] = []
+  for (const line of stdout.split('\n')) {
+    const pid = parseInt(line.trim(), 10)
+    if (!isNaN(pid) && pid > 0 && !pids.includes(pid)) pids.push(pid)
+  }
+  return pids
+}
+
+async function findListenerPidsWithLsof(port: number): Promise<number[]> {
+  try {
+    const { stdout } = await execFileAsync('lsof', lsofListenerArgs(port), {
+      timeout: 5000,
+    })
+    return parseLsofPids(String(stdout))
+  } catch {
+    // lsof exits 1 when nothing matches; a missing lsof means "unknown".
+    return []
+  }
+}
 
 export { Platform, Arch }
 
@@ -362,29 +396,12 @@ class DarwinPlatformService extends BasePlatformService {
   }
 
   isProcessRunning(pid: number): boolean {
-    try {
-      process.kill(pid, 0)
-      return true
-    } catch {
-      return false
-    }
+    // A zombie (exited, never reaped) counts as stopped.
+    return isProcessAlive(pid)
   }
 
   async findProcessByPort(port: number): Promise<number[]> {
-    try {
-      const { stdout } = await execAsync(
-        `lsof -ti tcp:${port} 2>/dev/null || true`,
-      )
-      const pids = stdout
-        .trim()
-        .split('\n')
-        .filter(Boolean)
-        .map((pid) => parseInt(pid, 10))
-        .filter((pid) => !isNaN(pid))
-      return pids
-    } catch {
-      return []
-    }
+    return findListenerPidsWithLsof(port)
   }
 
   protected buildToolPath(dir: string, toolName: string): string {
@@ -579,29 +596,12 @@ class LinuxPlatformService extends BasePlatformService {
   }
 
   isProcessRunning(pid: number): boolean {
-    try {
-      process.kill(pid, 0)
-      return true
-    } catch {
-      return false
-    }
+    // A zombie (exited, never reaped) counts as stopped.
+    return isProcessAlive(pid)
   }
 
   async findProcessByPort(port: number): Promise<number[]> {
-    try {
-      const { stdout } = await execAsync(
-        `lsof -ti tcp:${port} 2>/dev/null || true`,
-      )
-      const pids = stdout
-        .trim()
-        .split('\n')
-        .filter(Boolean)
-        .map((pid) => parseInt(pid, 10))
-        .filter((pid) => !isNaN(pid))
-      return pids
-    } catch {
-      return []
-    }
+    return findListenerPidsWithLsof(port)
   }
 
   protected buildToolPath(dir: string, toolName: string): string {
