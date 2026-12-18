@@ -1053,9 +1053,9 @@ export class CouchDBEngine extends BaseEngine {
           const ready = await this.waitForReady({
             port,
             adminAuth: savedAdminAuth,
-            // Windows CouchDB loads (and hashes admins into) the copy in
-            // etc/local.ini, not the container's local.ini.
-            configPath: join(binDir, 'etc', 'local.ini'),
+            // No configPath: where Windows CouchDB persists the admin hash is
+            // unverified (not etc/local.ini, per CI), so skip the hash wait
+            // here. The boot race this guards against was only seen on Linux.
           })
           if (settled) return
 
@@ -1166,11 +1166,16 @@ export class CouchDBEngine extends BaseEngine {
   }: {
     port: number
     adminAuth?: LocalCouchDBAuth | null
-    configPath: string
+    configPath?: string
     timeoutMs?: number
   }): Promise<boolean | { rejected: string }> {
     const startTime = Date.now()
     const checkInterval = 500
+    // Upper bound on waiting for CouchDB to hash a new admin (normally well
+    // under a second). Past it, log in anyway: if the hash never lands in
+    // configPath, a real login beats a silent timeout.
+    const maxHashWaitMs = 10000
+    let hashWaitStart: number | null = null
 
     while (Date.now() - startTime < timeoutMs) {
       try {
@@ -1191,8 +1196,16 @@ export class CouchDBEngine extends BaseEngine {
           // A just-added admin cannot log in until CouchDB has hashed it
           // (see hasUnhashedAdmin). Wait for the hash to land in local.ini
           // instead of sending a login that is bound to fail.
-          const iniContent = await readFile(configPath, 'utf8').catch(() => '')
-          if (hasUnhashedAdmin(iniContent, adminAuth.username)) {
+          const iniContent = configPath
+            ? await readFile(configPath, 'utf8').catch(() => '')
+            : ''
+          const unhashed = hasUnhashedAdmin(iniContent, adminAuth.username)
+          if (unhashed) hashWaitStart ??= Date.now()
+          if (
+            unhashed &&
+            hashWaitStart !== null &&
+            Date.now() - hashWaitStart < maxHashWaitMs
+          ) {
             logDebug(
               `CouchDB admin "${adminAuth.username}" not hashed yet on port ${port}, waiting...`,
             )
