@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.81.2] - 2026-12-17
+
+### Fixed
+
+- CouchDB no longer rejects a newly saved admin while it starts. CouchDB 3.5 hashes a new admin password in the background after its HTTP API is already answering, and until then that admin's logins fail. On a slow machine, spindb's readiness check could reach it first and stop with "Name or password is incorrect" even though the password was right. spindb now waits until CouchDB has written the hash to `local.ini` before logging in, so no failed login is sent and the brute-force lockout is not touched.
+- When CouchDB rejects the saved credentials during start on macOS or Linux, spindb now waits for the CouchDB process to exit (force-killing it after a grace period) instead of leaving it shutting down in the background, where it could block the next start on the same port.
+
 ## [0.81.1] - 2026-12-17
 
 ### Changed
