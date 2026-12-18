@@ -26,6 +26,14 @@ Online PostgreSQL branching requires local administrator access and self-contain
 
 Reset from a live PostgreSQL parent creates the replacement first, then stops and replaces only the existing child. A failed replacement start retains the previous child data and reports its location for recovery. Renames refresh the online child's data/authentication paths before startup.
 
+Running **Redis** and **Valkey** sources (Linux and macOS) stay online too. SpinDB waits out any background save already in progress, issues its own `BGSAVE`, and accepts it only when `rdb_saves` advances and `rdb_last_bgsave_status` is `ok`; the save timeout grows with the dataset. The finished RDB is hard-linked at once so a scheduled save cannot replace it during the copy, and the link is removed on every path. The branch gets the source's container files (configuration, users, credentials) and that RDB only, never the AOF. It starts with `appendonly no`; when the source runs with AOF, the branch switches AOF on with `CONFIG SET appendonly yes` once the RDB is loaded and persists it with `CONFIG REWRITE` after the rewrite finishes (a branch that started with a copied `appendonly yes` and no AOF files would start empty). Before saving, SpinDB sets `oom-score-adj yes` on a Linux source that has it off, and refuses (`errorCode` in `--json`) instead of stopping when free memory is below 2 x the source RSS + 128 MiB (`branch_live_insufficient_memory`: cgroup limit minus anonymous memory, capped by host `MemAvailable`), when free memory cannot be read on Linux (`branch_live_memory_unknown`), when disk space is short (`branch_live_insufficient_disk`), or when the save or copy fails (`branch_live_save_failed`, `branch_live_copy_failed`). Saved credential URLs are updated to the branch's port. Reset from a running parent uses the same path. A pin left behind by an earlier run that was killed before its cleanup (`.spindb-branch-pin-*.rdb` in the source data directory, older than one hour) is removed at the start of the next live branch; the active RDB and AOF are never touched.
+
+The branch is built from the source's configuration file and its RDB, so runtime settings changed with `CONFIG SET` and never written back with `CONFIG REWRITE` (for example `maxmemory` or `save`) are not carried to the branch: it starts with the settings in the file. Run `CONFIG REWRITE` on the source first if the branch needs them.
+
+### Forcing the stop path (`--offline`)
+
+`spindb branch <source> <name> --offline` and `spindb branch reset <name> --offline` skip the live path on every engine, PostgreSQL included: a running source is briefly stopped, copied and restarted, exactly as for engines without live support. Without the flag the behavior is unchanged. File-based engines ignore it. `--json` output reports which path ran in `online` (`true` only when a running source was copied without stopping it).
+
 Other running server sources are briefly stopped, copied, and restarted. Stopped PostgreSQL sources retain the filesystem copy path. File-based engines (SQLite/DuckDB) have no server, so there is no stop/restart.
 
 File-based engines have a different consistency hazard instead: SQLite in WAL mode and DuckDB both keep committed-but-not-yet-checkpointed writes in a sibling file (`<db>-wal`, `<db>.wal`), so cloning the backing file alone can produce a branch that opens cleanly and is missing the parent's most recent data. When a source has a pending write-ahead log, SQLite is snapshotted through the online `.backup` API (which needs the sqlite3 binary: run `spindb engines download sqlite` if it is missing, since branching such a source fails rather than falling back to a lossy raw copy) and DuckDB is CHECKPOINTed before the clone. If DuckDB cannot be checkpointed because another process holds its exclusive lock, its WAL is copied alongside the database and the branch result carries a `warning`. On Windows that copy is not possible at all - an open DuckDB file is locked exclusively - so the branch fails with an actionable error naming the container instead of producing a partial one; close the connections (or CHECKPOINT from the session holding them) and branch again. A source with nothing outstanding still takes the instant reflink path.
@@ -46,6 +54,7 @@ spindb branch myapp myapp-feature
 spindb branch myapp myapp-feature --no-start      # create but don't start
 spindb branch myapp myapp-feature --port 6000     # run on a specific port
 spindb branch myapp myapp-feature --json          # scriptable output
+spindb branch myapp myapp-feature --offline       # stop, copy and restart even when a live branch is possible
 
 # Inspect lineage
 spindb branch list                 # the branch tree
@@ -55,6 +64,7 @@ spindb branch info myapp-feature
 # Reset a branch back to its parent's current state (discards the branch's changes)
 spindb branch reset myapp-feature
 spindb branch reset myapp-feature --force          # skip confirmation
+spindb branch reset myapp-feature --offline        # stop path even from a live parent
 
 # Rename (children are repointed automatically)
 spindb branch rename myapp-feature myapp-exp
@@ -83,11 +93,14 @@ In `spindb` (interactive), a container's action menu includes **Branch container
   "port": 5455,
   "started": true,
   "method": "reflink",
+  "online": false,
   "branchParent": "myapp",
   "connectionString": "postgresql://postgres@127.0.0.1:5455/myapp",
   "warning": "optional non-fatal note (e.g. source failed to restart)"
 }
 ```
+
+`online` is `true` when a running source was copied live, without being stopped, and `false` when it was stopped and restarted, was not running, `--offline` was passed, or the engine is file-based. `branch reset <name> --json` returns `{ success, name, branchParent, method, started, online, connectionString, warning? }`. A typed refusal adds `errorCode` next to `error`.
 
 `branch list --json` returns the lineage forest (`{ name, engine, status, port, branchParent, branchedAt, gitBranch, children: [...] }`). Errors are `{ "error": "..." }` with a non-zero exit code, like every other SpinDB command.
 
@@ -107,7 +120,7 @@ In `spindb` (interactive), a container's action menu includes **Branch container
 
 ## Cloud & desktop
 
-Branching lives entirely in SpinDB so every consumer gets it for free: **layerbase-desktop** calls `spindb branch` over IPC, and **layerbase-cloud** execs it inside the user's container. Running PostgreSQL sources use full online backups. For filesystem-copy paths, provision a copy-on-write filesystem (ZFS/Btrfs/XFS-reflink) for the data volumes — otherwise branches there are full copies.
+Branching lives entirely in SpinDB so every consumer gets it for free: **layerbase-desktop** calls `spindb branch` over IPC, and **layerbase-cloud** execs it inside the user's container. Running PostgreSQL sources use full online backups. A consumer that must keep an engine on the stop path until it has qualified live branching passes `--offline`. For filesystem-copy paths, provision a copy-on-write filesystem (ZFS/Btrfs/XFS-reflink) for the data volumes, otherwise branches there are full copies.
 
 See **[BRANCHING-INTEGRATION.md](BRANCHING-INTEGRATION.md)** for the concrete desktop/cloud playbook — which commands to wrap, the `POST /branch` endpoint shape, port allocation, and the filesystem requirement.
 

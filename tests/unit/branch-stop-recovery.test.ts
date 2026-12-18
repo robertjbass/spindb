@@ -14,10 +14,18 @@ function setup(
     restartFails?: boolean
     replacement?: boolean
     reset?: boolean
+    /** Keep the engine's online support on; the case passes `offline`. */
+    keepOnline?: boolean
   } = {},
 ) {
   const mock = context.mock
   const events: string[] = []
+  // These cases cover the stop-and-copy path; Redis is only the stand-in.
+  const online = redisEngine.supportsOnlineBranch
+  redisEngine.supportsOnlineBranch = options.keepOnline === true
+  context.after(() => {
+    redisEngine.supportsOnlineBranch = online
+  })
   const config: ContainerConfig = {
     name: 'source',
     engine: Engine.Redis,
@@ -109,6 +117,34 @@ test('reset restores the untouched branch when the parent cannot stop', async (c
   const events = setup(context, { live: true, reset: true })
   await assert.rejects(
     branchManager.resetBranch('child'),
+    /Source recovery requires attention/,
+  )
+  assert.deepEqual(events, [
+    'stop:child',
+    'update',
+    'stop:source',
+    'start',
+    'update',
+  ])
+})
+
+test('offline forces the stop path on an engine that can branch live', async (context) => {
+  const events = setup(context, { keepOnline: true })
+  await assert.rejects(
+    branchManager.createBranch({
+      source: 'source',
+      name: 'child',
+      offline: true,
+    }),
+    /source has been restarted on its original port/,
+  )
+  assert.deepEqual(events, ['stop', 'start', 'update'])
+})
+
+test('offline reset stops instead of copying from the live parent', async (context) => {
+  const events = setup(context, { live: true, reset: true, keepOnline: true })
+  await assert.rejects(
+    branchManager.resetBranch('child', { offline: true }),
     /Source recovery requires attention/,
   )
   assert.deepEqual(events, [

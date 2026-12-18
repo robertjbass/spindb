@@ -241,6 +241,46 @@ spindb branch delete myapp-feature
 
 On copy-on-write filesystems (APFS on macOS; Btrfs / XFS-reflink / ZFS on Linux) a branch is instant and shares disk blocks with its source until they diverge; elsewhere it falls back to a full copy. See [docs/BRANCHING.md](docs/BRANCHING.md).
 
+#### Follow your git branches
+
+`spindb branch init` ties a local server database to a git repo. A git hook runs `spindb branch sync` when you switch branches, so the matching database uses one stable port and your connection string stays the same.
+
+Choose one setup, then run `sync` and `status` for the current branch.
+
+```bash
+# Local Mode
+spindb branch init myapp --engine postgresql --staging-branch main
+```
+
+```bash
+# Or Mirror Mode
+spindb branch init myapp --engine postgresql --mode mirror \
+  --production-branch main --staging-branch dev
+```
+
+```bash
+spindb branch sync
+spindb branch status
+```
+
+Local Mode (default) keeps the base as your local staging database. An optional production branch shares it, and feature branches fork from it. Mirror Mode gives production and staging their own local databases and forks feature branches from staging by default.
+
+`--on-switch stop|delete` chooses what happens to the database you leave. The default is to stop it. Deletion only applies to feature databases without child branches and requires this clone's opt-in (`git config spindb.onSwitch delete`). `branch init` sets it when you choose deletion.
+
+[layerbase-cli](https://github.com/Layerbase-LLC/layerbase-cli) offers the same setup as a walkthrough with `lbase repo init`. See [docs/BRANCHING.md](docs/BRANCHING.md).
+
+### Restart what was running
+
+```bash
+spindb list --running       # only containers running now
+spindb list --was-running   # previously running servers that are now down
+spindb start --was-running  # start them again, one at a time, each on its own port
+```
+
+After a reboot or crash, `--was-running` finds local servers still marked as running whose processes are gone. An explicit `spindb stop` clears that status.
+
+All three commands support `--json`. Use `spindb start --was-running --dry-run` to preview the list. SpinDB installs nothing that runs at login. See [CHEATSHEET.md](CHEATSHEET.md) for a recipe to add it to yours.
+
 ---
 
 ## Why SpinDB?
@@ -441,7 +481,7 @@ See [TODO.md](TODO.md) for the complete roadmap and future plans.
 ### Development Workflow
 
 - **Multiple Database Versions** - Run PostgreSQL 14 and 18 side-by-side for compatibility testing
-- **Git-Triggered Database Branching** - Use git hooks to clone database state per branch
+- **Git-Driven Database Branching** - Each feature branch gets its own database on one stable port, in Local or Mirror Mode (`spindb branch init`)
 - **Environment Synchronization** - Pull production data locally for realistic development
 - **Rapid Prototyping** - Spin up PostgreSQL, MongoDB, and Redis in minutes, compare patterns, delete without cleanup
 
