@@ -7,6 +7,7 @@ import { paths } from '../../config/paths'
 import {
   HARDENING_DIRECTIVES_BLOCK,
   appendMissingHardeningDirectives,
+  oomScoreDirectivesBlock,
 } from '../../core/resp-hardening'
 import { getEngineDefaults } from '../../config/defaults'
 import { platformService, isWindows } from '../../core/platform-service'
@@ -382,7 +383,7 @@ appendonly no
 # Safe for local development (SpinDB's use case).
 ignore-warnings ARM64-COW-BUG
 
-${HARDENING_DIRECTIVES_BLOCK}`
+${HARDENING_DIRECTIVES_BLOCK}${oomScoreDirectivesBlock()}`
 }
 
 function patchValkeyConfig(

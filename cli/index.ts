@@ -246,22 +246,15 @@ async function showUpdateNotificationIfAvailable(): Promise<void> {
   }
 }
 
-/**
- * Trigger background update check (fire and forget)
- * This updates the cache for the next run's notification
- */
-function triggerBackgroundUpdateCheck(): void {
-  updateManager.checkForUpdate(false).catch(() => {
-    // Silently ignore - background check is best-effort
-  })
-}
-
 export async function run(): Promise<void> {
   // Load user preferences (icon mode, etc.) before any command runs
   await loadUserPreferences()
 
-  // Trigger background update check (non-blocking, updates cache for next run)
-  triggerBackgroundUpdateCheck()
+  // No update check here. A pending registry request keeps the event loop
+  // alive after the command finishes, so with no egress (blackholed DNS) every
+  // `list`, `start` and `stop` used to wait for the 10 s abort or the resolver
+  // timeout. The interactive menu runs its own check; direct commands never
+  // show the notice, so they never need the network for it.
 
   program
     .name('spindb')

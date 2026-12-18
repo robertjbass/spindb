@@ -209,6 +209,7 @@ describe('appendMissingHardeningDirectives (existing configs on restart)', () =>
   it('appends all three directives to a config written before they existed', () => {
     const patched = appendMissingHardeningDirectives(
       'port 6379\nbind 0.0.0.0\n',
+      'darwin',
     )
     strict.ok(patched.includes('enable-protected-configs no\n'))
     strict.ok(patched.includes('enable-module-command no\n'))
@@ -218,11 +219,30 @@ describe('appendMissingHardeningDirectives (existing configs on restart)', () =>
 
   it('is idempotent across restarts and keeps an operator value', () => {
     const operatorSet = 'port 6379\nenable-debug-command local'
-    const once = appendMissingHardeningDirectives(operatorSet)
-    const twice = appendMissingHardeningDirectives(once)
+    const once = appendMissingHardeningDirectives(operatorSet, 'darwin')
+    const twice = appendMissingHardeningDirectives(once, 'darwin')
     strict.equal(twice, once)
     strict.equal(once.match(HARDENING_LINE)?.length, 3)
     strict.ok(once.includes('enable-debug-command local\n'))
     strict.ok(!once.includes('enable-debug-command no'))
+  })
+
+  it('adds the OOM score directives on Linux only, keeping an operator value', () => {
+    const linux = appendMissingHardeningDirectives(
+      'port 6379\noom-score-adj no\n',
+      'linux',
+    )
+    strict.ok(linux.includes('oom-score-adj no\n'))
+    strict.ok(!linux.includes('oom-score-adj yes'))
+    strict.ok(linux.includes('oom-score-adj-values 0 200 800\n'))
+    strict.equal(appendMissingHardeningDirectives(linux, 'linux'), linux)
+
+    const fresh = appendMissingHardeningDirectives('port 6379\n', 'linux')
+    strict.ok(fresh.includes('oom-score-adj yes\n'))
+    strict.ok(
+      !appendMissingHardeningDirectives('port 6379\n', 'darwin').includes(
+        'oom-score-adj',
+      ),
+    )
   })
 })
