@@ -24,6 +24,7 @@ import {
   copyFile,
   cp,
   link,
+  lstat,
   mkdir,
   readdir,
   readFile,
@@ -443,6 +444,45 @@ export type LiveBranchDeps = {
   copyFile?: (from: string, to: string) => Promise<void>
 }
 
+const PIN_PREFIX = '.spindb-branch-pin-'
+const STALE_PIN_NAME = /^\.spindb-branch-pin-[0-9a-f]{12}\.rdb$/
+export const STALE_PIN_AGE_MS = 60 * 60 * 1000
+
+/**
+ * Remove pins left in `dir` by an earlier live branch that was killed before
+ * its cleanup ran. Only regular files named exactly like our pins and older
+ * than `maxAgeMs` go; the active RDB and AOF never match the name.
+ */
+export async function removeStalePins(
+  dir: string,
+  options: { now?: number; maxAgeMs?: number } = {},
+): Promise<string[]> {
+  const now = options.now ?? Date.now()
+  const maxAgeMs = options.maxAgeMs ?? STALE_PIN_AGE_MS
+  let names: string[]
+  try {
+    names = await readdir(dir)
+  } catch (error) {
+    logDebug(`Live branch: could not list ${dir} for stale pins: ${error}`)
+    return []
+  }
+  const removed: string[] = []
+  for (const name of names) {
+    if (!name.startsWith(PIN_PREFIX) || !STALE_PIN_NAME.test(name)) continue
+    const path = join(dir, name)
+    try {
+      const info = await lstat(path)
+      if (!info.isFile() || now - info.mtimeMs < maxAgeMs) continue
+      await unlink(path)
+      removed.push(path)
+      logDebug(`Live branch: removed stale pin ${path}`)
+    } catch (error) {
+      logDebug(`Live branch: could not remove stale pin ${path}: ${error}`)
+    }
+  }
+  return removed
+}
+
 async function fileSize(path: string): Promise<number | null> {
   try {
     return (await stat(path)).size
@@ -515,6 +555,8 @@ export async function copyOnlineRespContainer(
       )
     }
     const rdbPath = join(dir, basename(dbfilename))
+    // A run killed before its cleanup can leave a pin holding a full RDB.
+    await removeStalePins(dir)
 
     // A save that fails on a full disk leaves the source refusing writes
     // (MISCONF) until a later save succeeds, so check space before saving:

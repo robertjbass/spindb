@@ -157,6 +157,12 @@ export type CreateBranchResult = {
   method: CopyMethod
   /** Whether the branch's server was started (always true for file-based engines). */
   started: boolean
+  /**
+   * True when a running server source was copied live, without being stopped.
+   * False when it was stopped and restarted, was not running, `offline` was
+   * set, or the engine is file-based.
+   */
+  online: boolean
   connectionString: string
   /** Non-fatal warning, e.g. the source failed to restart, or the branch failed to start. */
   warning?: string
@@ -212,8 +218,21 @@ class BranchManager {
      * (e.g. layerbase-cloud) place the file where its server shim expects it.
      */
     path?: string
+    /**
+     * Force the stop, copy, restart path even when the engine supports
+     * online branching. No effect on file-based engines.
+     */
+    offline?: boolean
   }): Promise<CreateBranchResult> {
-    const { source, name, start = true, port, gitBranch, path } = options
+    const {
+      source,
+      name,
+      start = true,
+      port,
+      gitBranch,
+      path,
+      offline = false,
+    } = options
 
     if (!containerManager.isValidName(name)) {
       throw new Error(
@@ -264,6 +283,7 @@ class BranchManager {
       start,
       port,
       gitBranch,
+      offline,
     })
   }
 
@@ -274,13 +294,15 @@ class BranchManager {
     start: boolean
     port?: number
     gitBranch?: string
+    offline: boolean
   }): Promise<CreateBranchResult> {
-    const { source, sourceConfig, name, start, port, gitBranch } = opts
+    const { source, sourceConfig, name, start, port, gitBranch, offline } = opts
     const { engine } = sourceConfig
 
     // Use an engine-native online backup when available; otherwise stop first.
     const sourceWasRunning = await processManager.isRunning(source, { engine })
-    const online = sourceWasRunning && getEngine(engine).supportsOnlineBranch
+    const online =
+      sourceWasRunning && !offline && getEngine(engine).supportsOnlineBranch
     const sourceNeedsStop = sourceWasRunning && !online
     if (sourceNeedsStop) {
       await this.stopServerForCopy(sourceConfig)
@@ -348,6 +370,7 @@ class BranchManager {
       config: result.config,
       method: result.method,
       started,
+      online,
       connectionString,
       warning,
     }
@@ -623,7 +646,14 @@ class BranchManager {
       throw new Error('Failed to read branched container config')
     }
     const connectionString = getEngine(engine).getConnectionString(config)
-    return { config, method, started: true, connectionString, warning }
+    return {
+      config,
+      method,
+      started: true,
+      online: false,
+      connectionString,
+      warning,
+    }
   }
 
   /**
@@ -728,7 +758,14 @@ class BranchManager {
    * current state. Destructive — the branch's data is replaced by a fresh copy
    * of the parent's data. The branch keeps its name, port, and git binding.
    */
-  async resetBranch(name: string): Promise<CreateBranchResult> {
+  async resetBranch(
+    name: string,
+    options: {
+      /** Force the stop, copy, restart path even when the engine supports online branching. */
+      offline?: boolean
+    } = {},
+  ): Promise<CreateBranchResult> {
+    const { offline = false } = options
     const branchConfig = await containerManager.getConfig(name)
     if (!branchConfig) {
       throw new Error(`Container "${name}" not found`)
@@ -756,6 +793,7 @@ class BranchManager {
     }
 
     if (
+      !offline &&
       getEngine(engine).supportsOnlineBranch &&
       (await processManager.isRunning(parentName, { engine }))
     ) {
@@ -839,6 +877,7 @@ class BranchManager {
       config: result.config,
       method: result.method,
       started,
+      online: false,
       connectionString,
       warning,
     }
@@ -917,6 +956,7 @@ class BranchManager {
       config: result.config,
       method: result.method,
       started,
+      online: true,
       warning,
       connectionString: getEngine(engine).getConnectionString(result.config),
     }
@@ -996,7 +1036,14 @@ class BranchManager {
       throw new Error('Failed to read reset container config')
     }
     const connectionString = getEngine(engine).getConnectionString(config)
-    return { config, method, started: true, connectionString, warning }
+    return {
+      config,
+      method,
+      started: true,
+      online: false,
+      connectionString,
+      warning,
+    }
   }
 
   /** Rename a branch and repoint any children's `branchParent` to the new name. */

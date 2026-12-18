@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.82.0] - 2026-12-18
+
+### Added
+
+- `spindb branch` and `spindb branch reset` keep a running Redis or Valkey source online: SpinDB takes its own fresh BGSAVE, pins the finished RDB and builds the branch around it. The branch starts with AOF off and turns AOF back on after loading when the source uses it. Refusals (not enough memory or disk, unreadable memory on Linux, failed save or copy) never stop the source and report an `errorCode` in `--json` output (`branch_live_insufficient_memory`, `branch_live_memory_unknown`, `branch_live_insufficient_disk`, `branch_live_save_failed`, `branch_live_copy_failed`). Runtime settings changed with `CONFIG SET` but not saved with `CONFIG REWRITE` are not carried to the branch.
+- `--offline` on `spindb branch` and `spindb branch reset` forces the stop, copy, restart path on every engine (PostgreSQL included) even when a live branch is possible. Without it nothing changes.
+- `spindb branch --json` and `spindb branch reset --json` report `online`: `true` when a running source was copied without stopping it.
+
+### Fixed
+
+- Redis and Valkey branches and clones point their saved credential `DB_URL` at their own port.
+- A live Redis or Valkey branch removes snapshot pins older than one hour that an earlier killed run left in the source data directory.
+
 ## [0.81.3] - 2026-12-18
 
 ### Changed

@@ -1,6 +1,13 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  rm,
+  utimes,
+  writeFile,
+} from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -9,6 +16,7 @@ import {
   copyOnlineRespContainer,
   LIVE_BRANCH_ERROR_CODES,
   readMemoryHeadroom,
+  removeStalePins,
   retargetCredentialUrl,
   runFreshBgsave,
   setConfigDirective,
@@ -342,6 +350,42 @@ describe('live branch copy cleanup', () => {
     } finally {
       paths.getContainerPath = original
       await rm(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('live branch stale pin cleanup', () => {
+  it('removes only our own pins older than an hour', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'resp-pins-'))
+    try {
+      const old = new Date(Date.now() - 2 * 60 * 60 * 1000)
+      const files = [
+        '.spindb-branch-pin-0123456789ab.rdb',
+        '.spindb-branch-pin-ba9876543210.rdb',
+        '.spindb-branch-pin-notours.rdb',
+        'dump.rdb',
+        'appendonly.aof',
+      ]
+      for (const name of files) {
+        await writeFile(join(dir, name), 'x')
+        if (name !== '.spindb-branch-pin-ba9876543210.rdb') {
+          await utimes(join(dir, name), old, old)
+        }
+      }
+      await mkdir(join(dir, 'appendonlydir'))
+      const removed = await removeStalePins(dir)
+      assert.deepEqual(removed, [
+        join(dir, '.spindb-branch-pin-0123456789ab.rdb'),
+      ])
+      assert.deepEqual((await readdir(dir)).sort(), [
+        '.spindb-branch-pin-ba9876543210.rdb',
+        '.spindb-branch-pin-notours.rdb',
+        'appendonly.aof',
+        'appendonlydir',
+        'dump.rdb',
+      ])
+    } finally {
+      await rm(dir, { recursive: true, force: true })
     }
   })
 })
