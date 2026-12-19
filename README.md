@@ -233,13 +233,15 @@ Every engine works the same way. Learn one, use them all.
 Fork a database instantly, the way Neon/Vercel do, but locally and for **every engine**:
 
 ```bash
-spindb branch myapp myapp-feature   # instant copy-on-write fork (auto stop/restart if running)
+spindb branch myapp myapp-feature   # fork it; a running PostgreSQL, Redis or Valkey source stays online
 spindb branch list                  # see the lineage tree
 spindb branch reset myapp-feature   # discard the branch's changes, re-fork from parent
 spindb branch delete myapp-feature
 ```
 
-On copy-on-write filesystems (APFS on macOS; Btrfs / XFS-reflink / ZFS on Linux) a branch is instant and shares disk blocks with its source until they diverge; elsewhere it falls back to a full copy. See [docs/BRANCHING.md](docs/BRANCHING.md).
+On copy-on-write filesystems (APFS on macOS; Btrfs / XFS-reflink / ZFS on Linux) a branch is instant and shares disk blocks with its source until they diverge; elsewhere it falls back to a full copy.
+
+A running source keeps serving reads and writes while it is branched on PostgreSQL (all platforms) and on Redis and Valkey (Linux and macOS); a live branch is a full copy rather than shared blocks. Other engines briefly stop a running source, copy it and restart it. `--offline` forces that stop path on any engine. See [docs/BRANCHING.md](docs/BRANCHING.md).
 
 #### Follow your git branches
 
