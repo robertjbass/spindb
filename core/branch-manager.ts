@@ -36,6 +36,7 @@ import { isZombieProcess } from './process-liveness'
 import { getEngine } from '../engines'
 import { sqliteRegistry } from '../engines/sqlite/registry'
 import { duckdbRegistry } from '../engines/duckdb/registry'
+import { acquireLiveBranchLock } from '../engines/redis/online-branch'
 import type {
   ContainerConfig,
   DuckDBRegistryEntry,
@@ -182,6 +183,14 @@ export type BranchNode = {
 
 type FileBasedEngine = Engine.SQLite | Engine.DuckDB
 
+/**
+ * Live branches of these engines fork a save and load a full copy of the
+ * dataset, so they run one at a time (see acquireLiveBranchLock).
+ */
+function needsLiveBranchLock(engine: Engine): boolean {
+  return engine === Engine.Redis || engine === Engine.Valkey
+}
+
 type FileEntryUpdate = Partial<{
   filePath: string
   version: string | undefined
@@ -296,7 +305,7 @@ class BranchManager {
     gitBranch?: string
     offline: boolean
   }): Promise<CreateBranchResult> {
-    const { source, sourceConfig, name, start, port, gitBranch, offline } = opts
+    const { source, sourceConfig, offline } = opts
     const { engine } = sourceConfig
 
     // Use an engine-native online backup when available; otherwise stop first.
@@ -304,6 +313,34 @@ class BranchManager {
     const online =
       sourceWasRunning && !offline && getEngine(engine).supportsOnlineBranch
     const sourceNeedsStop = sourceWasRunning && !online
+    const releaseLock =
+      online && needsLiveBranchLock(engine)
+        ? await acquireLiveBranchLock()
+        : null
+    try {
+      return await this.copyAndStartServerBranch({
+        ...opts,
+        online,
+        sourceNeedsStop,
+      })
+    } finally {
+      await releaseLock?.()
+    }
+  }
+
+  private async copyAndStartServerBranch(opts: {
+    source: string
+    sourceConfig: ContainerConfig
+    name: string
+    start: boolean
+    port?: number
+    gitBranch?: string
+    online: boolean
+    sourceNeedsStop: boolean
+  }): Promise<CreateBranchResult> {
+    const { source, sourceConfig, name, start, port, gitBranch } = opts
+    const { online, sourceNeedsStop } = opts
+    const { engine } = sourceConfig
     if (sourceNeedsStop) {
       await this.stopServerForCopy(sourceConfig)
     }
@@ -797,7 +834,14 @@ class BranchManager {
       getEngine(engine).supportsOnlineBranch &&
       (await processManager.isRunning(parentName, { engine }))
     ) {
-      return this.resetFromOnlineParent(branchConfig, parentConfig)
+      const releaseLock = needsLiveBranchLock(engine)
+        ? await acquireLiveBranchLock()
+        : null
+      try {
+        return await this.resetFromOnlineParent(branchConfig, parentConfig)
+      } finally {
+        await releaseLock?.()
+      }
     }
 
     const branchWasRunning = await processManager.isRunning(name, { engine })

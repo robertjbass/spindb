@@ -22,7 +22,6 @@ import { existsSync } from 'node:fs'
 import {
   constants as fsConstants,
   copyFile,
-  cp,
   link,
   lstat,
   mkdir,
@@ -34,7 +33,7 @@ import {
   unlink,
   writeFile,
 } from 'node:fs/promises'
-import { basename, join, posix } from 'node:path'
+import { basename, dirname, join, posix } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { paths } from '../../config/paths'
 import {
@@ -42,6 +41,7 @@ import {
   loadCredentials,
 } from '../../core/credential-manager'
 import { logDebug, SpinDBError } from '../../core/error-handler'
+import { isProcessAlive } from '../../core/process-liveness'
 import { registerTempDump } from '../../core/temp-dump-cleanup'
 import { Engine, type ContainerConfig } from '../../types'
 import { RespClient, type RespReply } from './resp-client'
@@ -54,6 +54,8 @@ export const LIVE_BRANCH_ERROR_CODES = {
   insufficientDisk: 'branch_live_insufficient_disk',
   saveFailed: 'branch_live_save_failed',
   copyFailed: 'branch_live_copy_failed',
+  busy: 'branch_live_busy',
+  unsupportedConfig: 'branch_live_unsupported_config',
 } as const
 
 const MIB = 1024 * 1024
@@ -433,6 +435,140 @@ export function setConfigDirective(
   return `${config}${config.endsWith('\n') || !config ? '' : '\n'}${line}\n`
 }
 
+/** True when a Redis/Valkey config pulls in another file with `include`. */
+export function configHasInclude(config: string): boolean {
+  // Redis also accepts a quoted directive name ("include" or 'include').
+  return config
+    .split(/\r?\n/)
+    .some((line) => /^\s*(["']?)include\1\s/i.test(line))
+}
+
+// ─── One live branch at a time ─────────────────────────────────────
+
+export const LIVE_BRANCH_LOCK_FILE = '.live-resp-branch.lock'
+/** How long a second live branch waits for the first before refusing. */
+export const LIVE_BRANCH_LOCK_WAIT_MS = 10 * 60_000
+/** A lock older than this is stale even if its PID was reused. */
+export const LIVE_BRANCH_LOCK_MAX_AGE_MS = 60 * 60_000
+/** A lock with no readable PID yet (mid-write) is stale after this. */
+const LIVE_BRANCH_LOCK_EMPTY_GRACE_MS = 30_000
+/** A takeover marker older than this was left by a killed process. */
+const LIVE_BRANCH_TAKEOVER_MAX_AGE_MS = 60_000
+const LIVE_BRANCH_LOCK_POLL_MS = 500
+
+export type LiveBranchLockDeps = {
+  lockPath?: string
+  pid?: number
+  isAlive?: (pid: number) => boolean
+  now?: () => number
+  sleep?: (ms: number) => Promise<void>
+  waitMs?: number
+}
+
+async function staleLockIno(
+  lockPath: string,
+  options: { isAlive: (pid: number) => boolean; now: () => number },
+): Promise<number | null> {
+  let info
+  let content
+  try {
+    info = await lstat(lockPath)
+    content = await readFile(lockPath, 'utf8')
+  } catch {
+    return null
+  }
+  const age = options.now() - info.mtimeMs
+  const pid = Number.parseInt(content.trim(), 10)
+  if (age > LIVE_BRANCH_LOCK_MAX_AGE_MS) return info.ino
+  if (!Number.isSafeInteger(pid) || pid <= 0) {
+    return age > LIVE_BRANCH_LOCK_EMPTY_GRACE_MS ? info.ino : null
+  }
+  return options.isAlive(pid) ? null : info.ino
+}
+
+/**
+ * Remove the lock when its holder is gone. Only one process may do this at a
+ * time (the `.takeover` marker), so two waiters can never both judge the same
+ * stale lock and one delete the lock the other has just taken. While the
+ * marker is held nobody else removes the lock, so the file checked is the
+ * file removed. True when the stale lock was removed.
+ */
+async function removeStaleLock(
+  lockPath: string,
+  options: { isAlive: (pid: number) => boolean; now: () => number },
+): Promise<boolean> {
+  const marker = `${lockPath}.takeover`
+  try {
+    await writeFile(marker, `${process.pid}\n`, { flag: 'wx', mode: 0o600 })
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') return false
+    const info = await lstat(marker).catch(() => null)
+    if (
+      info &&
+      options.now() - info.mtimeMs > LIVE_BRANCH_TAKEOVER_MAX_AGE_MS
+    ) {
+      await unlink(marker).catch(() => {})
+    }
+    return false
+  }
+  try {
+    const staleIno = await staleLockIno(lockPath, options)
+    if (staleIno === null) return false
+    const current = await lstat(lockPath).catch(() => null)
+    if (current?.ino !== staleIno) return false
+    await unlink(lockPath)
+    logDebug(`Live branch: removed stale lock ${lockPath}`)
+    return true
+  } catch (error) {
+    logDebug(`Live branch: could not remove stale lock ${lockPath}: ${error}`)
+    return false
+  } finally {
+    await unlink(marker).catch(() => {})
+  }
+}
+
+/**
+ * Serialize live Redis/Valkey branches and resets within one SpinDB home (in
+ * the cloud, one container and its shared memory limit). Each one checks free
+ * memory, forks a save and then loads a full copy of the dataset into the
+ * branch; two at once could both pass the memory check and together exhaust
+ * the limit. Held from the memory check until the branch has started. A
+ * second request waits, then refuses with `branch_live_busy`. A lock whose
+ * process is gone is taken over. Returns the release function.
+ */
+export async function acquireLiveBranchLock(
+  deps: LiveBranchLockDeps = {},
+): Promise<() => Promise<void>> {
+  const lockPath = deps.lockPath ?? join(paths.root, LIVE_BRANCH_LOCK_FILE)
+  const pid = deps.pid ?? process.pid
+  const isAlive = deps.isAlive ?? ((other: number) => isProcessAlive(other))
+  const now = deps.now ?? Date.now
+  const sleep = deps.sleep ?? ((ms: number) => delay(ms))
+  const deadline = now() + (deps.waitMs ?? LIVE_BRANCH_LOCK_WAIT_MS)
+  await mkdir(dirname(lockPath), { recursive: true })
+  for (;;) {
+    try {
+      await writeFile(lockPath, `${pid}\n`, { flag: 'wx', mode: 0o600 })
+      return async () => {
+        const holder = await readTextOrNull(lockPath)
+        if (holder?.trim() === String(pid)) {
+          await unlink(lockPath).catch(() => {})
+        }
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+    }
+    if (await removeStaleLock(lockPath, { isAlive, now })) continue
+    if (now() >= deadline) {
+      throw refusal(
+        LIVE_BRANCH_ERROR_CODES.busy,
+        `another live Redis or Valkey branch is still running here (lock ${lockPath}). Try again when it finishes.`,
+      )
+    }
+    await sleep(LIVE_BRANCH_LOCK_POLL_MS)
+  }
+}
+
 // ─── Copy ──────────────────────────────────────────────────────────
 
 export type LiveBranchDeps = {
@@ -524,6 +660,18 @@ export async function copyOnlineRespContainer(
   const releaseTarget = registerTempDump(targetPath)
   let connection: RespConnection | undefined
   try {
+    // The branch's first start forces `appendonly no` in its own config; an
+    // included file read after that line could switch AOF back on, and a
+    // branch that starts with AOF on and no AOF files starts EMPTY.
+    const sourceConfig = await (deps.readFile ?? readTextOrNull)(
+      join(sourcePath, CONFIG_FILE[engine]),
+    )
+    if (sourceConfig !== null && configHasInclude(sourceConfig)) {
+      throw refusal(
+        LIVE_BRANCH_ERROR_CODES.unsupportedConfig,
+        `the ${label} configuration uses \`include\`, which could switch AOF back on and start the branch empty. Branch with --offline, or move the included settings into ${CONFIG_FILE[engine]}.`,
+      )
+    }
     try {
       connection = await (deps.connect ?? connectLocal)(engine, source)
     } catch (error) {
@@ -664,14 +812,38 @@ async function copyContainerFiles(
     ) {
       continue
     }
-    if (!entry.isFile() && !entry.isDirectory()) continue
-    await cp(join(sourcePath, name), join(targetPath, name), {
-      recursive: true,
-      dereference: false,
-      errorOnExist: true,
-      force: false,
-    })
+    await copyEntry(join(sourcePath, name), join(targetPath, name))
   }
+}
+
+/**
+ * Copy one container entry. A link to a file is copied as a real file, never
+ * as the link: the branch later rewrites its config and credential files, and
+ * writing through a copied link would change the SOURCE's files. A link to a
+ * directory is refused rather than followed, since it could pull in a tree
+ * outside the container that the disk check never counted.
+ */
+async function copyEntry(from: string, to: string): Promise<void> {
+  const info = await lstat(from)
+  if (info.isDirectory()) {
+    await mkdir(to, { mode: info.mode & 0o777 })
+    for (const name of await readdir(from)) {
+      await copyEntry(join(from, name), join(to, name))
+    }
+    return
+  }
+  if (info.isSymbolicLink()) {
+    const target = await stat(from).catch(() => null)
+    if (!target?.isFile()) {
+      throw refusal(
+        LIVE_BRANCH_ERROR_CODES.unsupportedConfig,
+        `${from} is a link to a directory or a missing file. Branch with --offline, or replace the link with the files themselves.`,
+      )
+    }
+  } else if (!info.isFile()) {
+    return
+  }
+  await copyFile(from, to, fsConstants.COPYFILE_EXCL)
 }
 
 // ─── After the first start ─────────────────────────────────────────
