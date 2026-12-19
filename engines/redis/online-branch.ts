@@ -22,7 +22,6 @@ import { existsSync } from 'node:fs'
 import {
   constants as fsConstants,
   copyFile,
-  cp,
   link,
   lstat,
   mkdir,
@@ -438,7 +437,10 @@ export function setConfigDirective(
 
 /** True when a Redis/Valkey config pulls in another file with `include`. */
 export function configHasInclude(config: string): boolean {
-  return config.split(/\r?\n/).some((line) => /^\s*include\s/i.test(line))
+  // Redis also accepts a quoted directive name ("include" or 'include').
+  return config
+    .split(/\r?\n/)
+    .some((line) => /^\s*(["']?)include\1\s/i.test(line))
 }
 
 // ─── One live branch at a time ─────────────────────────────────────
@@ -450,6 +452,8 @@ export const LIVE_BRANCH_LOCK_WAIT_MS = 10 * 60_000
 export const LIVE_BRANCH_LOCK_MAX_AGE_MS = 60 * 60_000
 /** A lock with no readable PID yet (mid-write) is stale after this. */
 const LIVE_BRANCH_LOCK_EMPTY_GRACE_MS = 30_000
+/** A takeover marker older than this was left by a killed process. */
+const LIVE_BRANCH_TAKEOVER_MAX_AGE_MS = 60_000
 const LIVE_BRANCH_LOCK_POLL_MS = 500
 
 export type LiveBranchLockDeps = {
@@ -483,6 +487,47 @@ async function staleLockIno(
 }
 
 /**
+ * Remove the lock when its holder is gone. Only one process may do this at a
+ * time (the `.takeover` marker), so two waiters can never both judge the same
+ * stale lock and one delete the lock the other has just taken. While the
+ * marker is held nobody else removes the lock, so the file checked is the
+ * file removed. True when the stale lock was removed.
+ */
+async function removeStaleLock(
+  lockPath: string,
+  options: { isAlive: (pid: number) => boolean; now: () => number },
+): Promise<boolean> {
+  const marker = `${lockPath}.takeover`
+  try {
+    await writeFile(marker, `${process.pid}\n`, { flag: 'wx', mode: 0o600 })
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') return false
+    const info = await lstat(marker).catch(() => null)
+    if (
+      info &&
+      options.now() - info.mtimeMs > LIVE_BRANCH_TAKEOVER_MAX_AGE_MS
+    ) {
+      await unlink(marker).catch(() => {})
+    }
+    return false
+  }
+  try {
+    const staleIno = await staleLockIno(lockPath, options)
+    if (staleIno === null) return false
+    const current = await lstat(lockPath).catch(() => null)
+    if (current?.ino !== staleIno) return false
+    await unlink(lockPath)
+    logDebug(`Live branch: removed stale lock ${lockPath}`)
+    return true
+  } catch (error) {
+    logDebug(`Live branch: could not remove stale lock ${lockPath}: ${error}`)
+    return false
+  } finally {
+    await unlink(marker).catch(() => {})
+  }
+}
+
+/**
  * Serialize live Redis/Valkey branches and resets within one SpinDB home (in
  * the cloud, one container and its shared memory limit). Each one checks free
  * memory, forks a save and then loads a full copy of the dataset into the
@@ -513,16 +558,7 @@ export async function acquireLiveBranchLock(
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
     }
-    const staleIno = await staleLockIno(lockPath, { isAlive, now })
-    if (staleIno !== null) {
-      // Remove it only if it is still the same file we judged stale.
-      const current = await lstat(lockPath).catch(() => null)
-      if (current?.ino === staleIno) {
-        await unlink(lockPath).catch(() => {})
-        logDebug(`Live branch: removed stale lock ${lockPath}`)
-      }
-      continue
-    }
+    if (await removeStaleLock(lockPath, { isAlive, now })) continue
     if (now() >= deadline) {
       throw refusal(
         LIVE_BRANCH_ERROR_CODES.busy,
@@ -776,19 +812,38 @@ async function copyContainerFiles(
     ) {
       continue
     }
-    if (!entry.isFile() && !entry.isDirectory() && !entry.isSymbolicLink()) {
-      continue
-    }
-    // Copy what a link points at, never the link: the branch later rewrites
-    // its config and credential files, and writing through a copied link
-    // would change the SOURCE's files.
-    await cp(join(sourcePath, name), join(targetPath, name), {
-      recursive: true,
-      dereference: true,
-      errorOnExist: true,
-      force: false,
-    })
+    await copyEntry(join(sourcePath, name), join(targetPath, name))
   }
+}
+
+/**
+ * Copy one container entry. A link to a file is copied as a real file, never
+ * as the link: the branch later rewrites its config and credential files, and
+ * writing through a copied link would change the SOURCE's files. A link to a
+ * directory is refused rather than followed, since it could pull in a tree
+ * outside the container that the disk check never counted.
+ */
+async function copyEntry(from: string, to: string): Promise<void> {
+  const info = await lstat(from)
+  if (info.isDirectory()) {
+    await mkdir(to, { mode: info.mode & 0o777 })
+    for (const name of await readdir(from)) {
+      await copyEntry(join(from, name), join(to, name))
+    }
+    return
+  }
+  if (info.isSymbolicLink()) {
+    const target = await stat(from).catch(() => null)
+    if (!target?.isFile()) {
+      throw refusal(
+        LIVE_BRANCH_ERROR_CODES.unsupportedConfig,
+        `${from} is a link to a directory or a missing file. Branch with --offline, or replace the link with the files themselves.`,
+      )
+    }
+  } else if (!info.isFile()) {
+    return
+  }
+  await copyFile(from, to, fsConstants.COPYFILE_EXCL)
 }
 
 // ─── After the first start ─────────────────────────────────────────
