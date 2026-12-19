@@ -8,12 +8,18 @@ import {
   unlink,
   chmod,
   readdir,
+  rename,
 } from 'fs/promises'
 import { join, resolve } from 'path'
 import { userInfo } from 'os'
 import { setTimeout as delay } from 'timers/promises'
 import { spawnAsync } from '../../core/spawn-utils'
-import { isZombieProcess } from '../../core/process-liveness'
+import {
+  isZombieProcess,
+  readLivePid,
+  readOwnedPid,
+} from '../../core/process-liveness'
+import { logDebug } from '../../core/error-handler'
 import {
   buildGatewayConfig,
   buildPeerAuthentication,
@@ -406,8 +412,84 @@ export class DocumentDBNativeRuntime {
     await chmod(this.socketPath, 0o700)
   }
 
+  private get gatewayPidFile(): string {
+    return join(this.options.containerPath, 'documentdb.pid')
+  }
+
+  /**
+   * The gateway named by the PID file: `absent` when no live process holds
+   * that PID, `ours` when it is this container's gateway (exact command line),
+   * `foreign` when the PID now belongs to some unrelated process.
+   */
+  private async gatewayProcess(): Promise<
+    { state: 'absent' } | { state: 'ours'; pid: number } | { state: 'foreign' }
+  > {
+    if (!existsSync(this.gatewayPidFile)) return { state: 'absent' }
+    const pid = Number((await readFile(this.gatewayPidFile, 'utf8')).trim())
+    // Empty or malformed (a start killed mid-write): it names no process.
+    if (!Number.isInteger(pid) || pid <= 1) return { state: 'absent' }
+    if (!this.gatewayPresent(pid)) return { state: 'absent' }
+    const expected = [
+      this.tool('documentdb_gateway'),
+      'run',
+      '--config',
+      this.configPath,
+    ]
+    let matches: boolean
+    if (process.platform === 'darwin') {
+      const command = await spawnAsync('/bin/ps', [
+        '-p',
+        String(pid),
+        '-o',
+        'command=',
+      ])
+      matches = command.stdout.trim() === expected.join(' ')
+    } else {
+      const args = (await readFile(`/proc/${pid}/cmdline`, 'utf8'))
+        .split('\0')
+        .filter(Boolean)
+      matches =
+        args.length === expected.length &&
+        args.every((arg, i) => arg === expected[i])
+    }
+    return matches ? { state: 'ours', pid } : { state: 'foreign' }
+  }
+
+  private gatewayPresent(pid: number): boolean {
+    if (process.platform === 'darwin') {
+      try {
+        process.kill(pid, 0)
+        return true
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false
+        throw error
+      }
+    }
+    // An exited gateway left as a zombie (non-reaping PID 1) is gone: its
+    // /proc cmdline is empty, so it must not be read as another process.
+    return existsSync(`/proc/${pid}/cmdline`) && !isZombieProcess(pid)
+  }
+
   async start(): Promise<void> {
     await this.verifyRuntimePin()
+    // Half up: the backend outlived its gateway (or the reverse). A plain start
+    // would fail on the live backend's postmaster.pid lock on every attempt,
+    // so stop what is left cleanly (fast shutdown) and start both. A gateway
+    // PID now held by an unrelated process is a stale file, never a stop.
+    const gateway = await this.gatewayProcess()
+    if (gateway.state === 'foreign') await unlink(this.gatewayPidFile)
+    await this.clearForeignBackendPidFile()
+    const backendPid = await readOwnedPid(
+      join(this.dataPath, 'postmaster.pid'),
+      this.dataPath,
+    )
+    if (gateway.state === 'ours' || backendPid !== null) {
+      logDebug('DocumentDB is partially running; stopping it before start', {
+        gateway: gateway.state,
+        backendRunning: backendPid !== null,
+      })
+      await this.stop()
+    }
     await this.writeConfiguration()
     await this.pgControl('start')
     try {
@@ -430,11 +512,10 @@ export class DocumentDBNativeRuntime {
           proc.once('spawn', resolveSpawn)
           proc.once('error', reject)
         })
-        await writeFile(
-          join(this.options.containerPath, 'documentdb.pid'),
-          String(proc.pid),
-          { mode: 0o600 },
-        )
+        // Write then rename, so a kill mid-write never leaves an empty file.
+        const pending = `${this.gatewayPidFile}.tmp`
+        await writeFile(pending, String(proc.pid), { mode: 0o600 })
+        await rename(pending, this.gatewayPidFile)
         proc.unref()
       } finally {
         await log.close()
@@ -446,66 +527,39 @@ export class DocumentDBNativeRuntime {
   }
 
   async stop(): Promise<void> {
-    const pidFile = join(this.options.containerPath, 'documentdb.pid')
-    if (existsSync(pidFile)) {
-      const pid = Number((await readFile(pidFile, 'utf8')).trim())
-      if (!Number.isInteger(pid) || pid <= 1)
-        throw new Error('Invalid DocumentDB gateway PID file')
-      const alive = (): boolean => {
-        try {
-          process.kill(pid, 0)
-          return true
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false
-          throw error
-        }
-      }
-      const procPath = `/proc/${pid}/cmdline`
-      // An exited gateway left as a zombie (non-reaping PID 1) is gone: its
-      // /proc cmdline is empty, so it must not be read as another process.
-      const present = () =>
-        process.platform === 'darwin'
-          ? alive()
-          : existsSync(procPath) && !isZombieProcess(pid)
-      if (present()) {
-        const expected = [
-          this.tool('documentdb_gateway'),
-          'run',
-          '--config',
-          this.configPath,
-        ]
-        let matches: boolean
-        if (process.platform === 'darwin') {
-          const command = await spawnAsync('/bin/ps', [
-            '-p',
-            String(pid),
-            '-o',
-            'command=',
-          ])
-          matches = command.stdout.trim() === expected.join(' ')
-        } else {
-          const args = (await readFile(procPath, 'utf8'))
-            .split('\0')
-            .filter(Boolean)
-          matches =
-            args.length === expected.length &&
-            args.every((arg, i) => arg === expected[i])
-        }
-        if (!matches) {
-          throw new Error(
-            'DocumentDB gateway PID belongs to another process; refusing to stop it',
-          )
-        }
-        process.kill(pid, 'SIGTERM')
-        for (let attempt = 0; attempt < 100 && present(); attempt++)
-          await delay(100)
-        if (present())
-          throw new Error(
-            'DocumentDB gateway did not exit; backend kept running',
-          )
-      }
-      await unlink(pidFile)
+    const gateway = await this.gatewayProcess()
+    if (gateway.state === 'foreign') {
+      throw new Error(
+        'DocumentDB gateway PID belongs to another process; refusing to stop it',
+      )
     }
+    if (gateway.state === 'ours') {
+      process.kill(gateway.pid, 'SIGTERM')
+      for (
+        let attempt = 0;
+        attempt < 100 && this.gatewayPresent(gateway.pid);
+        attempt++
+      )
+        await delay(100)
+      if (this.gatewayPresent(gateway.pid))
+        throw new Error('DocumentDB gateway did not exit; backend kept running')
+    }
+    if (existsSync(this.gatewayPidFile)) await unlink(this.gatewayPidFile)
+    // pg_ctl signals whatever PID postmaster.pid names: never a reused one.
+    if (await this.clearForeignBackendPidFile()) return
     await this.pgControl('stop')
+  }
+
+  /**
+   * Removes postmaster.pid when its PID is alive but is not this instance's
+   * backend (reused after an unclean shutdown). Returns true when it did.
+   */
+  private async clearForeignBackendPidFile(): Promise<boolean> {
+    const pidFile = join(this.dataPath, 'postmaster.pid')
+    if ((await readLivePid(pidFile)) === null) return false
+    if ((await readOwnedPid(pidFile, this.dataPath)) !== null) return false
+    logDebug('DocumentDB postmaster.pid names another process; removing it')
+    await unlink(pidFile)
+    return true
   }
 }

@@ -400,6 +400,13 @@ cleanup) must stay active and run as background workers: with
 is off. The PostgreSQL engine's paused-copies rule and `--no-scheduled-jobs`
 do not apply here.
 
+Running state counts both processes (`processManager.getRunState`): the gateway
+(`documentdb.pid`) and the backend (`data/postmaster.pid`). One alive without the
+other is `partial`. `isRunning` reads `partial` as running, so `stop`, `delete`,
+`clone` and `rename` never act on a data directory a live backend holds; `start`
+reads it as not running, and the runtime stops what is left (fast shutdown)
+before starting both, since a live backend's lock fails every plain start.
+
 ### History: E2E stabilization fixes (0.47.3 to 0.47.13)
 
 Key fixes from the E2E stabilization session:

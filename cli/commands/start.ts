@@ -352,10 +352,19 @@ export const startCommand = new Command('start')
         // database has never existed and the first start creates it
         const firstStart = config.status === 'created'
 
-        const running = await processManager.isRunning(containerName, {
+        // A `partial` instance (one of the engine's two processes died) is
+        // started, not reported as running: the engine's start stops what is
+        // left and brings both processes back up.
+        const runState = await processManager.getRunState(containerName, {
           engine: engineName,
         })
-        if (running) {
+        if (runState === 'partial') {
+          logDebug('Container is partially running; starting it again', {
+            containerName,
+            engine: engineName,
+          })
+        }
+        if (runState === 'running') {
           if (options.json) {
             return exitWithError({
               message: `Container "${containerName}" is already running`,

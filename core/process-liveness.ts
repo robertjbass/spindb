@@ -9,6 +9,7 @@
  */
 
 import { readFileSync } from 'fs'
+import { readFile, realpath } from 'fs/promises'
 
 export type ProcStatusReader = (pid: number) => string | null
 
@@ -53,4 +54,52 @@ export function isProcessAlive(
     return false
   }
   return !isZombieProcess(pid, options)
+}
+
+/**
+ * The PID on the first line of `pidFile` when that process is alive (by
+ * `isProcessAlive`), else null. A missing, unreadable or malformed file is
+ * null too: it names no live process.
+ */
+export async function readLivePid(pidFile: string): Promise<number | null> {
+  let content: string
+  try {
+    content = await readFile(pidFile, 'utf8')
+  } catch {
+    return null
+  }
+  const pid = Number(content.split('\n')[0].trim())
+  if (!Number.isSafeInteger(pid) || pid <= 1) return null
+  return isProcessAlive(pid) ? pid : null
+}
+
+/**
+ * The live PID in `pidFile` when that process works in `ownerDir`, else null.
+ * A PostgreSQL postmaster runs with its data directory as its working
+ * directory, so after an unclean shutdown a reused PID (another instance of
+ * the same user, or anything else) is never taken for this instance's backend
+ * and never signaled. Linux checks /proc/<pid>/cwd; elsewhere, and when that
+ * cwd is unreadable (another user's process), liveness alone.
+ */
+export async function readOwnedPid(
+  pidFile: string,
+  ownerDir: string,
+): Promise<number | null> {
+  const pid = await readLivePid(pidFile)
+  if (pid === null || process.platform !== 'linux') return pid
+  let cwd: string
+  try {
+    cwd = await realpath(`/proc/${pid}/cwd`)
+  } catch (error) {
+    // Another user's process: its cwd is unreadable, so identity cannot be
+    // proven either way. Keep liveness: calling a live backend foreign would
+    // remove its postmaster.pid, the lock that stops a second postmaster.
+    const code = (error as NodeJS.ErrnoException).code
+    return code === 'EACCES' || code === 'EPERM' ? pid : null
+  }
+  try {
+    return cwd === (await realpath(ownerDir)) ? pid : null
+  } catch {
+    return null
+  }
 }
