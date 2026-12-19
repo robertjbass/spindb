@@ -449,6 +449,29 @@ describe('live branch config and credentials', () => {
 })
 
 describe('live branch lock', () => {
+  it('never takes over a lock whose holder is alive, however old', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'resp-lock-'))
+    const lockPath = join(root, 'live.lock')
+    try {
+      await writeFile(lockPath, '999\n')
+      await assert.rejects(
+        acquireLiveBranchLock({
+          lockPath,
+          pid: 111,
+          isAlive: () => true,
+          now: () => Date.now() + 24 * 3_600_000,
+          waitMs: 0,
+        }),
+        (error: unknown) =>
+          error instanceof SpinDBError &&
+          error.code === LIVE_BRANCH_ERROR_CODES.busy,
+      )
+      assert.equal((await readFile(lockPath, 'utf8')).trim(), '999')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   it('makes a second live branch wait, then refuse with branch_live_busy', async () => {
     const root = await mkdtemp(join(tmpdir(), 'resp-lock-'))
     const lockPath = join(root, 'live.lock')
@@ -520,11 +543,25 @@ describe('live branch lock', () => {
           error.code === LIVE_BRANCH_ERROR_CODES.busy,
       )
       assert.equal((await readFile(lockPath, 'utf8')).trim(), '999')
+      // An old marker is never removed automatically: still busy.
+      await assert.rejects(
+        acquireLiveBranchLock({
+          lockPath,
+          pid: 111,
+          isAlive: (pid) => pid !== 999,
+          now: () => Date.now() + 3_600_000,
+          waitMs: 0,
+        }),
+        (error: unknown) =>
+          error instanceof SpinDBError &&
+          error.code === LIVE_BRANCH_ERROR_CODES.busy &&
+          error.message.includes(`${lockPath}.takeover`),
+      )
+      await rm(`${lockPath}.takeover`)
       const release = await acquireLiveBranchLock({
         lockPath,
         pid: 111,
         isAlive: (pid) => pid !== 999,
-        now: () => Date.now() + 120_000,
         waitMs: 1000,
         sleep: async () => {},
       })
@@ -546,6 +583,9 @@ describe('live branch config include and links', () => {
     assert.equal(configHasInclude('includes-nothing yes'), false)
     assert.equal(configHasInclude('"include" /etc/extra.conf'), true)
     assert.equal(configHasInclude("'include' extra.conf"), true)
+    assert.equal(configHasInclude('"in\\x63lude" extra.conf'), true)
+    assert.equal(configHasInclude('"INCLUDE" extra.conf'), true)
+    assert.equal(configHasInclude('"includes" extra.conf'), false)
   })
 
   it('refuses a source whose config uses include before touching it', async () => {

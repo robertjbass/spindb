@@ -435,12 +435,52 @@ export function setConfigDirective(
   return `${config}${config.endsWith('\n') || !config ? '' : '\n'}${line}\n`
 }
 
+/**
+ * The directive name of one config line, decoded the way Redis reads it
+ * (sdssplitargs): a double-quoted name may use escapes such as `\x63`, a
+ * single-quoted one only `\'`. Null for a blank line or a comment.
+ */
+export function configDirectiveName(line: string): string | null {
+  const text = line.trimStart()
+  if (!text || text.startsWith('#')) return null
+  const quote = text[0]
+  if (quote !== '"' && quote !== "'") return text.split(/\s/, 1)[0]
+  let name = ''
+  for (let i = 1; i < text.length; i++) {
+    const ch = text[i]
+    if (ch === quote) return name
+    if (ch !== '\\' || i + 1 >= text.length) {
+      name += ch
+      continue
+    }
+    const next = text[++i]
+    if (quote === "'") {
+      name += next === "'" ? "'" : `\\${next}`
+    } else if (
+      next === 'x' &&
+      /^[0-9a-f]{2}$/i.test(text.slice(i + 1, i + 3))
+    ) {
+      name += String.fromCharCode(Number.parseInt(text.slice(i + 1, i + 3), 16))
+      i += 2
+    } else {
+      const escapes: Record<string, string> = {
+        n: '\n',
+        r: '\r',
+        t: '\t',
+        b: '\b',
+        a: '\x07',
+      }
+      name += escapes[next] ?? next
+    }
+  }
+  return name
+}
+
 /** True when a Redis/Valkey config pulls in another file with `include`. */
 export function configHasInclude(config: string): boolean {
-  // Redis also accepts a quoted directive name ("include" or 'include').
   return config
     .split(/\r?\n/)
-    .some((line) => /^\s*(["']?)include\1\s/i.test(line))
+    .some((line) => configDirectiveName(line)?.toLowerCase() === 'include')
 }
 
 // ─── One live branch at a time ─────────────────────────────────────
@@ -448,12 +488,8 @@ export function configHasInclude(config: string): boolean {
 export const LIVE_BRANCH_LOCK_FILE = '.live-resp-branch.lock'
 /** How long a second live branch waits for the first before refusing. */
 export const LIVE_BRANCH_LOCK_WAIT_MS = 10 * 60_000
-/** A lock older than this is stale even if its PID was reused. */
-export const LIVE_BRANCH_LOCK_MAX_AGE_MS = 60 * 60_000
 /** A lock with no readable PID yet (mid-write) is stale after this. */
 const LIVE_BRANCH_LOCK_EMPTY_GRACE_MS = 30_000
-/** A takeover marker older than this was left by a killed process. */
-const LIVE_BRANCH_TAKEOVER_MAX_AGE_MS = 60_000
 const LIVE_BRANCH_LOCK_POLL_MS = 500
 
 export type LiveBranchLockDeps = {
@@ -477,9 +513,10 @@ async function staleLockIno(
   } catch {
     return null
   }
+  // A holder that is still alive is never stale, however long it runs: a
+  // wrongly taken-over lock would let two live branches run at once.
   const age = options.now() - info.mtimeMs
   const pid = Number.parseInt(content.trim(), 10)
-  if (age > LIVE_BRANCH_LOCK_MAX_AGE_MS) return info.ino
   if (!Number.isSafeInteger(pid) || pid <= 0) {
     return age > LIVE_BRANCH_LOCK_EMPTY_GRACE_MS ? info.ino : null
   }
@@ -500,15 +537,10 @@ async function removeStaleLock(
   const marker = `${lockPath}.takeover`
   try {
     await writeFile(marker, `${process.pid}\n`, { flag: 'wx', mode: 0o600 })
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') return false
-    const info = await lstat(marker).catch(() => null)
-    if (
-      info &&
-      options.now() - info.mtimeMs > LIVE_BRANCH_TAKEOVER_MAX_AGE_MS
-    ) {
-      await unlink(marker).catch(() => {})
-    }
+  } catch {
+    // Another waiter is taking over, or one was killed mid-takeover (a
+    // window of milliseconds). Never remove its marker: wait, and in the
+    // second case refuse busy, which names the files to remove by hand.
     return false
   }
   try {
@@ -562,7 +594,7 @@ export async function acquireLiveBranchLock(
     if (now() >= deadline) {
       throw refusal(
         LIVE_BRANCH_ERROR_CODES.busy,
-        `another live Redis or Valkey branch is still running here (lock ${lockPath}). Try again when it finishes.`,
+        `another live Redis or Valkey branch is still running here. Try again when it finishes. If none is running, remove ${lockPath} and ${lockPath}.takeover.`,
       )
     }
     await sleep(LIVE_BRANCH_LOCK_POLL_MS)
@@ -823,6 +855,8 @@ async function copyContainerFiles(
  * directory is refused rather than followed, since it could pull in a tree
  * outside the container that the disk check never counted.
  */
+const LINKED_FILE_MAX_BYTES = MIB
+
 async function copyEntry(from: string, to: string): Promise<void> {
   const info = await lstat(from)
   if (info.isDirectory()) {
@@ -838,6 +872,14 @@ async function copyEntry(from: string, to: string): Promise<void> {
       throw refusal(
         LIVE_BRANCH_ERROR_CODES.unsupportedConfig,
         `${from} is a link to a directory or a missing file. Branch with --offline, or replace the link with the files themselves.`,
+      )
+    }
+    // Config and credential files are tiny; a large linked file would be
+    // copied outside the disk check.
+    if (target.size > LINKED_FILE_MAX_BYTES) {
+      throw refusal(
+        LIVE_BRANCH_ERROR_CODES.unsupportedConfig,
+        `${from} links to a ${formatMiB(target.size)} file. Branch with --offline, or replace the link with the file itself.`,
       )
     }
   } else if (!info.isFile()) {
