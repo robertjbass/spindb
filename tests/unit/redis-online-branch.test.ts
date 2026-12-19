@@ -1,10 +1,13 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  lstat,
   mkdir,
   mkdtemp,
   readdir,
+  readFile,
   rm,
+  symlink,
   utimes,
   writeFile,
 } from 'node:fs/promises'
@@ -12,12 +15,15 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import {
+  acquireLiveBranchLock,
   assertMemoryHeadroom,
+  configHasInclude,
   copyOnlineRespContainer,
   LIVE_BRANCH_ERROR_CODES,
   readMemoryHeadroom,
   removeStalePins,
   retargetCredentialUrl,
+  retargetRespBranchCredentials,
   runFreshBgsave,
   setConfigDirective,
   type RespCommand,
@@ -439,5 +445,180 @@ describe('live branch config and credentials', () => {
       retargetCredentialUrl('redis://u:p@0.0.0.0:6379/0', 6380),
       'redis://u:p@0.0.0.0:6380/0',
     )
+  })
+})
+
+describe('live branch lock', () => {
+  it('makes a second live branch wait, then refuse with branch_live_busy', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'resp-lock-'))
+    const lockPath = join(root, 'live.lock')
+    try {
+      let clock = 0
+      const clockDeps = {
+        lockPath,
+        isAlive: () => true,
+        now: () => clock,
+        sleep: async (ms: number) => {
+          clock += ms
+        },
+      }
+      const release = await acquireLiveBranchLock({ ...clockDeps, pid: 111 })
+      await assert.rejects(
+        acquireLiveBranchLock({ ...clockDeps, pid: 222, waitMs: 2000 }),
+        (error: unknown) =>
+          error instanceof SpinDBError &&
+          error.code === LIVE_BRANCH_ERROR_CODES.busy &&
+          /not stopped/.test(error.message),
+      )
+      assert.ok(clock >= 2000, 'the second request waited before refusing')
+      await release()
+      const second = await acquireLiveBranchLock({ ...clockDeps, pid: 222 })
+      assert.equal((await readFile(lockPath, 'utf8')).trim(), '222')
+      await second()
+      assert.equal(existsSync(lockPath), false)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('takes over a lock whose process is gone, and never removes another holder', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'resp-lock-'))
+    const lockPath = join(root, 'live.lock')
+    try {
+      await writeFile(lockPath, '999\n')
+      const release = await acquireLiveBranchLock({
+        lockPath,
+        pid: 111,
+        isAlive: (pid) => pid !== 999,
+        waitMs: 0,
+      })
+      assert.equal((await readFile(lockPath, 'utf8')).trim(), '111')
+      // A release after someone else took the lock leaves their lock alone.
+      await writeFile(lockPath, '333\n')
+      await release()
+      assert.equal((await readFile(lockPath, 'utf8')).trim(), '333')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('live branch config include and links', () => {
+  it('detects include lines only', () => {
+    assert.equal(configHasInclude('port 6379\ninclude /etc/extra.conf\n'), true)
+    assert.equal(configHasInclude('  INCLUDE extra.conf'), true)
+    assert.equal(configHasInclude('# include extra.conf\nport 1'), false)
+    assert.equal(configHasInclude('includes-nothing yes'), false)
+  })
+
+  it('refuses a source whose config uses include before touching it', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'resp-live-'))
+    const original = paths.getContainerPath
+    paths.getContainerPath = (name: string) => join(root, name)
+    const targetPath = join(root, 'target')
+    try {
+      await mkdir(join(root, 'source'), { recursive: true })
+      await mkdir(targetPath)
+      await writeFile(
+        join(root, 'source', 'redis.conf'),
+        'appendonly yes\ninclude /etc/redis/extra.conf\n',
+      )
+      let connected = false
+      await assert.rejects(
+        copyOnlineRespContainer(
+          Engine.Redis,
+          { name: 'source', engine: Engine.Redis, port: 1 } as ContainerConfig,
+          { targetPath },
+          {
+            connect: async () => {
+              connected = true
+              throw new Error('must not connect')
+            },
+            platform: 'darwin',
+          },
+        ),
+        (error: unknown) =>
+          error instanceof SpinDBError &&
+          error.code === LIVE_BRANCH_ERROR_CODES.unsupportedConfig &&
+          /--offline/.test(error.message),
+      )
+      assert.equal(connected, false)
+      assert.equal(existsSync(targetPath), false)
+    } finally {
+      paths.getContainerPath = original
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('copies linked files as real files so branch rewrites never reach the source', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'resp-live-'))
+    const sourcePath = join(root, 'source')
+    const sourceData = join(sourcePath, 'data')
+    const targetPath = join(root, 'target')
+    const shared = join(root, 'shared')
+    const original = paths.getContainerPath
+    paths.getContainerPath = (name: string) => join(root, name)
+    try {
+      await mkdir(sourceData, { recursive: true })
+      await mkdir(join(sourcePath, 'credentials'))
+      await mkdir(shared)
+      await mkdir(targetPath)
+      const sharedEnv = join(shared, 'env')
+      const sharedConf = join(shared, 'redis.conf')
+      await writeFile(sharedEnv, 'DB_URL=redis://default:pw@127.0.0.1:1\n')
+      await writeFile(sharedConf, 'appendonly yes\n')
+      await symlink(sharedEnv, join(sourcePath, 'credentials', '.env.spindb'))
+      await symlink(sharedConf, join(sourcePath, 'redis.conf'))
+      await writeFile(join(sourceData, 'dump.rdb'), 'REDIS0011')
+      const server = fakeServer({ states: [idle(1), idle(2)] })
+      const command: RespCommand = async (args) => {
+        if (args[0] === 'INFO' && args[1] === 'server') {
+          return Buffer.from('process_id:1')
+        }
+        if (args[0] === 'INFO' && args[1] === 'memory') {
+          return Buffer.from('used_memory:1000\r\nused_memory_rss:1000')
+        }
+        if (args[0] === 'CONFIG' && args[1] === 'GET') {
+          const values: Record<string, string> = {
+            dir: sourceData,
+            dbfilename: 'dump.rdb',
+            appendonly: 'yes',
+          }
+          return [Buffer.from(args[2]), Buffer.from(values[args[2]] ?? '')]
+        }
+        return server.deps.command(args)
+      }
+      await copyOnlineRespContainer(
+        Engine.Redis,
+        { name: 'source', engine: Engine.Redis, port: 1 } as ContainerConfig,
+        { targetPath },
+        {
+          connect: async () => ({ command, close: () => {} }),
+          platform: 'darwin',
+          now: server.deps.now,
+          sleep: server.deps.sleep,
+        },
+      )
+      const targetEnv = join(targetPath, 'credentials', '.env.spindb')
+      assert.equal((await lstat(targetEnv)).isSymbolicLink(), false)
+      assert.equal(
+        (await lstat(join(targetPath, 'redis.conf'))).isSymbolicLink(),
+        false,
+      )
+      await retargetRespBranchCredentials(Engine.Redis, {
+        name: 'target',
+        engine: Engine.Redis,
+        port: 2,
+      } as ContainerConfig)
+      assert.match(await readFile(targetEnv, 'utf8'), /127\.0\.0\.1:2/)
+      assert.equal(
+        await readFile(sharedEnv, 'utf8'),
+        'DB_URL=redis://default:pw@127.0.0.1:1\n',
+      )
+      assert.equal(await readFile(sharedConf, 'utf8'), 'appendonly yes\n')
+    } finally {
+      paths.getContainerPath = original
+      await rm(root, { recursive: true, force: true })
+    }
   })
 })

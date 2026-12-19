@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.82.1] - 2026-12-18
+
+### Fixed
+
+- Live Redis and Valkey branches and resets run one at a time per SpinDB home. Two started together could both pass the memory check and together exhaust the container's memory; the second now waits up to 10 minutes for the first to finish, then refuses with `branch_live_busy` without stopping the source. A lock left by a process that is gone is taken over.
+- A live Redis or Valkey branch refuses with `branch_live_unsupported_config` when the source configuration uses `include`, which could switch AOF back on and start the branch empty. `--offline` still branches it.
+- A live Redis or Valkey branch copies linked files (configuration, credentials) as real files, so rewriting the branch's port or AOF setting can no longer change the source's files.
+
 ## [0.82.0] - 2026-12-18
 
 ### Added
