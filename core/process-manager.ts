@@ -4,15 +4,30 @@ import { existsSync } from 'fs'
 import { open, readFile, rm, stat } from 'fs/promises'
 import { paths } from '../config/paths'
 import { logDebug } from './error-handler'
-import { isProcessAlive, isZombieProcess } from './process-liveness'
+import {
+  isProcessAlive,
+  isZombieProcess,
+  readLivePid,
+} from './process-liveness'
 import {
   platformService,
   isWindows,
   getWindowsSpawnOptions,
 } from './platform-service'
-import type { ProcessResult, StatusResult } from '../types'
+import { join } from 'path'
+import { Engine, type ProcessResult, type StatusResult } from '../types'
 
 const execAsync = promisify(exec)
+
+export type ContainerRunState = 'running' | 'stopped' | 'partial'
+
+/**
+ * Engines that run a private backend beside the process their PID file names,
+ * keyed to the backend's PID file relative to the container directory.
+ */
+const BACKEND_PID_FILES: Partial<Record<string, string>> = {
+  [Engine.DocumentDB]: join('data', 'postmaster.pid'),
+}
 
 const LOG_TAIL_BYTES = 64 * 1024
 
@@ -459,11 +474,50 @@ export class ProcessManager {
     }
   }
 
-  async isRunning(
+  /**
+   * Whether a container's server is up, counting every process it runs.
+   *
+   * `partial` is an engine with a second long-lived process (DocumentDB: the
+   * gateway on the client port plus a private PostgreSQL backend) where one of
+   * the two is alive and the other is not. It is not stopped (the survivor
+   * holds a lock or a port, so `stop` must still run), and it is not running
+   * (clients cannot connect, so `start` must not answer "already running").
+   */
+  async getRunState(
     containerName: string,
     options: { engine: string },
+  ): Promise<ContainerRunState> {
+    const primary = await this.isRunning(containerName, {
+      ...options,
+      primaryOnly: true,
+    })
+    const backendPidFile = BACKEND_PID_FILES[options.engine]
+    if (!backendPidFile) return primary ? 'running' : 'stopped'
+    const backend =
+      (await readLivePid(
+        join(
+          paths.getContainerPath(containerName, { engine: options.engine }),
+          backendPidFile,
+        ),
+      )) !== null
+    if (primary && backend) return 'running'
+    return primary || backend ? 'partial' : 'stopped'
+  }
+
+  /**
+   * True unless every process of the container is down: a `partial` instance
+   * counts as running, so `stop`, `delete`, `clone` and `rename` never act on a
+   * data directory a live backend still holds. `primaryOnly` checks just the
+   * engine's own PID file.
+   */
+  async isRunning(
+    containerName: string,
+    options: { engine: string; primaryOnly?: boolean },
   ): Promise<boolean> {
     const { engine } = options
+    if (!options.primaryOnly && BACKEND_PID_FILES[engine]) {
+      return (await this.getRunState(containerName, { engine })) !== 'stopped'
+    }
     const pidFile = paths.getContainerPidPath(containerName, { engine })
     if (!existsSync(pidFile)) {
       return false

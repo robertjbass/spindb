@@ -9,6 +9,7 @@
  */
 
 import { readFileSync } from 'fs'
+import { readFile } from 'fs/promises'
 
 export type ProcStatusReader = (pid: number) => string | null
 
@@ -53,4 +54,21 @@ export function isProcessAlive(
     return false
   }
   return !isZombieProcess(pid, options)
+}
+
+/**
+ * The PID on the first line of `pidFile` when that process is alive (by
+ * `isProcessAlive`), else null. A missing, unreadable or malformed file is
+ * null too: it names no live process.
+ */
+export async function readLivePid(pidFile: string): Promise<number | null> {
+  let content: string
+  try {
+    content = await readFile(pidFile, 'utf8')
+  } catch {
+    return null
+  }
+  const pid = Number(content.split('\n')[0].trim())
+  if (!Number.isSafeInteger(pid) || pid <= 1) return null
+  return isProcessAlive(pid) ? pid : null
 }
