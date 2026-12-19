@@ -78,7 +78,8 @@ export async function readLivePid(pidFile: string): Promise<number | null> {
  * A PostgreSQL postmaster runs with its data directory as its working
  * directory, so after an unclean shutdown a reused PID (another instance of
  * the same user, or anything else) is never taken for this instance's backend
- * and never signaled. Linux checks /proc/<pid>/cwd; elsewhere liveness alone.
+ * and never signaled. Linux checks /proc/<pid>/cwd; elsewhere, and when that
+ * cwd is unreadable (another user's process), liveness alone.
  */
 export async function readOwnedPid(
   pidFile: string,
@@ -86,12 +87,18 @@ export async function readOwnedPid(
 ): Promise<number | null> {
   const pid = await readLivePid(pidFile)
   if (pid === null || process.platform !== 'linux') return pid
+  let cwd: string
   try {
-    const [cwd, owner] = await Promise.all([
-      realpath(`/proc/${pid}/cwd`),
-      realpath(ownerDir),
-    ])
-    return cwd === owner ? pid : null
+    cwd = await realpath(`/proc/${pid}/cwd`)
+  } catch (error) {
+    // Another user's process: its cwd is unreadable, so identity cannot be
+    // proven either way. Keep liveness: calling a live backend foreign would
+    // remove its postmaster.pid, the lock that stops a second postmaster.
+    const code = (error as NodeJS.ErrnoException).code
+    return code === 'EACCES' || code === 'EPERM' ? pid : null
+  }
+  try {
+    return cwd === (await realpath(ownerDir)) ? pid : null
   } catch {
     return null
   }
