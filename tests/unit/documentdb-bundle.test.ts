@@ -2,7 +2,7 @@ import type { ContainerConfig } from '../../types'
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, writeFile, rm } from 'fs/promises'
-import { readFileSync } from 'fs'
+import { existsSync, readFileSync } from 'fs'
 import { spawn } from 'child_process'
 import { paths } from '../../config/paths'
 import { processManager } from '../../core/process-manager'
@@ -201,7 +201,7 @@ describe(
       // Short root: the socket path must fit sockaddr_un (macOS tmpdir does not).
       const root = await mkdtemp('/tmp/ddb-')
       const { bundle, container, data } = await halfUpFixture(root)
-      const orphan = spawn('sleep', ['60'], { stdio: 'ignore' })
+      const orphan = spawn('sleep', ['60'], { stdio: 'ignore', cwd: data })
       const orphanExited = new Promise((resolveExit) =>
         orphan.once('exit', resolveExit),
       )
@@ -237,11 +237,64 @@ describe(
       }
     })
 
+    it('an empty gateway PID file (start killed mid-write) is not an error', async () => {
+      const root = await mkdtemp('/tmp/ddb-')
+      const { bundle, container } = await halfUpFixture(root)
+      try {
+        await writeFile(join(container, 'documentdb.pid'), '')
+        const runtime = new DocumentDBNativeRuntime({
+          bundlePath: bundle,
+          containerPath: container,
+          version: '1.2.0',
+          port: 27020,
+        })
+        await runtime.start()
+        assert.ok(
+          (await readLivePid(join(container, 'documentdb.pid'))) !== null,
+          'gateway started',
+        )
+      } finally {
+        killPidFile(join(container, 'documentdb.pid'))
+        killPidFile(join(container, 'data', 'postmaster.pid'))
+        await rm(root, { recursive: true, force: true })
+      }
+    })
+
+    it(
+      'never signals a reused postmaster PID that is not this backend',
+      { skip: process.platform !== 'linux' },
+      async () => {
+        const root = await mkdtemp('/tmp/ddb-')
+        const { bundle, container, data } = await halfUpFixture(root)
+        // Alive, but working somewhere else: another instance's process.
+        const stranger = spawn('sleep', ['60'], { stdio: 'ignore', cwd: root })
+        try {
+          await writeFile(join(data, 'postmaster.pid'), `${stranger.pid}\n`)
+          const runtime = new DocumentDBNativeRuntime({
+            bundlePath: bundle,
+            containerPath: container,
+            version: '1.2.0',
+            port: 27021,
+          })
+          await runtime.stop()
+          assert.equal(stranger.exitCode, null, 'unrelated process untouched')
+          assert.equal(stranger.signalCode, null)
+          assert.ok(
+            !existsSync(join(data, 'postmaster.pid')),
+            'stale postmaster.pid removed',
+          )
+        } finally {
+          stranger.kill('SIGKILL')
+          await rm(root, { recursive: true, force: true })
+        }
+      },
+    )
+
     it('reports a live backend without its gateway as partial, so stop still runs', async () => {
       const root = await mkdtemp(join(tmpdir(), 'docdb-half-up-'))
       const { data } = await halfUpFixture(root)
       const original = paths.containers
-      const backend = spawn('sleep', ['60'], { stdio: 'ignore' })
+      const backend = spawn('sleep', ['60'], { stdio: 'ignore', cwd: data })
       try {
         paths.containers = join(root, 'containers')
         const options = { engine: Engine.DocumentDB }

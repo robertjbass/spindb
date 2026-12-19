@@ -8,12 +8,17 @@ import {
   unlink,
   chmod,
   readdir,
+  rename,
 } from 'fs/promises'
 import { join, resolve } from 'path'
 import { userInfo } from 'os'
 import { setTimeout as delay } from 'timers/promises'
 import { spawnAsync } from '../../core/spawn-utils'
-import { isZombieProcess, readLivePid } from '../../core/process-liveness'
+import {
+  isZombieProcess,
+  readLivePid,
+  readOwnedPid,
+} from '../../core/process-liveness'
 import { logDebug } from '../../core/error-handler'
 import {
   buildGatewayConfig,
@@ -421,8 +426,8 @@ export class DocumentDBNativeRuntime {
   > {
     if (!existsSync(this.gatewayPidFile)) return { state: 'absent' }
     const pid = Number((await readFile(this.gatewayPidFile, 'utf8')).trim())
-    if (!Number.isInteger(pid) || pid <= 1)
-      throw new Error('Invalid DocumentDB gateway PID file')
+    // Empty or malformed (a start killed mid-write): it names no process.
+    if (!Number.isInteger(pid) || pid <= 1) return { state: 'absent' }
     if (!this.gatewayPresent(pid)) return { state: 'absent' }
     const expected = [
       this.tool('documentdb_gateway'),
@@ -473,7 +478,11 @@ export class DocumentDBNativeRuntime {
     // PID now held by an unrelated process is a stale file, never a stop.
     const gateway = await this.gatewayProcess()
     if (gateway.state === 'foreign') await unlink(this.gatewayPidFile)
-    const backendPid = await readLivePid(join(this.dataPath, 'postmaster.pid'))
+    await this.clearForeignBackendPidFile()
+    const backendPid = await readOwnedPid(
+      join(this.dataPath, 'postmaster.pid'),
+      this.dataPath,
+    )
     if (gateway.state === 'ours' || backendPid !== null) {
       logDebug('DocumentDB is partially running; stopping it before start', {
         gateway: gateway.state,
@@ -503,7 +512,10 @@ export class DocumentDBNativeRuntime {
           proc.once('spawn', resolveSpawn)
           proc.once('error', reject)
         })
-        await writeFile(this.gatewayPidFile, String(proc.pid), { mode: 0o600 })
+        // Write then rename, so a kill mid-write never leaves an empty file.
+        const pending = `${this.gatewayPidFile}.tmp`
+        await writeFile(pending, String(proc.pid), { mode: 0o600 })
+        await rename(pending, this.gatewayPidFile)
         proc.unref()
       } finally {
         await log.close()
@@ -533,6 +545,21 @@ export class DocumentDBNativeRuntime {
         throw new Error('DocumentDB gateway did not exit; backend kept running')
     }
     if (existsSync(this.gatewayPidFile)) await unlink(this.gatewayPidFile)
+    // pg_ctl signals whatever PID postmaster.pid names: never a reused one.
+    if (await this.clearForeignBackendPidFile()) return
     await this.pgControl('stop')
+  }
+
+  /**
+   * Removes postmaster.pid when its PID is alive but is not this instance's
+   * backend (reused after an unclean shutdown). Returns true when it did.
+   */
+  private async clearForeignBackendPidFile(): Promise<boolean> {
+    const pidFile = join(this.dataPath, 'postmaster.pid')
+    if ((await readLivePid(pidFile)) === null) return false
+    if ((await readOwnedPid(pidFile, this.dataPath)) !== null) return false
+    logDebug('DocumentDB postmaster.pid names another process; removing it')
+    await unlink(pidFile)
+    return true
   }
 }

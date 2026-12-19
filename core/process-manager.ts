@@ -7,14 +7,14 @@ import { logDebug } from './error-handler'
 import {
   isProcessAlive,
   isZombieProcess,
-  readLivePid,
+  readOwnedPid,
 } from './process-liveness'
 import {
   platformService,
   isWindows,
   getWindowsSpawnOptions,
 } from './platform-service'
-import { join } from 'path'
+import { dirname, join } from 'path'
 import { Engine, type ProcessResult, type StatusResult } from '../types'
 
 const execAsync = promisify(exec)
@@ -493,13 +493,14 @@ export class ProcessManager {
     })
     const backendPidFile = BACKEND_PID_FILES[options.engine]
     if (!backendPidFile) return primary ? 'running' : 'stopped'
+    const backendPath = join(
+      paths.getContainerPath(containerName, { engine: options.engine }),
+      backendPidFile,
+    )
+    // Only a backend working in this container's data directory counts: a
+    // stale PID reused by another process is not this instance.
     const backend =
-      (await readLivePid(
-        join(
-          paths.getContainerPath(containerName, { engine: options.engine }),
-          backendPidFile,
-        ),
-      )) !== null
+      (await readOwnedPid(backendPath, dirname(backendPath))) !== null
     if (primary && backend) return 'running'
     return primary || backend ? 'partial' : 'stopped'
   }
