@@ -9,7 +9,7 @@
  */
 
 import { readFileSync } from 'fs'
-import { readFile } from 'fs/promises'
+import { readFile, realpath } from 'fs/promises'
 
 export type ProcStatusReader = (pid: number) => string | null
 
@@ -71,4 +71,28 @@ export async function readLivePid(pidFile: string): Promise<number | null> {
   const pid = Number(content.split('\n')[0].trim())
   if (!Number.isSafeInteger(pid) || pid <= 1) return null
   return isProcessAlive(pid) ? pid : null
+}
+
+/**
+ * The live PID in `pidFile` when that process works in `ownerDir`, else null.
+ * A PostgreSQL postmaster runs with its data directory as its working
+ * directory, so after an unclean shutdown a reused PID (another instance of
+ * the same user, or anything else) is never taken for this instance's backend
+ * and never signaled. Linux checks /proc/<pid>/cwd; elsewhere liveness alone.
+ */
+export async function readOwnedPid(
+  pidFile: string,
+  ownerDir: string,
+): Promise<number | null> {
+  const pid = await readLivePid(pidFile)
+  if (pid === null || process.platform !== 'linux') return pid
+  try {
+    const [cwd, owner] = await Promise.all([
+      realpath(`/proc/${pid}/cwd`),
+      realpath(ownerDir),
+    ])
+    return cwd === owner ? pid : null
+  } catch {
+    return null
+  }
 }
