@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.82.2] - 2026-12-19
+
+### Fixed
+
+- A DocumentDB container whose gateway died while its PostgreSQL backend kept running can be started and stopped again. `spindb start` stops the leftover backend cleanly and starts both processes, instead of failing on the backend's `postmaster.pid` lock on every attempt, and `spindb stop` stops the backend instead of reporting the container as not running. A container in this state shows as running in `spindb list`, and `delete`, `clone` and `rename` refuse it until it is stopped.
+
 ## [0.82.1] - 2026-12-18
 
 ### Fixed
