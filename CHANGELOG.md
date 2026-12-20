@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.82.3] - 2026-12-20
+
+### Changed
+
+- `spindb export docker` now states the licensing terms: the exported image runs SpinDB, which is free for noncommercial use, and commercial use (including self-hosting for a business) requires a commercial license. The notice appears in the command's output, at the top of the generated `Dockerfile` and in a License section of the generated `README.md`. `--json` output is unchanged.
+
 ## [0.82.2] - 2026-12-19
 
 ### Fixed

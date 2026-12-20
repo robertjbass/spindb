@@ -91,6 +91,7 @@ import {
 } from './backup-handlers'
 import {
   exportToDocker,
+  DOCKER_EXPORT_LICENSE_NOTICE,
   getExportBackupPath,
   dockerExportExists,
   getDockerConnectionString,
@@ -3020,6 +3021,8 @@ async function handleExportDocker(
 
     console.log()
     console.log(chalk.gray('  Output:'), chalk.cyan(result.outputDir))
+    console.log()
+    console.log(chalk.yellow(`  ${DOCKER_EXPORT_LICENSE_NOTICE}`))
     console.log()
     console.log(chalk.bold('  To run:'))
     console.log(
