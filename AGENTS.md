@@ -30,7 +30,7 @@ This is the authoritative project guide for every coding agent in this repositor
 
 **Publishing:** npm via GitHub Actions OIDC. Bump version, update CHANGELOG.md, then open the `dev` -> `main` release PR once CI is fully green; merge to `main` (by Bob) triggers the OIDC publish job. Before publishing a new version, always run `pnpm prep` locally to re-generate `config/version.ts`. Every new version should have a corresponding `CHANGELOG.md` entry too before being published.
 
-**Every new feature or user-facing behavior change bumps the spindb version in the same PR** (minor for features, patch for fixes) with a `CHANGELOG.md` entry. After that version ships to npm, bump it in layerbase-cloud (`ARG SPINDB_VERSION` in `images/Dockerfile.base`) AND layerbase-desktop (the `spindb` dependency in its `package.json`, with a desktop CHANGELOG entry and patch bump); see `~/dev/layerbase-cloud/deploy/ENGINE-VERSION-UPDATE-RUNBOOK.md`.
+**Every new feature or user-facing behavior change bumps the spindb version in the same PR** (minor for features, patch for fixes) with a `CHANGELOG.md` entry. After that version ships to npm, bump it in layerbase-cloud (`ARG SPINDB_VERSION` in `images/Dockerfile.base`). Batch routine SpinDB updates into one weekly Desktop release only when a newer compatible version is published. Start the Desktop release immediately for security or critical data-loss fixes. Keep independent Desktop releases and Cloud updates on their own schedules. See `~/dev/layerbase-cloud/deploy/ENGINE-VERSION-UPDATE-RUNBOOK.md` (step 17).
 
 ### Before completing any task
 
