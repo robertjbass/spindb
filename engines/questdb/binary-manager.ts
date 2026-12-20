@@ -252,7 +252,10 @@ class QuestDBBinaryManager extends BaseBinaryManager {
   }
 
   /**
-   * Check if QuestDB binaries are available in hostdb before attempting download
+   * Check if QuestDB binaries are available in hostdb before attempting download.
+   * Only a releases.json that was read successfully and lacks QuestDB counts as
+   * "not available"; a timeout, network error or non-OK response lets the
+   * download proceed and report its own error.
    */
   private async checkHostdbAvailability(): Promise<boolean> {
     try {
@@ -269,7 +272,7 @@ class QuestDBBinaryManager extends BaseBinaryManager {
           // Try next URL
         }
       }
-      if (!response || !response.ok) return false
+      if (!response) return true
 
       const releases = (await response.json()) as {
         databases?: Record<string, unknown>
