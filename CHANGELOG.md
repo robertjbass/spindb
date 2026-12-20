@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.82.4] - 2026-12-20
+
+### Fixed
+
+- Creating or downloading a QuestDB database no longer fails with "QuestDB binaries are not yet available in hostdb" when the binary registry is slow or unreachable. That message now appears only when the registry's release list was read and has no QuestDB entry; otherwise the download proceeds and reports its own error.
+
 ## [0.82.3] - 2026-12-20
 
 ### Changed
