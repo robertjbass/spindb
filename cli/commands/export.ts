@@ -7,6 +7,7 @@ import { getEngine } from '../../engines'
 import { platformService } from '../../core/platform-service'
 import {
   exportToDocker,
+  DOCKER_EXPORT_LICENSE_NOTICE,
   getExportBackupPath,
   dockerExportExists,
   getDockerConnectionString,
@@ -356,6 +357,8 @@ export const exportCommand = new Command('export')
               console.log(box(lines))
               console.log()
               console.log(chalk.gray('  Output:'), chalk.cyan(result.outputDir))
+              console.log()
+              console.log(chalk.yellow(`  ${DOCKER_EXPORT_LICENSE_NOTICE}`))
               console.log()
               console.log(chalk.bold('  To run:'))
               console.log(
