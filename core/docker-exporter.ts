@@ -249,6 +249,13 @@ function getConnectionStringTemplate(
 }
 
 /**
+ * Licensing notice shown with every Docker export. The exported image runs
+ * SpinDB itself, so the PolyForm Noncommercial terms apply to the deployment.
+ */
+export const DOCKER_EXPORT_LICENSE_NOTICE =
+  'SpinDB is free for noncommercial use. Commercial use of this export, including self-hosting for a business, requires a SpinDB commercial license: bob@layerbase.com'
+
+/**
  * Generate the Dockerfile content
  */
 function generateDockerfile(
@@ -274,6 +281,8 @@ COPY --chown=spindb:spindb ./certs/ /home/spindb/.spindb/certs/
 
   return `# SpinDB Docker Container
 # Runs SpinDB inside Docker to manage database lifecycle
+#
+# License: ${DOCKER_EXPORT_LICENSE_NOTICE}
 
 FROM ubuntu:22.04
 
@@ -957,6 +966,10 @@ To enable TLS, re-export the container without the \`--skip-tls\` flag (requires
   return `# ${containerName} - SpinDB Docker Export
 
 This directory contains a Docker-ready package for running your SpinDB ${displayName} container.
+
+## License
+
+${DOCKER_EXPORT_LICENSE_NOTICE}
 
 ## Quick Start
 
