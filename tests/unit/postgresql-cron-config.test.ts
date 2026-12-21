@@ -236,3 +236,47 @@ test('opt-in is read from the marker or the configured preload list', async () =
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test(
+  'an enabled pg_cron gets cron.log_statement off unless the user set it',
+  { skip: process.platform === 'win32' },
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), 'cron-log-'))
+    try {
+      for (const dir of ['bin', 'lib', 'share/extension'])
+        await mkdir(join(root, dir), { recursive: true })
+      await writeFile(join(root, 'lib/pg_cron.so'), '')
+      await writeFile(join(root, 'share/extension/pg_cron.control'), '')
+      await writeFile(
+        join(root, 'bin/postgres'),
+        `#!/bin/sh
+case "$4" in
+shared_preload_libraries) echo 'pg_cron' ;;
+max_worker_processes) echo 8 ;;
+cron.database_name) echo 'postgres' ;;
+esac
+`,
+        { mode: 0o755 },
+      )
+      const run = () =>
+        configurePostgresCron({
+          binPath: root,
+          dataDir: root,
+          database: 'postgres',
+        })
+      const auto = join(root, 'postgresql.auto.conf')
+      assert.equal(await run(), true)
+      assert.match(
+        await readFile(auto, 'utf8'),
+        /^cron.log_statement = 'off'$/m,
+      )
+      await persistPostgresSettings(root, { 'cron.log_statement': 'on' })
+      assert.equal(await run(), true)
+      const conf = await readFile(auto, 'utf8')
+      assert.match(conf, /^cron.log_statement = 'on'$/m)
+      assert.equal(conf.match(/cron.log_statement/g)?.length, 1)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  },
+)

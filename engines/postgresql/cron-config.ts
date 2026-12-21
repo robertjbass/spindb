@@ -7,6 +7,7 @@ import { randomUUID } from 'crypto'
 import { logDebug } from '../../core/error-handler'
 import { getLibraryEnv } from '../../core/library-env'
 import type { QueryResult } from '../../types'
+import { hasExplicitPostgresSetting } from './log-config'
 
 const execFileAsync = promisify(execFile)
 
@@ -243,6 +244,14 @@ export async function configurePostgresCron(options: {
   const settings: Record<string, string> = {
     'cron.use_background_workers': 'on',
     'cron.max_running_jobs': String(Math.min(2, workers - 1)),
+  }
+  // pg_cron's default writes every job's command text plus a completion line
+  // to the server log on each run, which never stops growing for a job that
+  // runs every minute. Run history stays in cron.job_run_details and a failing
+  // job still logs its error. Kept when the user set it (it is read only at
+  // server start, so it applies from this start on).
+  if (!(await hasExplicitPostgresSetting(dataDir, 'cron.log_statement'))) {
+    settings['cron.log_statement'] = 'off'
   }
   // An existing installation may keep its catalog in another logical database.
   try {

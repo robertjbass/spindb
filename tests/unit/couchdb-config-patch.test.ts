@@ -309,3 +309,32 @@ describe('hasUnhashedAdmin', () => {
     assert.equal(hasUnhashedAdmin('[admins]\nadmin = admin\n', 'admin'), true)
   })
 })
+
+describe('CouchDB [log] level', () => {
+  it('generates level = warning', () => {
+    const config = generateCouchDBConfig({
+      port: 5984,
+      dataDir: '/data',
+      logDir: '/logs',
+    })
+    assert.match(config, /^level = warning$/m)
+    assert.doesNotMatch(config, /^level = info$/m)
+  })
+
+  it('moves the old generated info level to warning on start', () => {
+    const existing =
+      '[chttpd]\nport = 5984\n\n[log]\nwriter = file\nfile = /logs/couchdb.log\nlevel = info\n\n[admins]\nadmin = x\n'
+    const patched = patchCouchDBConfig(existing, { port: 5984 })
+    assert.match(
+      patched,
+      /\[log\]\nwriter = file\nfile = \/logs\/couchdb.log\nlevel = warning\n/,
+    )
+  })
+
+  it('keeps a level the user chose and info keys outside [log]', () => {
+    const existing = '[log]\nlevel = debug\n\n[other]\nlevel = info\n'
+    const patched = patchCouchDBConfig(existing, { port: 5984 })
+    assert.match(patched, /^level = debug$/m)
+    assert.match(patched, /\[other\]\nlevel = info/)
+  })
+})

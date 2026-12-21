@@ -21,6 +21,8 @@ describe('DocumentDB private backend configuration', () => {
     assert.match(config, /^max_worker_processes = 11$/m)
     assert.match(config, /^max_parallel_workers = 4$/m)
     assert.match(config, /^cron\.database_name = 'postgres'$/m)
+    assert.match(config, /^cron\.log_statement = off$/m)
+    assert.match(config, /^cron\.log_run = off$/m)
     assert.match(config, /pg_documentdb_extended_rum/)
     assert.match(config, /documentdb.localhost_connection_string = 'host=/)
     const { hba, ident } = buildPeerAuthentication('ubuntu')

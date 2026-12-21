@@ -504,7 +504,13 @@ export class DocumentDBNativeRuntime {
           ['run', '--config', this.configPath],
           {
             detached: true,
-            env: this.environment(),
+            // The gateway's tracing filter falls back to RUST_LOG, then to
+            // info, which logs every client connection. warn keeps warnings
+            // and errors; an explicit RUST_LOG is still honored.
+            env: {
+              ...this.environment(),
+              RUST_LOG: process.env.RUST_LOG || 'warn',
+            },
             stdio: ['ignore', log.fd, log.fd],
           },
         )

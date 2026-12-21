@@ -37,6 +37,7 @@ Detailed implementation notes for each engine. These are reference material for 
 - **Fauxton authentication**: CouchDB 3.x requires an admin account. Even with `require_valid_user = false` in the config, Fauxton's session-based auth still shows a login screen. Default credentials are `admin`/`admin`. The shell handler shows these credentials before opening the browser.
 - **Query server (QuickJS)**: `validate_doc_update` and map functions run in an external JavaScript query server, so any write to `_users` needs one that actually starts. SpinDB points `COUCHDB_QUERY_SERVER_JAVASCRIPT` at the bundled QuickJS server, `<binDir>/lib/couch_quickjs-<version>/priv/couchjs_mainjs` (CoffeeScript slot: `couchjs_coffee`), resolved by `resolveCouchDBQueryServer()` in `engines/couchdb/index.ts`. The directory is GLOBBED, not interpolated from the container version, because the bundled `couch_quickjs` version need not match. QuickJS is self-contained; the older `bin/couchjs` is not shipped on macOS and is linked against an absent `libmozjs-78.so.0` on Linux, and pointing at it bare (no `share/server/main.js`) made every `_users` write a 500. When no QuickJS build exists, spindb sets neither variable and lets the launcher's own default apply.
 - **Logging**: the generated `local.ini` sets `[log] writer = file`. CouchDB's default writer is stderr, and spindb spawns the server with stderr set to `ignore`, so without it the `file` setting is inert and the log is empty. `patchCouchDBConfig()` adds the line to older containers on their next start.
+- **Log level**: the generated `local.ini` sets `[log] level = warning`. At `info` CouchDB writes a notice line for every HTTP request, with the document id and query string, to a log that is never rotated. `quietCouchDBLogLevel()` (called by `patchCouchDBConfig()`) moves an existing container's `level = info`, the old generated value, to `warning` on its next start; any other level is the user's choice and is kept. Errors and warnings are still logged.
 
 ## SurrealDB
 
@@ -355,6 +356,20 @@ The focused March 28, 2026 auth sweep passed sequentially for all of the engines
 - **DB creation:** v1 falls back to `postgres --single` if psql is unavailable. v2 uses psql.
 - See `docs/ENGINE_NOTES.md` FerretDB section for the full list.
 
+### PostgreSQL server log defaults
+
+`postgres.log` is never rotated, so before every start `ensurePostgresLogDefaults()`
+(`engines/postgresql/log-config.ts`) writes `log_min_error_statement = panic` (the
+error is logged, the failing statement's text is not; the client already got it)
+and `log_checkpoints = off` into postgresql.conf, replacing initdb's commented
+lines. A key set on an uncommented line in postgresql.conf or postgresql.auto.conf
+(a hand edit or `ALTER SYSTEM`) is never touched. Existing databases pick both up
+on their next start. With pg_cron opted in, `configurePostgresCron` also persists
+`cron.log_statement = off` (postmaster context, so it applies from that start)
+unless the user set it: pg_cron otherwise logs every job's command and a
+completion line on each run. Run history stays in `cron.job_run_details`, and a
+failing job still logs its error.
+
 ### PostgreSQL scheduled jobs (pg_cron)
 
 `engines/postgresql/cron-config.ts` acts only after the user explicitly includes
@@ -399,6 +414,16 @@ cleanup) must stay active and run as background workers: with
 (every `mongorestore`) waits forever, and libpq jobs cannot connect because TCP
 is off. The PostgreSQL engine's paused-copies rule and `--no-scheduled-jobs`
 do not apply here.
+
+Those jobs run every 2 seconds, so the generated postgresql.conf sets
+`cron.log_statement = off` and `cron.log_run = off` (pg_cron would otherwise
+write two log lines and one `cron.job_run_details` row per run, forever; pg_cron
+only records history with them and never reads it back), plus
+`log_checkpoints = off`. The gateway is started with `RUST_LOG=warn` unless
+`RUST_LOG` is already set (its tracing filter falls back to `RUST_LOG`, then to
+`info`, which logs every client connection). The file is rewritten on every
+start, so existing containers pick these up on their next start; rows already in
+`cron.job_run_details` stay.
 
 Running state counts both processes (`processManager.getRunState`): the gateway
 (`documentdb.pid`) and the backend (`data/postmaster.pid`). One alive without the

@@ -44,6 +44,7 @@ import {
   supportsDropForce,
 } from './drop-database-sql'
 import { createBackup } from './backup'
+import { ensurePostgresLogDefaults } from './log-config'
 import {
   copyOnlinePostgresContainer,
   refreshOnlineBranchPaths,
@@ -605,6 +606,16 @@ export class PostgreSQLEngine extends BaseEngine {
       version: actualVersion,
       onWarning: (message) => onProgress?.({ stage: 'info', message }),
     })
+
+    try {
+      await ensurePostgresLogDefaults(dataDir)
+    } catch (error) {
+      // Log settings are housekeeping: never block a start on them.
+      logDebug('Could not apply PostgreSQL log defaults', {
+        dataDir,
+        error: String(error),
+      })
+    }
 
     onProgress?.({ stage: 'starting', message: 'Starting PostgreSQL...' })
 
