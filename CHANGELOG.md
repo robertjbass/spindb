@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.82.5] - 2026-12-21
+
+### Changed
+
+- **Quieter, smaller server logs.** These logs are never rotated, so routine lines used to pile up for as long as a database existed. Errors and warnings are still logged. Existing databases pick up each change on their next start, and a value you set yourself is kept.
+  - PostgreSQL: `log_min_error_statement = panic` (a failing statement's text is no longer copied into `postgres.log`; the error line still is) and `log_checkpoints = off`. With pg_cron enabled, `cron.log_statement = off`, so job runs no longer log their command and a completion line; run history stays in `cron.job_run_details`. Set any of them in `postgresql.conf` or with `ALTER SYSTEM` to override.
+  - DocumentDB: the backend sets `cron.log_statement = off`, `cron.log_run = off` and `log_checkpoints = off`. Its background index-build jobs run every 2 seconds and wrote two log lines and one `cron.job_run_details` row per run. The gateway starts with `RUST_LOG=warn` (unless `RUST_LOG` is set), so it no longer logs every client connection.
+  - CouchDB: `[log] level = warning` instead of `info`, which logged every HTTP request with its document id and query string. An existing `level = info` is moved to `warning`; any other level is kept.
+
 ## [0.82.4] - 2026-12-20
 
 ### Fixed

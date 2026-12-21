@@ -109,7 +109,9 @@ require_valid_user = false
 ; setting mean anything.
 writer = file
 file = ${options.logDir}/couchdb.log
-level = info
+; warning keeps errors and warnings but not the one notice line per HTTP
+; request, which grows the never-rotated log with every document id and query.
+level = warning
 
 [admins]
 ; CouchDB 3.x requires admin account for privileged API operations
@@ -173,7 +175,19 @@ function ensureCouchDBLogWriter(config: string, logDir?: string): string {
     )
   }
   if (logDir === undefined) return config
-  return `${config.trimEnd()}\n\n[log]\nwriter = file\nfile = ${logDir}/couchdb.log\nlevel = info\n`
+  return `${config.trimEnd()}\n\n[log]\nwriter = file\nfile = ${logDir}/couchdb.log\nlevel = warning\n`
+}
+
+/**
+ * Move the `[log] level` SpinDB used to generate (`info`, which logs a notice
+ * line for every HTTP request) to `warning`. Only that exact old default is
+ * changed: any other level is a deliberate choice and is kept. Runs on every
+ * start, so an existing container picks it up on its next start.
+ */
+export function quietCouchDBLogLevel(config: string): string {
+  return config.replace(/^\[log\][^\n]*\n(?:(?!\[)[^\n]*\n?)*/m, (section) =>
+    section.replace(/^level[ \t]*=[ \t]*info[ \t]*$/m, 'level = warning'),
+  )
 }
 
 /** A resolved CouchDB query-server command, as the launcher's env vars want it. */
@@ -303,6 +317,7 @@ export function patchCouchDBConfig(
   let config = existingConfig
   config = config.replace(/^port = \d+/m, `port = ${options.port}`)
   config = ensureCouchDBLogWriter(config, options.logDir)
+  config = quietCouchDBLogLevel(config)
   if (options.dataDir !== undefined) {
     config = repointCouchDBPaths(config, options.dataDir, options.logDir)
   }

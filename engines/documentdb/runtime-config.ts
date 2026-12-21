@@ -65,6 +65,15 @@ export function buildPostgresConfig(options: {
     'max_parallel_workers = 4',
     "log_statement = 'none'",
     "log_min_error_statement = 'panic'",
+    // The two index-build jobs run every 2 seconds. pg_cron's defaults write
+    // a start and a completion line per run to postgres.log (about 120 lines a
+    // minute, forever) and a row per run to cron.job_run_details, which pg_cron
+    // never cleans up. Both only record history: a failing job still logs its
+    // error from its own worker, and pg_cron reads neither to schedule. Both
+    // are read only at server start; this file is rewritten on every start.
+    'cron.log_statement = off',
+    'cron.log_run = off',
+    'log_checkpoints = off',
     '',
   ].join('\n')
 }
