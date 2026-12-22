@@ -8,6 +8,7 @@ import {
   restoreBackup,
 } from '../../engines/redis/restore'
 import {
+  assertDumpRdbWillLoad,
   isAppendOnlyEnabled,
   isCompleteRdb,
 } from '../../engines/redis/cli-common'
@@ -282,6 +283,47 @@ describe('Redis Restore', () => {
       await restoreBackup(safety, options)
       assert(rdb(2).equals(await readFile(dump)), 'Old data is back')
       assert(rdb(3).equals(await readFile(safety)), 'Replaced data is kept')
+    })
+  })
+
+  describe('assertDumpRdbWillLoad', () => {
+    // Redis and Valkey share this check; only the config file name differs.
+    async function check(configPath: string): Promise<string> {
+      try {
+        await assertDumpRdbWillLoad({
+          containerName: 'cache',
+          configPath,
+          engineLabel: 'Valkey',
+        })
+        return 'ok'
+      } catch (error) {
+        return (error as Error).message
+      }
+    }
+
+    it('refuses a config that loads another RDB file', async () => {
+      const configPath = join(testDir, 'valkey.conf')
+      const cases: Array<[string, string]> = [
+        ['dbfilename dump.rdb\n', 'ok'],
+        ['port 6379\n# dbfilename other.rdb\n', 'ok'],
+        ['dbfilename other.rdb\nDBFILENAME "dump.rdb"\n', 'ok'],
+        ['dbfilename dump.rdb\ndbfilename other.rdb\n', 'other.rdb'],
+        ['dbfilename "my data.rdb"\r\n', 'my data.rdb'],
+      ]
+      for (const [config, expected] of cases) {
+        await writeFile(configPath, config)
+        const outcome = await check(configPath)
+        assert(outcome.includes(expected), `${config}: ${outcome}`)
+      }
+    })
+
+    it('fails on an unreadable config but accepts a missing one', async () => {
+      assertEqual(await check(join(testDir, 'missing.conf')), 'ok', 'missing')
+      // A directory cannot be read as a file on any platform, also as root.
+      const unreadable = join(testDir, 'unreadable.conf')
+      await mkdir(unreadable)
+      const outcome = await check(unreadable)
+      assert(outcome.includes('Could not read'), outcome)
     })
   })
 })

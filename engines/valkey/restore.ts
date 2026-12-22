@@ -7,7 +7,7 @@
 
 import { spawn } from 'child_process'
 import { once } from 'events'
-import { open, readFile } from 'fs/promises'
+import { open } from 'fs/promises'
 import { existsSync, statSync, createReadStream } from 'fs'
 import { join } from 'path'
 import { createInterface } from 'readline'
@@ -23,11 +23,10 @@ import { getValkeyCliPath, VALKEY_CLI_NOT_FOUND_ERROR } from './cli-utils'
 // `restore --from-url` keyspace copy uses the Redis RESP client).
 import {
   hasRedisCliError,
-  isAppendOnlyEnabled,
+  assertDumpRdbWillLoad,
   isCompleteRdb,
   replaceRdbFile,
 } from '../redis/cli-common'
-import { configHasInclude } from '../redis/online-branch'
 import { Engine, type BackupFormat, type RestoreResult } from '../../types'
 
 type ValkeyCliAuth = {
@@ -411,23 +410,14 @@ async function restoreRdbBackup(
 
   logDebug(`Restoring RDB to: ${targetPath}`)
 
-  const config = await readFile(
-    join(
+  await assertDumpRdbWillLoad({
+    containerName,
+    configPath: join(
       paths.getContainerPath(containerName, { engine: 'valkey' }),
       'valkey.conf',
     ),
-    'utf8',
-  ).catch(() => '')
-  if (configHasInclude(config)) {
-    throw new Error(
-      `"${containerName}" uses "include" in its valkey.conf, which could turn appendonly on and make Valkey ignore this RDB snapshot. Move the included settings into valkey.conf, then restore again.`,
-    )
-  }
-  if (isAppendOnlyEnabled(config)) {
-    throw new Error(
-      `"${containerName}" has appendonly enabled, so Valkey would start from its append-only file and ignore this RDB snapshot. Set "appendonly no" in its valkey.conf, then restore again.`,
-    )
-  }
+    engineLabel: 'Valkey',
+  })
 
   if (!(await isCompleteRdb(backupPath))) {
     throw new Error(

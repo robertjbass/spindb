@@ -1,8 +1,9 @@
 import { existsSync } from 'fs'
-import { copyFile, open } from 'fs/promises'
+import { copyFile, open, readFile } from 'fs/promises'
 import { basename, dirname } from 'path'
 import { getLibraryEnv } from '../../core/library-env'
 import { replaceFile } from '../../core/replace-file'
+import { configDirectiveName, configHasInclude } from './online-branch'
 import { IMPLICIT_RESP_USERNAMES } from './resp-client'
 
 type RedisCliAuth = {
@@ -159,6 +160,61 @@ export function isAppendOnlyEnabled(config: string): boolean {
     ...config.matchAll(/^[ \t]*["']?appendonly["']?[ \t]+["']?(\w+)/gim),
   ]
   return values.at(-1)?.[1].toLowerCase() === 'yes'
+}
+
+/** The RDB file name a redis.conf or valkey.conf makes the engine load. */
+export function configuredRdbName(config: string): string {
+  let name = 'dump.rdb'
+  for (const line of config.split(/\r?\n/)) {
+    if (configDirectiveName(line)?.toLowerCase() !== 'dbfilename') continue
+    const value = line
+      .trim()
+      .match(/^(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\S+)\s+(.+)$/)?.[1]
+    // The value is quoted and escaped the same way as the directive name, and
+    // the last directive wins.
+    if (value) name = configDirectiveName(value) ?? name
+  }
+  return name
+}
+
+/**
+ * Throw unless the engine would load `dump.rdb` on its next start with the
+ * config at `configPath`. Called before an RDB restore changes anything.
+ */
+export async function assertDumpRdbWillLoad(options: {
+  containerName: string
+  configPath: string
+  engineLabel: string
+}): Promise<void> {
+  const { containerName, configPath, engineLabel } = options
+  const configName = basename(configPath)
+  let config = ''
+  try {
+    config = await readFile(configPath, 'utf8')
+  } catch (error) {
+    // No config file means the engine's defaults, which load dump.rdb.
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw new Error(
+        `Could not read ${configPath} to check that ${engineLabel} would load this RDB snapshot, so nothing was changed: ${error instanceof Error ? error.message : String(error)}. Fix the file's permissions, then restore again.`,
+      )
+    }
+  }
+  if (configHasInclude(config)) {
+    throw new Error(
+      `"${containerName}" uses "include" in its ${configName}, which could turn appendonly on and make ${engineLabel} ignore this RDB snapshot. Move the included settings into ${configName}, then restore again.`,
+    )
+  }
+  if (isAppendOnlyEnabled(config)) {
+    throw new Error(
+      `"${containerName}" has appendonly enabled, so ${engineLabel} would start from its append-only file and ignore this RDB snapshot. Set "appendonly no" in its ${configName}, then restore again.`,
+    )
+  }
+  const rdbName = configuredRdbName(config)
+  if (rdbName !== 'dump.rdb') {
+    throw new Error(
+      `"${containerName}" loads its data from "${rdbName}" (dbfilename in its ${configName}), but SpinDB restores to dump.rdb, so nothing was changed. While it is stopped, rename "${rdbName}" to dump.rdb in its data folder, set "dbfilename dump.rdb" in ${configName}, then restore again.`,
+    )
+  }
 }
 
 /**
