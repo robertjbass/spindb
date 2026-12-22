@@ -212,7 +212,7 @@ export async function assertDumpRdbWillLoad(options: {
   const rdbName = configuredRdbName(config)
   if (rdbName !== 'dump.rdb') {
     throw new Error(
-      `"${containerName}" loads its data from "${rdbName}" (dbfilename in its ${configName}), but SpinDB restores to dump.rdb, so nothing was changed. While it is stopped, rename "${rdbName}" to dump.rdb in its data folder, set "dbfilename dump.rdb" in ${configName}, then restore again.`,
+      `"${containerName}" loads its data from "${rdbName}" (dbfilename in its ${configName}), but SpinDB restores to dump.rdb, so nothing was changed. While it is stopped: in its data folder, move any existing dump.rdb somewhere safe, rename "${rdbName}" to dump.rdb, set "dbfilename dump.rdb" in ${configName}, then restore again.`,
     )
   }
 }
