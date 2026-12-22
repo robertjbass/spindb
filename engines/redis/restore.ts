@@ -7,7 +7,7 @@
 
 import { spawn } from 'child_process'
 import { once } from 'events'
-import { copyFile, open } from 'fs/promises'
+import { copyFile, open, readFile } from 'fs/promises'
 import { existsSync, statSync, createReadStream } from 'fs'
 import { createInterface } from 'readline'
 import { join } from 'path'
@@ -18,13 +18,17 @@ import {
 } from '../../core/credential-manager'
 import { logDebug } from '../../core/error-handler'
 import { detectLibraryError } from '../../core/library-env'
+import { replaceFile } from '../../core/replace-file'
 import { getRedisCliPath, REDIS_CLI_NOT_FOUND_ERROR } from './cli-utils'
 import {
   buildRedisCliArgs,
   buildRedisCliEnv,
   hasRedisCliError,
   type RedisCliAuth,
+  isAppendOnlyEnabled,
+  isCompleteRdb,
 } from './cli-common'
+import { configHasInclude } from './online-branch'
 import { Engine, type BackupFormat, type RestoreResult } from '../../types'
 
 /**
@@ -379,8 +383,35 @@ async function restoreRdbBackup(
 
   logDebug(`Restoring RDB to: ${targetPath}`)
 
-  // Copy backup to data directory
-  await copyFile(backupPath, targetPath)
+  const config = await readFile(
+    join(
+      paths.getContainerPath(containerName, { engine: 'redis' }),
+      'redis.conf',
+    ),
+    'utf8',
+  ).catch(() => '')
+  if (configHasInclude(config)) {
+    throw new Error(
+      `"${containerName}" uses "include" in its redis.conf, which could turn appendonly on and make Redis ignore this RDB snapshot. Move the included settings into redis.conf, then restore again.`,
+    )
+  }
+  if (isAppendOnlyEnabled(config)) {
+    throw new Error(
+      `"${containerName}" has appendonly enabled, so Redis would start from its append-only file and ignore this RDB snapshot. Set "appendonly no" in its redis.conf, then restore again.`,
+    )
+  }
+
+  if (!(await isCompleteRdb(backupPath))) {
+    throw new Error(
+      `${backupPath} is not a complete RDB snapshot (it may have been cut off while copying). Nothing was changed. Copy or create the backup again.`,
+    )
+  }
+
+  // The database is stopped, so dump.rdb is the only copy of its data: replace
+  // it in one step, never leaving it half-written.
+  await replaceFile(targetPath, (temporaryPath) =>
+    copyFile(backupPath, temporaryPath),
+  )
 
   return {
     format: 'rdb',

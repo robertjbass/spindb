@@ -201,7 +201,7 @@ The core layer contains business logic independent of CLI concerns.
 | ContainerManager | Container CRUD, config persistence |
 | PortManager | Port availability checks, allocation |
 | ProcessManager | Database process start/stop |
-| ConfigManager | Global config (~/.spindb/config.json) |
+| ConfigManager | Global config (~/.spindb/config.json). Change it only through `update()`, which locks the file and re-reads it, so concurrent commands keep each other's changes |
 | BaseBinaryManagers | Engine binary download/extraction (4 base classes) |
 | DependencyManager | Tool detection, installation |
 | TransactionManager | Rollback for multi-step operations |

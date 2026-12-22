@@ -26,32 +26,26 @@ class SQLiteRegistryManager {
     return configManager.getSqliteRegistry()
   }
 
-  // Save the registry to config.json
-  async save(registry: SQLiteEngineRegistry): Promise<void> {
-    await configManager.saveSqliteRegistry(registry)
-  }
-
   /**
    * Add a new entry to the registry
    * @throws Error if a container with the same name or file path already exists
    */
   async add(entry: SQLiteRegistryEntry): Promise<void> {
-    const registry = await this.load()
+    await configManager.updateSqliteRegistry((registry) => {
+      // Check for duplicate name
+      if (registry.entries.some((e) => e.name === entry.name)) {
+        throw new Error(`SQLite container "${entry.name}" already exists`)
+      }
 
-    // Check for duplicate name
-    if (registry.entries.some((e) => e.name === entry.name)) {
-      throw new Error(`SQLite container "${entry.name}" already exists`)
-    }
+      // Check for duplicate file path
+      if (registry.entries.some((e) => e.filePath === entry.filePath)) {
+        throw new Error(
+          `SQLite container for path "${entry.filePath}" already exists`,
+        )
+      }
 
-    // Check for duplicate file path
-    if (registry.entries.some((e) => e.filePath === entry.filePath)) {
-      throw new Error(
-        `SQLite container for path "${entry.filePath}" already exists`,
-      )
-    }
-
-    registry.entries.push(entry)
-    await this.save(registry)
+      registry.entries.push(entry)
+    })
   }
 
   /**
@@ -68,16 +62,12 @@ class SQLiteRegistryManager {
    * Returns true if the entry was found and removed, false otherwise
    */
   async remove(name: string): Promise<boolean> {
-    const registry = await this.load()
-    const index = registry.entries.findIndex((e) => e.name === name)
-
-    if (index === -1) {
-      return false
-    }
-
-    registry.entries.splice(index, 1)
-    await this.save(registry)
-    return true
+    return configManager.updateSqliteRegistry((registry) => {
+      const index = registry.entries.findIndex((e) => e.name === name)
+      if (index === -1) return false
+      registry.entries.splice(index, 1)
+      return true
+    })
   }
 
   /**
@@ -88,16 +78,12 @@ class SQLiteRegistryManager {
     name: string,
     updates: Partial<Omit<SQLiteRegistryEntry, 'name'>>,
   ): Promise<boolean> {
-    const registry = await this.load()
-    const entry = registry.entries.find((e) => e.name === name)
-
-    if (!entry) {
-      return false
-    }
-
-    Object.assign(entry, updates)
-    await this.save(registry)
-    return true
+    return configManager.updateSqliteRegistry((registry) => {
+      const entry = registry.entries.find((e) => e.name === name)
+      if (!entry) return false
+      Object.assign(entry, updates)
+      return true
+    })
   }
 
   // List all entries in the registry
@@ -123,17 +109,11 @@ class SQLiteRegistryManager {
    * Returns the number of entries removed
    */
   async removeOrphans(): Promise<number> {
-    const registry = await this.load()
-    const originalCount = registry.entries.length
-
-    registry.entries = registry.entries.filter((e) => existsSync(e.filePath))
-
-    const removedCount = originalCount - registry.entries.length
-    if (removedCount > 0) {
-      await this.save(registry)
-    }
-
-    return removedCount
+    return configManager.updateSqliteRegistry((registry) => {
+      const originalCount = registry.entries.length
+      registry.entries = registry.entries.filter((e) => existsSync(e.filePath))
+      return originalCount - registry.entries.length
+    })
   }
 
   // Update the lastVerified timestamp for an entry
@@ -168,9 +148,9 @@ class SQLiteRegistryManager {
 
   // Add a folder to the ignore list
   async addIgnoreFolder(folderPath: string): Promise<void> {
-    const registry = await this.load()
-    registry.ignoreFolders[folderPath] = true
-    await this.save(registry)
+    await configManager.updateSqliteRegistry((registry) => {
+      registry.ignoreFolders[folderPath] = true
+    })
   }
 
   /**
@@ -178,13 +158,11 @@ class SQLiteRegistryManager {
    * Returns true if the folder was in the list and removed, false otherwise
    */
   async removeIgnoreFolder(folderPath: string): Promise<boolean> {
-    const registry = await this.load()
-    if (folderPath in registry.ignoreFolders) {
+    return configManager.updateSqliteRegistry((registry) => {
+      if (!(folderPath in registry.ignoreFolders)) return false
       delete registry.ignoreFolders[folderPath]
-      await this.save(registry)
       return true
-    }
-    return false
+    })
   }
 
   // List all ignored folders

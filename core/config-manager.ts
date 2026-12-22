@@ -1,11 +1,13 @@
 import { existsSync } from 'fs'
-import { readFile, writeFile, mkdir, readdir } from 'fs/promises'
-import { join, dirname } from 'path'
+import { chmod, readFile, readdir, stat, writeFile } from 'fs/promises'
+import { join } from 'path'
 import { exec } from 'child_process'
 import { promisify } from 'util'
 import { paths } from '../config/paths'
+import { LockLostError, withFileLock } from './config-lock'
 import { logDebug, logWarning } from './error-handler'
 import { platformService } from './platform-service'
+import { replaceFile } from './replace-file'
 import {
   Engine,
   type SpinDBConfig,
@@ -17,10 +19,6 @@ import {
 } from '../types'
 
 const execAsync = promisify(exec)
-
-const DEFAULT_CONFIG: SpinDBConfig = {
-  binaries: {},
-}
 
 // Cache staleness threshold (7 days in milliseconds)
 const CACHE_STALENESS_MS = 7 * 24 * 60 * 60 * 1000
@@ -159,39 +157,67 @@ export class ConfigManager {
     if (this.config) {
       return this.config
     }
+    this.config = (await this.readFromDisk()) ?? (await this.update(() => {}))
+    return this.config
+  }
 
-    const configPath = paths.config
-
-    if (!existsSync(configPath)) {
-      // Create default config
-      this.config = { ...DEFAULT_CONFIG }
-      await this.save()
-      return this.config
-    }
-
-    try {
-      const content = await readFile(configPath, 'utf8')
-      this.config = JSON.parse(content) as SpinDBConfig
-      return this.config
-    } catch (error) {
-      // If config is corrupted, reset to default
-      logWarning('Config file corrupted, resetting to default', {
-        configPath,
-        error: error instanceof Error ? error.message : String(error),
-      })
-      this.config = { ...DEFAULT_CONFIG }
-      await this.save()
-      return this.config
+  /**
+   * Change the config. Other spindb processes write the same file, so the
+   * change is applied to a fresh copy read under a lock, never to the copy this
+   * process loaded earlier: writing that back would drop their changes.
+   * `change` must only touch the config it is given, and may run again if the
+   * lock was lost. If it throws, nothing is written.
+   */
+  async update(change: (config: SpinDBConfig) => void): Promise<SpinDBConfig> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.updateOnce(change)
+      } catch (error) {
+        if (!(error instanceof LockLostError) || attempt >= 3) throw error
+      }
     }
   }
 
-  async save(): Promise<void> {
-    const configPath = paths.config
-    await mkdir(dirname(configPath), { recursive: true })
+  private async updateOnce(
+    change: (config: SpinDBConfig) => void,
+  ): Promise<SpinDBConfig> {
+    return withFileLock(`${paths.config}.lock`, async (assertHeld) => {
+      const config = (await this.readFromDisk()) ?? { binaries: {} }
+      change(config)
+      config.updatedAt = new Date().toISOString()
+      const mode = await stat(paths.config).then(
+        (info) => info.mode & 0o777,
+        () => undefined,
+      )
+      await replaceFile(paths.config, async (temporaryPath) => {
+        await writeFile(temporaryPath, JSON.stringify(config, null, 2))
+        if (mode !== undefined) await chmod(temporaryPath, mode)
+        await assertHeld()
+      })
+      this.config = config
+      return config
+    })
+  }
 
-    if (this.config) {
-      this.config.updatedAt = new Date().toISOString()
-      await writeFile(configPath, JSON.stringify(this.config, null, 2))
+  // Null when there is no usable config file, which means "start from defaults".
+  private async readFromDisk(): Promise<SpinDBConfig | null> {
+    let content: string
+    try {
+      content = await readFile(paths.config, 'utf8')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+      throw error
+    }
+    try {
+      const config = JSON.parse(content) as SpinDBConfig
+      config.binaries ??= {}
+      return config
+    } catch (error) {
+      logWarning('Config file corrupted, resetting to default', {
+        configPath: paths.config,
+        error: error instanceof Error ? error.message : String(error),
+      })
+      return null
     }
   }
 
@@ -204,8 +230,7 @@ export class ConfigManager {
         return binaryConfig.path
       }
       // Path no longer valid, clear it
-      delete config.binaries[tool]
-      await this.save()
+      await this.clearBinaryPath(tool)
     }
 
     // Try to detect from system
@@ -246,8 +271,7 @@ export class ConfigManager {
 
     // Check if file exists
     if (!existsSync(binaryConfig.path)) {
-      delete config.binaries[tool]
-      await this.save()
+      await this.clearBinaryPath(tool)
       return { path: null, versionMismatch: false }
     }
 
@@ -269,8 +293,10 @@ export class ConfigManager {
           const cachedVersion = binaryConfig.version
 
           // Update cache with actual version
-          binaryConfig.version = actualVersion
-          await this.save()
+          await this.update((fresh) => {
+            const entry = fresh.binaries[tool]
+            if (entry?.path === binaryConfig.path) entry.version = actualVersion
+          })
 
           return {
             path: binaryConfig.path,
@@ -318,8 +344,6 @@ export class ConfigManager {
     path: string,
     source: BinarySource,
   ): Promise<void> {
-    const config = await this.load()
-
     // Get version if possible
     let version: string | undefined
     try {
@@ -336,14 +360,9 @@ export class ConfigManager {
       })
     }
 
-    config.binaries[tool] = {
-      tool,
-      path,
-      source,
-      version,
-    }
-
-    await this.save()
+    await this.update((config) => {
+      config.binaries[tool] = { tool, path, source, version }
+    })
   }
 
   async getBinaryConfig(tool: BinaryTool): Promise<BinaryConfig | null> {
@@ -485,15 +504,15 @@ export class ConfigManager {
   }
 
   async clearBinaryPath(tool: BinaryTool): Promise<void> {
-    const config = await this.load()
-    delete config.binaries[tool]
-    await this.save()
+    await this.update((config) => {
+      delete config.binaries[tool]
+    })
   }
 
   async clearAllBinaries(): Promise<void> {
-    const config = await this.load()
-    config.binaries = {}
-    await this.save()
+    await this.update((config) => {
+      config.binaries = {}
+    })
   }
 
   // SQLite Registry Methods
@@ -508,13 +527,17 @@ export class ConfigManager {
     )
   }
 
-  async saveSqliteRegistry(registry: SQLiteEngineRegistry): Promise<void> {
-    const config = await this.load()
-    if (!config.registry) {
-      config.registry = {}
-    }
-    config.registry.sqlite = registry
-    await this.save()
+  // `change` runs on the registry as it is on disk now, under the config lock.
+  async updateSqliteRegistry<T>(
+    change: (registry: SQLiteEngineRegistry) => T,
+  ): Promise<T> {
+    let result!: T
+    await this.update((config) => {
+      config.registry ??= {}
+      config.registry.sqlite ??= { version: 1, entries: [], ignoreFolders: {} }
+      result = change(config.registry.sqlite)
+    })
+    return result
   }
 
   // DuckDB Registry Methods
@@ -529,13 +552,17 @@ export class ConfigManager {
     )
   }
 
-  async saveDuckDBRegistry(registry: DuckDBEngineRegistry): Promise<void> {
-    const config = await this.load()
-    if (!config.registry) {
-      config.registry = {}
-    }
-    config.registry.duckdb = registry
-    await this.save()
+  // `change` runs on the registry as it is on disk now, under the config lock.
+  async updateDuckDBRegistry<T>(
+    change: (registry: DuckDBEngineRegistry) => T,
+  ): Promise<T> {
+    let result!: T
+    await this.update((config) => {
+      config.registry ??= {}
+      config.registry.duckdb ??= { version: 1, entries: [], ignoreFolders: {} }
+      result = change(config.registry.duckdb)
+    })
+    return result
   }
 
   /**
@@ -556,7 +583,6 @@ export class ConfigManager {
       return { scanned: 0, registered: 0, engines: [] }
     }
 
-    const config = await this.load()
     let scanned = 0
     let registered = 0
     const enginesFound: string[] = []
@@ -598,7 +624,7 @@ export class ConfigManager {
 
         for (const tool of engineTools) {
           // Skip if already registered as bundled
-          const existing = config.binaries[tool]
+          const existing = (await this.load()).binaries[tool]
           if (existing?.source === 'bundled' && existsSync(existing.path)) {
             continue
           }
