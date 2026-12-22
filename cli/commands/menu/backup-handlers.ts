@@ -8,6 +8,7 @@ import { containerManager } from '../../../core/container-manager'
 import { getMissingDependencies } from '../../../core/dependency-manager'
 import { platformService } from '../../../core/platform-service'
 import { portManager } from '../../../core/port-manager'
+import { previousDataLines } from '../../../engines/redis/cli-common'
 import { getEngine } from '../../../engines'
 import { defaults } from '../../../config/defaults'
 import {
@@ -960,6 +961,14 @@ export async function handleRestore(): Promise<void> {
       const connectionString = engine.getConnectionString(config, databaseName)
       console.log()
       console.log(uiSuccess(`Database "${databaseName}" restored`))
+      if (result.previousDataPath) {
+        for (const line of previousDataLines(
+          config.name,
+          result.previousDataPath,
+        )) {
+          console.log(chalk.gray(`  ${line}`))
+        }
+      }
       console.log(chalk.gray('  Connection string:'))
       console.log(chalk.cyan(`  ${connectionString}`))
 
@@ -1507,6 +1516,14 @@ export async function handleRestoreForContainer(
       const connectionString = engine.getConnectionString(config, databaseName)
       console.log()
       console.log(uiSuccess(`Database "${databaseName}" restored`))
+      if (result.previousDataPath) {
+        for (const line of previousDataLines(
+          config.name,
+          result.previousDataPath,
+        )) {
+          console.log(chalk.gray(`  ${line}`))
+        }
+      }
       console.log(chalk.gray('  Connection string:'))
       console.log(chalk.cyan(`  ${connectionString}`))
 

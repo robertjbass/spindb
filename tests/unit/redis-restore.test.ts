@@ -1,11 +1,16 @@
 import { describe, it, before, after } from 'node:test'
-import { writeFile, mkdir, rm } from 'fs/promises'
+import { mkdir, readFile, rm, writeFile } from 'fs/promises'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import {
   detectBackupFormat,
   parseConnectionString,
+  restoreBackup,
 } from '../../engines/redis/restore'
+import {
+  isAppendOnlyEnabled,
+  isCompleteRdb,
+} from '../../engines/redis/cli-common'
 import { assert, assertEqual } from '../utils/assertions'
 
 // Test fixtures
@@ -215,6 +220,68 @@ describe('Redis Restore', () => {
         !errorMessage.includes('secretpass'),
         'Error should not contain plain password',
       )
+    })
+  })
+
+  describe('isAppendOnlyEnabled', () => {
+    it('reads the last appendonly directive', () => {
+      assertEqual(isAppendOnlyEnabled('appendonly yes\n'), true, 'enabled')
+      assertEqual(
+        isAppendOnlyEnabled('appendonly yes\nAppendOnly "no"\n'),
+        false,
+        'last one wins',
+      )
+      assertEqual(
+        isAppendOnlyEnabled('# appendonly yes\nappendonlydir yes\n'),
+        false,
+        'comments and other directives are ignored',
+      )
+    })
+  })
+
+  describe('isCompleteRdb', () => {
+    it('refuses a snapshot that was cut off', async () => {
+      const whole = Buffer.concat([
+        Buffer.from('REDIS0012'),
+        Buffer.from([0xfe, 0x00, 0x00, 0x01, 0x61, 0x01, 0x62]),
+        Buffer.from([0xff]),
+        Buffer.alloc(8, 1),
+      ])
+      const wholePath = join(testDir, 'whole.rdb')
+      const cutPath = join(testDir, 'cut.rdb')
+      await writeFile(wholePath, whole)
+      await writeFile(cutPath, whole.subarray(0, whole.length - 3))
+      assertEqual(await isCompleteRdb(wholePath), true, 'whole file')
+      assertEqual(await isCompleteRdb(cutPath), false, 'cut-off file')
+    })
+  })
+
+  describe('restoreBackup with an RDB snapshot', () => {
+    it('keeps the data it replaces, also when restoring that copy', async () => {
+      const rdb = (byte: number) =>
+        Buffer.concat([
+          Buffer.from('REDIS0012'),
+          Buffer.alloc(8, byte),
+          Buffer.from([0xff]),
+          Buffer.alloc(8, 1),
+        ])
+      const dataDir = join(testDir, 'data')
+      await mkdir(dataDir)
+      const dump = join(dataDir, 'dump.rdb')
+      const safety = `${dump}.before-restore`
+      const backup = join(testDir, 'backup.rdb')
+      await writeFile(dump, rdb(2))
+      await writeFile(backup, rdb(3))
+      const options = { containerName: 'spindb-unit-no-such', dataDir }
+
+      const result = await restoreBackup(backup, options)
+      assertEqual(result.previousDataPath, safety, 'Path is reported')
+      assert(rdb(3).equals(await readFile(dump)), 'Backup is in place')
+      assert(rdb(2).equals(await readFile(safety)), 'Old bytes are kept')
+
+      await restoreBackup(safety, options)
+      assert(rdb(2).equals(await readFile(dump)), 'Old data is back')
+      assert(rdb(3).equals(await readFile(safety)), 'Replaced data is kept')
     })
   })
 })

@@ -123,12 +123,12 @@ async function checkPreferences(): Promise<HealthCheckResult> {
         action: {
           label: 'Set icon mode to ascii (default)',
           handler: async () => {
-            const currentConfig = await configManager.load()
-            currentConfig.preferences = {
-              ...currentConfig.preferences,
-              iconMode: 'ascii',
-            }
-            await configManager.save()
+            await configManager.update((currentConfig) => {
+              currentConfig.preferences = {
+                ...currentConfig.preferences,
+                iconMode: 'ascii',
+              }
+            })
             console.log(uiSuccess('Icon mode set to ascii'))
           },
         },

@@ -295,6 +295,8 @@ export type RestoreResult = {
    * rolled back.
    */
   partial?: boolean
+  /** Where a Redis or Valkey RDB restore kept the data file it replaced. */
+  previousDataPath?: string
 }
 
 // Engine-specific backup format types
