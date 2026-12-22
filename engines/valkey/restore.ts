@@ -7,7 +7,7 @@
 
 import { spawn } from 'child_process'
 import { once } from 'events'
-import { copyFile, open, readFile } from 'fs/promises'
+import { open, readFile } from 'fs/promises'
 import { existsSync, statSync, createReadStream } from 'fs'
 import { join } from 'path'
 import { createInterface } from 'readline'
@@ -17,7 +17,6 @@ import {
   getDefaultUsername,
   loadCredentials,
 } from '../../core/credential-manager'
-import { replaceFile } from '../../core/replace-file'
 import { getValkeyCliPath, VALKEY_CLI_NOT_FOUND_ERROR } from './cli-utils'
 // valkey-cli is a redis-cli fork and answers with the same error codes, so the
 // reply classifier is shared rather than duplicated (the same reason the
@@ -26,6 +25,7 @@ import {
   hasRedisCliError,
   isAppendOnlyEnabled,
   isCompleteRdb,
+  replaceRdbFile,
 } from '../redis/cli-common'
 import { configHasInclude } from '../redis/online-branch'
 import { Engine, type BackupFormat, type RestoreResult } from '../../types'
@@ -435,16 +435,13 @@ async function restoreRdbBackup(
     )
   }
 
-  // The database is stopped, so dump.rdb is the only copy of its data: replace
-  // it in one step, never leaving it half-written.
-  await replaceFile(targetPath, (temporaryPath) =>
-    copyFile(backupPath, temporaryPath),
-  )
+  const previousDataPath = await replaceRdbFile(backupPath, targetPath)
 
   return {
     format: 'rdb',
     stdout: `Restored RDB to ${targetPath}. Restart Valkey to load the data.`,
     code: 0,
+    ...(previousDataPath ? { previousDataPath } : {}),
   }
 }
 

@@ -1,6 +1,8 @@
-import { open } from 'fs/promises'
+import { existsSync } from 'fs'
+import { copyFile, open } from 'fs/promises'
 import { basename, dirname } from 'path'
 import { getLibraryEnv } from '../../core/library-env'
+import { replaceFile } from '../../core/replace-file'
 import { IMPLICIT_RESP_USERNAMES } from './resp-client'
 
 type RedisCliAuth = {
@@ -179,4 +181,43 @@ export async function isCompleteRdb(filePath: string): Promise<boolean> {
   } finally {
     await file.close()
   }
+}
+
+/**
+ * Swap a stopped database's dump.rdb for `backupPath`, keeping the old file as
+ * dump.rdb.before-restore. Returns that path, or undefined when there was no
+ * old file. The backup is staged first, so it may be the earlier safety copy
+ * itself, and a failure at any step leaves dump.rdb as it was.
+ */
+export async function replaceRdbFile(
+  backupPath: string,
+  targetPath: string,
+): Promise<string | undefined> {
+  let previousDataPath: string | undefined
+  await replaceFile(targetPath, async (stagedPath) => {
+    await copyFile(backupPath, stagedPath)
+    if (!existsSync(targetPath)) return
+    const safetyPath = `${targetPath}.before-restore`
+    try {
+      await replaceFile(safetyPath, (path) => copyFile(targetPath, path))
+    } catch (error) {
+      throw new Error(
+        `Could not keep a copy of the current data at ${safetyPath}, so nothing was restored: ${error instanceof Error ? error.message : String(error)}. Free up disk space or fix the folder permissions, then restore again.`,
+      )
+    }
+    previousDataPath = safetyPath
+  })
+  return previousDataPath
+}
+
+/** How to find and go back to the data an RDB restore replaced. */
+export function previousDataLines(
+  containerName: string,
+  previousDataPath: string,
+): string[] {
+  const dataPath = previousDataPath.replace(/\.before-restore$/, '')
+  return [
+    `Previous data kept at: ${previousDataPath}`,
+    `To go back to it (for example if the database will not start): run spindb stop ${containerName}, copy that file over ${dataPath}, then run spindb start ${containerName}`,
+  ]
 }

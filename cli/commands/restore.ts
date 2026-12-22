@@ -42,6 +42,7 @@ import {
   type RedisCopyProgress,
 } from '../../engines/redis/resp-client'
 import { parseRedisConnectionString } from '../../engines/redis'
+import { previousDataLines } from '../../engines/redis/cli-common'
 import {
   getDefaultUsername,
   loadCredentials,
@@ -236,6 +237,7 @@ export const restoreCommand = new Command('restore')
         const isRedisLike = engineName === 'redis' || engineName === 'valkey'
         const isQdrant = engineName === 'qdrant'
         let isRdbRestore = false
+        let previousDataPath: string | undefined
 
         if (isQdrant) {
           // Qdrant snapshot restore requires the container to be stopped
@@ -948,6 +950,7 @@ export const restoreCommand = new Command('restore')
           // on a literal FATAL in stderr, so a pg_restore that could not create
           // a single table (missing extension -> failed defaults -> skipped
           // COPY) reported success and exited 0.
+          previousDataPath = result.previousDataPath
           outcome = classifyRestoreOutcome(result)
 
           if (outcome.failed) {
@@ -1016,6 +1019,7 @@ export const restoreCommand = new Command('restore')
               sourceType: options.fromUrl ? 'remote' : 'file',
               ...(remoteSource ? { remoteSource } : {}),
               ...(preSqlApplied ? { preSqlApplied: true } : {}),
+              ...(previousDataPath ? { previousDataPath } : {}),
               ...(options.withPrivileges ? { privilegesRestored: true } : {}),
               ...(outcome ? restoreDiagnosticsJson(outcome) : {}),
               connectionString,
@@ -1030,6 +1034,14 @@ export const restoreCommand = new Command('restore')
             console.log(
               chalk.gray(`  Load it with: spindb start ${containerName}`),
             )
+          }
+          if (previousDataPath) {
+            for (const line of previousDataLines(
+              containerName,
+              previousDataPath,
+            )) {
+              console.log(chalk.gray(`  ${line}`))
+            }
           }
           console.log()
           console.log(chalk.gray('  Connection string:'))

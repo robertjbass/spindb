@@ -7,7 +7,7 @@
 
 import { spawn } from 'child_process'
 import { once } from 'events'
-import { copyFile, open, readFile } from 'fs/promises'
+import { open, readFile } from 'fs/promises'
 import { existsSync, statSync, createReadStream } from 'fs'
 import { createInterface } from 'readline'
 import { join } from 'path'
@@ -18,7 +18,6 @@ import {
 } from '../../core/credential-manager'
 import { logDebug } from '../../core/error-handler'
 import { detectLibraryError } from '../../core/library-env'
-import { replaceFile } from '../../core/replace-file'
 import { getRedisCliPath, REDIS_CLI_NOT_FOUND_ERROR } from './cli-utils'
 import {
   buildRedisCliArgs,
@@ -27,6 +26,7 @@ import {
   type RedisCliAuth,
   isAppendOnlyEnabled,
   isCompleteRdb,
+  replaceRdbFile,
 } from './cli-common'
 import { configHasInclude } from './online-branch'
 import { Engine, type BackupFormat, type RestoreResult } from '../../types'
@@ -407,16 +407,13 @@ async function restoreRdbBackup(
     )
   }
 
-  // The database is stopped, so dump.rdb is the only copy of its data: replace
-  // it in one step, never leaving it half-written.
-  await replaceFile(targetPath, (temporaryPath) =>
-    copyFile(backupPath, temporaryPath),
-  )
+  const previousDataPath = await replaceRdbFile(backupPath, targetPath)
 
   return {
     format: 'rdb',
     stdout: `Restored RDB to ${targetPath}. Restart Redis to load the data.`,
     code: 0,
+    ...(previousDataPath ? { previousDataPath } : {}),
   }
 }
 
