@@ -212,11 +212,12 @@ async function handleIconModeSettings(): Promise<void> {
   }
 
   // Save the new mode
-  if (!config.preferences) {
-    config.preferences = {}
-  }
-  config.preferences.iconMode = iconMode as IconMode
-  await configManager.save()
+  await configManager.update((fresh) => {
+    fresh.preferences = {
+      ...fresh.preferences,
+      iconMode: iconMode as IconMode,
+    }
+  })
   setCachedIconMode(iconMode as IconMode)
 
   console.log()

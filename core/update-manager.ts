@@ -65,12 +65,13 @@ export class UpdateManager {
       const latestVersion = await this.fetchLatestVersion()
       const currentVersion = this.getCurrentVersion()
 
-      config.update = {
-        ...config.update,
-        lastCheck: new Date().toISOString(),
-        latestVersion,
-      }
-      await configManager.save()
+      await configManager.update((fresh) => {
+        fresh.update = {
+          ...fresh.update,
+          lastCheck: new Date().toISOString(),
+          latestVersion,
+        }
+      })
 
       return {
         currentVersion,
@@ -292,12 +293,9 @@ export class UpdateManager {
   }
 
   async setAutoCheckEnabled(enabled: boolean): Promise<void> {
-    const config = await configManager.load()
-    config.update = {
-      ...config.update,
-      autoCheckEnabled: enabled,
-    }
-    await configManager.save()
+    await configManager.update((config) => {
+      config.update = { ...config.update, autoCheckEnabled: enabled }
+    })
   }
 
   private async fetchLatestVersion(): Promise<string> {

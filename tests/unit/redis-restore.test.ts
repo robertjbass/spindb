@@ -6,6 +6,10 @@ import {
   detectBackupFormat,
   parseConnectionString,
 } from '../../engines/redis/restore'
+import {
+  isAppendOnlyEnabled,
+  isCompleteRdb,
+} from '../../engines/redis/cli-common'
 import { assert, assertEqual } from '../utils/assertions'
 
 // Test fixtures
@@ -215,6 +219,39 @@ describe('Redis Restore', () => {
         !errorMessage.includes('secretpass'),
         'Error should not contain plain password',
       )
+    })
+  })
+
+  describe('isAppendOnlyEnabled', () => {
+    it('reads the last appendonly directive', () => {
+      assertEqual(isAppendOnlyEnabled('appendonly yes\n'), true, 'enabled')
+      assertEqual(
+        isAppendOnlyEnabled('appendonly yes\nAppendOnly "no"\n'),
+        false,
+        'last one wins',
+      )
+      assertEqual(
+        isAppendOnlyEnabled('# appendonly yes\nappendonlydir yes\n'),
+        false,
+        'comments and other directives are ignored',
+      )
+    })
+  })
+
+  describe('isCompleteRdb', () => {
+    it('refuses a snapshot that was cut off', async () => {
+      const whole = Buffer.concat([
+        Buffer.from('REDIS0012'),
+        Buffer.from([0xfe, 0x00, 0x00, 0x01, 0x61, 0x01, 0x62]),
+        Buffer.from([0xff]),
+        Buffer.alloc(8, 1),
+      ])
+      const wholePath = join(testDir, 'whole.rdb')
+      const cutPath = join(testDir, 'cut.rdb')
+      await writeFile(wholePath, whole)
+      await writeFile(cutPath, whole.subarray(0, whole.length - 3))
+      assertEqual(await isCompleteRdb(wholePath), true, 'whole file')
+      assertEqual(await isCompleteRdb(cutPath), false, 'cut-off file')
     })
   })
 })

@@ -15,6 +15,7 @@ import { createSpinner } from '../ui/spinner'
 import { uiSuccess, uiError, uiWarning } from '../ui/theme'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import { paths } from '../../config/paths'
 import { getMissingDependencies } from '../../core/dependency-manager'
 import { getDumpToolName } from '../../config/engines-registry'
 import { platformService } from '../../core/platform-service'
@@ -234,6 +235,7 @@ export const restoreCommand = new Command('restore')
         // We defer the running check until after format detection for Redis/Valkey
         const isRedisLike = engineName === 'redis' || engineName === 'valkey'
         const isQdrant = engineName === 'qdrant'
+        let isRdbRestore = false
 
         if (isQdrant) {
           // Qdrant snapshot restore requires the container to be stopped
@@ -663,6 +665,7 @@ export const restoreCommand = new Command('restore')
             engine: engineName,
           })
           const isRdbFormat = format.format === 'rdb'
+          isRdbRestore = isRdbFormat
 
           if (isRdbFormat && running) {
             const msg = `Container "${containerName}" must be stopped for RDB restore. Run: spindb stop ${containerName}`
@@ -689,6 +692,20 @@ export const restoreCommand = new Command('restore')
         const databaseExists =
           config.databases && config.databases.includes(databaseName)
 
+        // An RDB snapshot replaces every numbered database, so any saved data in
+        // the container counts, whichever database was named.
+        const replacesSavedData =
+          isRdbRestore &&
+          existsSync(
+            join(
+              paths.getContainerDataPath(containerName, { engine: engineName }),
+              'dump.rdb',
+            ),
+          )
+        const overwriteWarning = replacesSavedData
+          ? `"${containerName}" already holds data, and an RDB snapshot replaces every database in it (0-15).`
+          : `Database "${databaseName}" already exists.`
+
         // --into-existing requires the database to already exist - it never
         // creates one (that is the destructive path's job) and it never drops
         // it. Fail clearly rather than silently doing nothing.
@@ -704,13 +721,13 @@ export const restoreCommand = new Command('restore')
 
         // The drop+recreate path is destructive; --into-existing skips it
         // entirely and restores into the live database in place.
-        if (databaseExists && !options.intoExisting) {
+        if ((databaseExists || replacesSavedData) && !options.intoExisting) {
           if (!options.force) {
             // In JSON mode, just error out - no interactive prompts
             if (options.json) {
               console.log(
                 JSON.stringify({
-                  error: `Database "${databaseName}" already exists. Use --force to overwrite.`,
+                  error: `${overwriteWarning} Use --force to overwrite.`,
                 }),
               )
               process.exit(1)
@@ -718,14 +735,12 @@ export const restoreCommand = new Command('restore')
 
             // Interactive mode - prompt for confirmation
             console.log()
-            console.log(
-              chalk.yellow(
-                `  Warning: Database "${databaseName}" already exists.`,
-              ),
-            )
+            console.log(chalk.yellow(`  Warning: ${overwriteWarning}`))
             console.log(
               chalk.gray(
-                '  This operation will drop and recreate the database.',
+                isRdbRestore
+                  ? '  This operation will replace all of its data.'
+                  : '  This operation will drop and recreate the database.',
               ),
             )
             console.log()
@@ -741,47 +756,51 @@ export const restoreCommand = new Command('restore')
             }
           }
 
-          // Drop existing database (tracking entry stays - we're recreating same name)
-          const dropSpinner = createSpinner(
-            `Dropping existing database "${databaseName}"...`,
-          )
-          dropSpinner.start()
+          // An RDB restore swaps the data file of a stopped database, so there is
+          // no server to clear first and the swap already replaces everything.
+          if (!isRdbRestore) {
+            // Drop existing database (tracking entry stays - we're recreating same name)
+            const dropSpinner = createSpinner(
+              `Dropping existing database "${databaseName}"...`,
+            )
+            dropSpinner.start()
 
-          try {
-            await engine.prepareRestore(config)
-            await engine.dropDatabase(config, databaseName)
-            // Don't remove from tracking - the database name stays the same
-            // and addDatabase() is idempotent, so tracking remains valid
-            dropSpinner.succeed(`Dropped database "${databaseName}"`)
-          } catch (dropErr) {
-            dropSpinner.fail('Failed to drop database')
+            try {
+              await engine.prepareRestore(config)
+              await engine.dropDatabase(config, databaseName)
+              // Don't remove from tracking - the database name stays the same
+              // and addDatabase() is idempotent, so tracking remains valid
+              dropSpinner.succeed(`Dropped database "${databaseName}"`)
+            } catch (dropErr) {
+              dropSpinner.fail('Failed to drop database')
 
-            // What the server actually said. This used to rethrow into the
-            // outer handler, which prints only the message - and exec's
-            // message is "Command failed: <the whole psql command line>", so
-            // the reason (a session still attached, a permission the caller
-            // does not have, a template database) never reached anyone. A
-            // cloud migration failed three times in a row on exactly this,
-            // with nothing to go on.
-            const thrown = describeThrown(dropErr)
-            const message = `Failed to drop database "${databaseName}": ${thrown.message}`
-            if (options.json) {
-              console.log(
-                JSON.stringify({
-                  error: message,
-                  ...(thrown.name ? { errorName: thrown.name } : {}),
-                  ...(thrown.code ? { errorCode: thrown.code } : {}),
-                  phase: 'drop-target',
-                }),
-              )
-            } else {
-              // Label AND detail on stderr, so a pipe keeps them together.
-              console.error(
-                uiError(`Failed to drop database "${databaseName}"`),
-              )
-              console.error(chalk.gray(`  ${thrown.message}`))
+              // What the server actually said. This used to rethrow into the
+              // outer handler, which prints only the message - and exec's
+              // message is "Command failed: <the whole psql command line>", so
+              // the reason (a session still attached, a permission the caller
+              // does not have, a template database) never reached anyone. A
+              // cloud migration failed three times in a row on exactly this,
+              // with nothing to go on.
+              const thrown = describeThrown(dropErr)
+              const message = `Failed to drop database "${databaseName}": ${thrown.message}`
+              if (options.json) {
+                console.log(
+                  JSON.stringify({
+                    error: message,
+                    ...(thrown.name ? { errorName: thrown.name } : {}),
+                    ...(thrown.code ? { errorCode: thrown.code } : {}),
+                    phase: 'drop-target',
+                  }),
+                )
+              } else {
+                // Label AND detail on stderr, so a pipe keeps them together.
+                console.error(
+                  uiError(`Failed to drop database "${databaseName}"`),
+                )
+                console.error(chalk.gray(`  ${thrown.message}`))
+              }
+              process.exit(1)
             }
-            process.exit(1)
           }
         }
 
@@ -819,26 +838,32 @@ export const restoreCommand = new Command('restore')
             // drop what THIS restore created, never the caller's prior data. For
             // restoreCreatesDatabase engines the flag must stay true so a
             // partially-imported database is still cleaned up on failure.
-            databaseCreated = true
+            // An RDB restore swaps one file in a single step, so a failure leaves
+            // a database that already existed exactly as it was.
+            databaseCreated = !(isRdbRestore && databaseExists)
             dbSpinner.succeed(`Database "${databaseName}" ready`)
 
             // File-based engines (SQLite, DuckDB) don't need database tracking
             // They use a registry and the file IS the database
             if (!isFileBasedEngine(engineName)) {
-              // Register rollback to drop database if restore fails
-              tx.addRollback({
-                description: `Drop database "${databaseName}"`,
-                execute: async () => {
-                  try {
-                    await engine.dropDatabase(config, databaseName)
-                    logDebug(`Rolled back: dropped database "${databaseName}"`)
-                  } catch (dropErr) {
-                    logDebug(
-                      `Failed to drop database during rollback: ${dropErr instanceof Error ? dropErr.message : String(dropErr)}`,
-                    )
-                  }
-                },
-              })
+              // Register rollback to drop database if restore fails (an RDB
+              // restore runs with the server stopped, so nothing can be dropped)
+              if (!isRdbRestore)
+                tx.addRollback({
+                  description: `Drop database "${databaseName}"`,
+                  execute: async () => {
+                    try {
+                      await engine.dropDatabase(config, databaseName)
+                      logDebug(
+                        `Rolled back: dropped database "${databaseName}"`,
+                      )
+                    } catch (dropErr) {
+                      logDebug(
+                        `Failed to drop database during rollback: ${dropErr instanceof Error ? dropErr.message : String(dropErr)}`,
+                      )
+                    }
+                  },
+                })
 
               await containerManager.addDatabase(containerName, databaseName)
 
@@ -1001,6 +1026,11 @@ export const restoreCommand = new Command('restore')
         } else {
           console.log()
           console.log(uiSuccess(`Database "${databaseName}" restored`))
+          if (isRdbRestore) {
+            console.log(
+              chalk.gray(`  Load it with: spindb start ${containerName}`),
+            )
+          }
           console.log()
           console.log(chalk.gray('  Connection string:'))
           console.log(chalk.cyan(`  ${connectionString}`))
