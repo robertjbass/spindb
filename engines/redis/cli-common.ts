@@ -1,5 +1,5 @@
 import { existsSync } from 'fs'
-import { copyFile, open, readFile } from 'fs/promises'
+import { copyFile, open, readFile, stat } from 'fs/promises'
 import { basename, dirname } from 'path'
 import { getLibraryEnv } from '../../core/library-env'
 import { replaceFile } from '../../core/replace-file'
@@ -276,4 +276,35 @@ export function previousDataLines(
     `Previous data kept at: ${previousDataPath}`,
     `To go back to it (for example if the database will not start): run spindb stop ${containerName}, copy that file over ${dataPath}, then run spindb start ${containerName}`,
   ]
+}
+
+/**
+ * Call before BGSAVE; call the returned function once the save has finished. It
+ * throws unless that save wrote `rdbPath`. An engine set to another dbfilename
+ * or dir writes elsewhere, and an old dump.rdb left here must never be handed
+ * out as a new backup. The file is checked, not the config, because a running
+ * engine can differ from its config file.
+ */
+export async function expectNewRdbFile(
+  rdbPath: string,
+  engineLabel: string,
+): Promise<() => Promise<void>> {
+  // Each save writes a new file and renames it into place.
+  async function readVersion(): Promise<string | null> {
+    try {
+      const info = await stat(rdbPath, { bigint: true })
+      return `${info.ino}:${info.size}:${info.mtimeNs}`
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+      throw error
+    }
+  }
+  const before = await readVersion()
+  return async () => {
+    const after = await readVersion()
+    if (after !== null && after !== before) return
+    throw new Error(
+      `${engineLabel} saved its data, but not to ${rdbPath}, so no backup was written. Check "dbfilename" and "dir" in its config: SpinDB backs up dump.rdb in the container's data folder. If they are correct, try again.`,
+    )
+  }
 }

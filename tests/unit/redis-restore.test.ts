@@ -1,5 +1,5 @@
 import { describe, it, before, after } from 'node:test'
-import { mkdir, readFile, rm, writeFile } from 'fs/promises'
+import { mkdir, readFile, rename, rm, writeFile } from 'fs/promises'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import {
@@ -9,6 +9,7 @@ import {
 } from '../../engines/redis/restore'
 import {
   assertDumpRdbWillLoad,
+  expectNewRdbFile,
   isAppendOnlyEnabled,
   isCompleteRdb,
 } from '../../engines/redis/cli-common'
@@ -324,6 +325,35 @@ describe('Redis Restore', () => {
       await mkdir(unreadable)
       const outcome = await check(unreadable)
       assert(outcome.includes('Could not read'), outcome)
+    })
+  })
+
+  // Backup side of the same rule: only a file the engine really uses counts.
+  describe('expectNewRdbFile', () => {
+    async function passes(check: () => Promise<void>): Promise<boolean> {
+      try {
+        await check()
+        return true
+      } catch {
+        return false
+      }
+    }
+
+    it('accepts dump.rdb only when the save rewrote it', async () => {
+      const dump = join(testDir, 'backup-dump.rdb')
+      const missing = await expectNewRdbFile(dump, 'Redis')
+      assertEqual(await passes(missing), false, 'never written')
+
+      await writeFile(dump, 'same size')
+      assertEqual(await passes(missing), true, 'first save')
+
+      const stale = await expectNewRdbFile(dump, 'Redis')
+      assertEqual(await passes(stale), false, 'old file left in place')
+
+      // What BGSAVE does: write a temporary file, then rename it over.
+      await writeFile(`${dump}.tmp`, 'size same')
+      await rename(`${dump}.tmp`, dump)
+      assertEqual(await passes(stale), true, 'rewritten by the save')
     })
   })
 })
