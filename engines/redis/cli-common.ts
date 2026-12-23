@@ -210,7 +210,7 @@ export async function replaceRdbFile(
   return previousDataPath
 }
 
-/** How to find and go back to the data an RDB restore replaced. */
+/** How to find and go back to the data a whole-instance restore replaced. */
 export function previousDataLines(
   containerName: string,
   previousDataPath: string,
@@ -218,6 +218,6 @@ export function previousDataLines(
   const dataPath = previousDataPath.replace(/\.before-restore$/, '')
   return [
     `Previous data kept at: ${previousDataPath}`,
-    `To go back to it (for example if the database will not start): run spindb stop ${containerName}, copy that file over ${dataPath}, then run spindb start ${containerName}`,
+    `To go back to it (for example if the database will not start): run spindb stop ${containerName}, put it back as ${dataPath}, then run spindb start ${containerName}`,
   ]
 }

@@ -90,7 +90,16 @@ async function snapshotSqlite(options: {
   try {
     await execFileAsync(
       binary,
-      ['-init', devNull, '-readonly', source, '.backup snapshot'],
+      // The open read transaction pins one version of the data: without it the
+      // backup starts over whenever another process writes, and can stall.
+      [
+        '-init',
+        devNull,
+        '-readonly',
+        source,
+        'BEGIN; SELECT count(*) FROM sqlite_schema;',
+        '.backup snapshot',
+      ],
       { cwd: workDir },
     )
     return snapshot
