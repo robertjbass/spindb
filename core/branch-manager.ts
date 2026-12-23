@@ -20,7 +20,7 @@
  * register a new entry rather than copying a server data dir).
  */
 
-import { existsSync, statSync } from 'fs'
+import { existsSync } from 'fs'
 import { copyFile, mkdir, rename, rm } from 'fs/promises'
 import { execFile } from 'child_process'
 import { promisify } from 'util'
@@ -32,6 +32,7 @@ import { processManager } from './process-manager'
 import { startContainerWithRetry } from './start-with-retry'
 import { cloneDirectory, type CopyMethod } from './cow-copy'
 import { logDebug } from './error-handler'
+import { isFileLockedError, walSiblings, walSize } from './file-database'
 import { isZombieProcess } from './process-liveness'
 import { getEngine } from '../engines'
 import { sqliteRegistry } from '../engines/sqlite/registry'
@@ -46,52 +47,10 @@ import { Engine, isFileBasedEngine, isRemoteContainer } from '../types'
 
 const execFileAsync = promisify(execFile)
 
-/**
- * Write-ahead-log siblings of a file-based database's backing file. SQLite in
- * WAL mode keeps un-checkpointed writes in `<file>-wal` (with `<file>-shm` as
- * the shared-memory index); DuckDB keeps them in `<file>.wal`.
- */
-function walSiblings(engine: FileBasedEngine, filePath: string): string[] {
-  return engine === Engine.SQLite
-    ? [`${filePath}-wal`, `${filePath}-shm`]
-    : [`${filePath}.wal`]
-}
-
-/** Bytes in a database's write-ahead log, or null when it is absent or empty. */
-function walSize(walPath: string): number | null {
-  try {
-    const { size } = statSync(walPath)
-    return size > 0 ? size : null
-  } catch {
-    return null
-  }
-}
-
 /** Does this database have un-checkpointed writes sitting outside its main file? */
 function hasPendingWal(engine: FileBasedEngine, filePath: string): boolean {
   const wal = engine === Engine.SQLite ? `${filePath}-wal` : `${filePath}.wal`
   return walSize(wal) !== null
-}
-
-/**
- * Does this error mean "another process has the file open"?
- *
- * Windows locks an open database file exclusively, so `fs.copyFile` on a DuckDB
- * file a writer still holds fails with EBUSY. POSIX has no such restriction,
- * which is why the same branch succeeds on macOS and Linux. EPERM/EACCES are
- * only read as a lock ON WINDOWS: on POSIX they mean a genuine permission
- * problem and must keep surfacing as one.
- */
-export function isFileLockedError(error: unknown): boolean {
-  const code = (error as NodeJS.ErrnoException | null)?.code
-  if (code === 'EBUSY') return true
-  if (process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES')) {
-    return true
-  }
-  const message = error instanceof Error ? error.message : String(error)
-  return /\bEBUSY\b|resource busy or locked|being used by another process/i.test(
-    message,
-  )
 }
 
 function isMissingFileError(error: unknown): boolean {
