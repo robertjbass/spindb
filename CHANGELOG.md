@@ -10,6 +10,8 @@
 
 - Restoring a binary backup into a libSQL container from the command line or the menu always failed, because it tried to drop the database first, which libSQL does not support.
 - Copying a SQLite database no longer stalls while another process keeps writing to it.
+- `spindb backup --format rdb` on Redis or Valkey could copy an old `dump.rdb` and report it as a new backup when the engine saves under another file name or folder. It now succeeds only if the save it asked for rewrote `dump.rdb`; otherwise it fails and writes nothing.
+- Restoring an RDB snapshot into a Redis or Valkey container with a custom `dbfilename` reported success while the engine kept loading the other file. It is now refused before anything changes, with the steps to fix it. A config file that exists but cannot be read also stops the restore with nothing changed.
 
 ## [0.82.7] - 2026-12-23
 
