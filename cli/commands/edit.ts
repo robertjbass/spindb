@@ -1,7 +1,7 @@
 import { Command } from 'commander'
 import chalk from 'chalk'
 import inquirer from 'inquirer'
-import { existsSync, mkdirSync, statSync } from 'fs'
+import { existsSync, lstatSync, mkdirSync, statSync, unlinkSync } from 'fs'
 import { dirname, resolve, basename, join } from 'path'
 import { homedir } from 'os'
 import { containerManager } from '../../core/container-manager'
@@ -528,6 +528,16 @@ export const editCommand = new Command('edit')
             const fileEngine =
               config.engine === Engine.DuckDB ? Engine.DuckDB : Engine.SQLite
             const state = fileDatabaseState(fileEngine, originalPath)
+            // Overwriting a symlink replaces the link, never the database it
+            // points to. The link may also be this container's own path.
+            const link = lstatSync(newPath, { throwIfNoEntry: false })
+            const own = lstatSync(originalPath)
+            if (
+              link?.isSymbolicLink() &&
+              !(link.ino === own.ino && link.dev === own.dev)
+            ) {
+              unlinkSync(newPath)
+            }
             await getEngine(config.engine).backup(config, newPath, {
               database: originalPath,
               format: 'binary',
