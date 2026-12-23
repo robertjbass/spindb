@@ -48,6 +48,7 @@ import {
   header,
   uiSuccess,
   uiError,
+  uiInfo,
   uiWarning,
   connectionBox,
   formatBytes,
@@ -391,6 +392,26 @@ export async function handleCreateForRestore(): Promise<{
   console.log()
 
   return { name: containerName, config }
+}
+
+/**
+ * A SQL dump only adds to what a libSQL database already holds, and libSQL has
+ * no way to drop the database first, so the menu's promise to overwrite it
+ * would not be kept.
+ */
+async function refuseLibsqlSqlDump(backupPath: string): Promise<void> {
+  console.log()
+  console.log(
+    uiError(
+      'A SQL dump cannot replace a libSQL database, so nothing was changed.',
+    ),
+  )
+  console.log(
+    uiInfo(
+      `Turn it into a SQLite file first: sqlite3 restored.db < "${backupPath}". Then restore restored.db.`,
+    ),
+  )
+  await pressEnterToContinue()
 }
 
 export async function handleRestore(): Promise<void> {
@@ -827,6 +848,11 @@ export async function handleRestore(): Promise<void> {
 
     const format = await engine.detectBackupFormat(backupPath)
     detectSpinner.succeed(`Detected: ${format.description}`)
+
+    if (config.engine === 'libsql' && format.format !== 'binary') {
+      await refuseLibsqlSqlDump(backupPath)
+      return
+    }
 
     // For Redis .redis text files, ask about merge vs replace behavior
     let flushBeforeRestore = false
@@ -1476,6 +1502,10 @@ export async function handleRestoreForContainer(
   }
 
   if (config.engine === 'libsql') {
+    if (format.format !== 'binary') {
+      await refuseLibsqlSqlDump(backupPath)
+      return
+    }
     const confirmed = await promptConfirm(
       `This will overwrite all data in "${databaseName}". Continue?`,
       false,
