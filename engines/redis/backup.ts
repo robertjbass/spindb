@@ -20,6 +20,7 @@ import { getRedisCliPath, REDIS_CLI_NOT_FOUND_ERROR } from './cli-utils'
 import {
   buildRedisCliArgs,
   buildRedisCliEnv,
+  expectNewRdbFile,
   hasRedisCliError,
   type RedisCliAuth,
 } from './cli-common'
@@ -325,6 +326,12 @@ async function createRdbBackup(
     ? { username: creds.username, password: creds.password }
     : undefined
 
+  const rdbPath = join(
+    paths.getContainerDataPath(name, { engine: 'redis' }),
+    'dump.rdb',
+  )
+  const assertNewRdbFile = await expectNewRdbFile(rdbPath, 'Redis')
+
   // Trigger background save
   let bgsaveResponse: string
   try {
@@ -392,15 +399,7 @@ async function createRdbBackup(
     throw new Error('BGSAVE timed out after 60 seconds')
   }
 
-  // Get the RDB file path from Redis data directory
-  const dataDir = paths.getContainerDataPath(name, { engine: 'redis' })
-  const rdbPath = join(dataDir, 'dump.rdb')
-
-  if (!existsSync(rdbPath)) {
-    throw new Error(
-      `RDB file not found at ${rdbPath} after BGSAVE. Check Redis configuration.`,
-    )
-  }
+  await assertNewRdbFile()
 
   // Ensure output directory exists
   const outputDir = dirname(outputPath)
