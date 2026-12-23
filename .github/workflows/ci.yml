@@ -1857,6 +1857,10 @@ jobs:
       - name: Install LibSQL via SpinDB
         run: pnpm start engines download libsql 0.24
 
+      # The SQLite import test needs FTS5, which a runner's own sqlite3 can lack
+      - name: Install SQLite via SpinDB
+        run: pnpm start engines download sqlite 3
+
       - name: Show installed engines
         run: pnpm start engines list
 
