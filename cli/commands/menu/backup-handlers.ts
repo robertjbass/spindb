@@ -708,13 +708,15 @@ export async function handleRestore(): Promise<void> {
 
     // Redis uses numbered databases 0-15, so "create new" doesn't apply
     const isRedis = config.engine === 'redis'
+    // One database per instance: nothing to choose, drop or create
+    const isSingleDatabase = isRedis || config.engine === 'libsql'
 
     // Restore mode selection
     type RestoreMode = 'new' | 'replace' | '__back__'
     let restoreMode: RestoreMode
 
-    if (isRedis) {
-      // Redis: Always restore to existing database (0-15)
+    if (isSingleDatabase) {
+      // Always restore over the existing database
       restoreMode = 'replace'
     } else {
       const result = await escapeablePrompt<{ restoreMode: RestoreMode }>([
@@ -800,8 +802,7 @@ export async function handleRestore(): Promise<void> {
         continue // Return to container selection
       }
 
-      // Redis doesn't need drop/create - databases 0-15 always exist
-      if (!isRedis) {
+      if (!isSingleDatabase) {
         // Drop the existing database before restore
         console.log()
         const dropSpinner = createSpinner(
@@ -852,8 +853,7 @@ export async function handleRestore(): Promise<void> {
       flushBeforeRestore = restoreBehavior === 'replace'
     }
 
-    // Redis doesn't need createDatabase - databases 0-15 always exist
-    if (!isRedis) {
+    if (!isSingleDatabase) {
       const dbSpinner = createSpinner(`Creating database "${databaseName}"...`)
       dbSpinner.start()
 
@@ -1357,13 +1357,15 @@ export async function handleRestoreForContainer(
 
   // Redis uses numbered databases 0-15, so "create new" doesn't apply
   const isRedis = config.engine === 'redis'
+  // One database per instance: nothing to choose, drop or create
+  const isSingleDatabase = isRedis || config.engine === 'libsql'
 
   // Restore mode selection
   type RestoreMode = 'new' | 'replace' | '__back__'
   let restoreMode: RestoreMode
 
-  if (isRedis) {
-    // Redis: Always restore to existing database (0-15)
+  if (isSingleDatabase) {
+    // Always restore over the existing database
     restoreMode = 'replace'
   } else {
     const result = await escapeablePrompt<{ restoreMode: RestoreMode }>([

@@ -230,13 +230,19 @@ export const restoreCommand = new Command('restore')
 
         // Check if container needs to be running for restore
         // - File-based engines (SQLite, DuckDB) don't need to be running
+        // - libSQL files replace the whole instance, running or stopped (a SQL
+        //   dump needs it running, checked after format detection)
         // - Redis/Valkey RDB restore requires container to be STOPPED (text format needs running)
         // - Qdrant snapshot restore requires container to be STOPPED
         // - All other engines require container to be running
         // We defer the running check until after format detection for Redis/Valkey
         const isRedisLike = engineName === 'redis' || engineName === 'valkey'
         const isQdrant = engineName === 'qdrant'
+        const isLibsql = engineName === 'libsql'
         let isRdbRestore = false
+        // The restore replaces everything the container holds, so there is no
+        // database to drop or create first.
+        let replacesInstance = false
         let previousDataPath: string | undefined
 
         if (isQdrant) {
@@ -256,7 +262,11 @@ export const restoreCommand = new Command('restore')
             }
             process.exit(1)
           }
-        } else if (!isFileBasedEngine(engineName) && !isRedisLike) {
+        } else if (
+          !isFileBasedEngine(engineName) &&
+          !isRedisLike &&
+          !isLibsql
+        ) {
           const running = await processManager.isRunning(containerName, {
             engine: engineName,
           })
@@ -638,6 +648,8 @@ export const restoreCommand = new Command('restore')
           // The file IS the database, so use the container name
           if (isFileBasedEngine(engineName)) {
             databaseName = containerName
+          } else if (isLibsql) {
+            databaseName = config.database
           } else {
             databaseName = await promptDatabaseName(containerName, engineName)
           }
@@ -668,6 +680,7 @@ export const restoreCommand = new Command('restore')
           })
           const isRdbFormat = format.format === 'rdb'
           isRdbRestore = isRdbFormat
+          replacesInstance = isRdbFormat
 
           if (isRdbFormat && running) {
             const msg = `Container "${containerName}" must be stopped for RDB restore. Run: spindb stop ${containerName}`
@@ -681,6 +694,22 @@ export const restoreCommand = new Command('restore')
 
           if (!isRdbFormat && !running) {
             const msg = `Container "${containerName}" is not running. Start it first for text format restore.`
+            if (options.json) {
+              console.log(JSON.stringify({ error: msg }))
+            } else {
+              console.error(uiError(msg))
+            }
+            process.exit(1)
+          }
+        }
+
+        if (isLibsql) {
+          replacesInstance = format.format === 'binary'
+          const running = await processManager.isRunning(containerName, {
+            engine: engineName,
+          })
+          if (!replacesInstance && !running) {
+            const msg = `Container "${containerName}" is not running. Start it first to restore a SQL dump.`
             if (options.json) {
               console.log(JSON.stringify({ error: msg }))
             } else {
@@ -740,7 +769,7 @@ export const restoreCommand = new Command('restore')
             console.log(chalk.yellow(`  Warning: ${overwriteWarning}`))
             console.log(
               chalk.gray(
-                isRdbRestore
+                replacesInstance
                   ? '  This operation will replace all of its data.'
                   : '  This operation will drop and recreate the database.',
               ),
@@ -758,9 +787,9 @@ export const restoreCommand = new Command('restore')
             }
           }
 
-          // An RDB restore swaps the data file of a stopped database, so there is
-          // no server to clear first and the swap already replaces everything.
-          if (!isRdbRestore) {
+          // A whole-instance restore swaps the data files in one step, so there is
+          // nothing to clear first and the swap already replaces everything.
+          if (!replacesInstance) {
             // Drop existing database (tracking entry stays - we're recreating same name)
             const dropSpinner = createSpinner(
               `Dropping existing database "${databaseName}"...`,
@@ -829,7 +858,7 @@ export const restoreCommand = new Command('restore')
             // so pre-creating it here makes the import fail "already exists". For
             // those engines, skip createDatabase - the DROP above already cleared
             // any existing database, and the engine restore creates it fresh.
-            if (!restoreCreatesDatabase(engineName)) {
+            if (!restoreCreatesDatabase(engineName) && !replacesInstance) {
               await engine.createDatabase(config, databaseName)
             }
             // databaseCreated is true for BOTH paths: this restore owns the
@@ -840,17 +869,17 @@ export const restoreCommand = new Command('restore')
             // drop what THIS restore created, never the caller's prior data. For
             // restoreCreatesDatabase engines the flag must stay true so a
             // partially-imported database is still cleaned up on failure.
-            // An RDB restore swaps one file in a single step, so a failure leaves
+            // A whole-instance restore swaps files in one step, so a failure leaves
             // a database that already existed exactly as it was.
-            databaseCreated = !(isRdbRestore && databaseExists)
+            databaseCreated = !(replacesInstance && databaseExists)
             dbSpinner.succeed(`Database "${databaseName}" ready`)
 
             // File-based engines (SQLite, DuckDB) don't need database tracking
             // They use a registry and the file IS the database
             if (!isFileBasedEngine(engineName)) {
-              // Register rollback to drop database if restore fails (an RDB
-              // restore runs with the server stopped, so nothing can be dropped)
-              if (!isRdbRestore)
+              // Register rollback to drop database if restore fails (a
+              // whole-instance restore puts the old files back by itself)
+              if (!replacesInstance)
                 tx.addRollback({
                   description: `Drop database "${databaseName}"`,
                   execute: async () => {

@@ -1,4 +1,4 @@
-import { generateKeyPairSync, sign } from 'crypto'
+import { generateKeyPairSync } from 'crypto'
 import { spawn, type SpawnOptions } from 'child_process'
 import { existsSync, openSync, closeSync } from 'fs'
 import { mkdir, writeFile, readFile, unlink, stat } from 'fs/promises'
@@ -30,6 +30,7 @@ import {
   restoreBackup,
 } from './restore'
 import { createBackup } from './backup'
+import { createJwt } from './jwt'
 import { buildSqldArgs } from './sqld-args'
 import { libsqlQuery, hranaValueToJs, libsqlApiRequest } from './api-client'
 import {
@@ -66,32 +67,6 @@ async function loadAuthToken(
   const username = getDefaultUsername(Engine.LibSQL)
   const creds = await loadCredentials(containerName, Engine.LibSQL, username)
   return creds?.apiKey ?? undefined
-}
-
-/** Default JWT TTL: 10 years (effectively non-expiring for local dev) */
-const DEFAULT_JWT_TTL_SECONDS = 10 * 365 * 24 * 60 * 60
-
-/**
- * Create a JWT token signed with an Ed25519 private key.
- * Header: {"alg":"EdDSA","typ":"JWT"}
- * Payload: {"a":"rw","exp":...} (read-write access with expiration)
- */
-function createJwt(
-  privateKey: ReturnType<typeof generateKeyPairSync>['privateKey'],
-  ttlSeconds = DEFAULT_JWT_TTL_SECONDS,
-): string {
-  const header = Buffer.from(
-    JSON.stringify({ alg: 'EdDSA', typ: 'JWT' }),
-  ).toString('base64url')
-  const exp = Math.floor(Date.now() / 1000) + ttlSeconds
-  const payload = Buffer.from(JSON.stringify({ a: 'rw', exp })).toString(
-    'base64url',
-  )
-  const signingInput = `${header}.${payload}`
-  const signature = sign(null, Buffer.from(signingInput), privateKey).toString(
-    'base64url',
-  )
-  return `${signingInput}.${signature}`
 }
 
 export class LibSQLEngine extends BaseEngine {
@@ -207,6 +182,17 @@ export class LibSQLEngine extends BaseEngine {
     )
   }
 
+  /** The sqld this container runs: its stored binary, else its version's. */
+  private async resolveSqld(container: ContainerConfig): Promise<string> {
+    const { binaryPath, version } = container
+    if (binaryPath) {
+      const ext = platformService.getExecutableExtension()
+      const serverPath = join(binaryPath, 'bin', `sqld${ext}`)
+      if (existsSync(serverPath)) return serverPath
+    }
+    return this.getSqldServerPath(version)
+  }
+
   async getSqldPath(version?: string): Promise<string> {
     const cached = await configManager.getBinaryPath('sqld')
     if (cached && existsSync(cached)) {
@@ -242,7 +228,7 @@ export class LibSQLEngine extends BaseEngine {
     container: ContainerConfig,
     onProgress?: ProgressCallback,
   ): Promise<{ port: number; connectionString: string }> {
-    const { name, port, version, binaryPath } = container
+    const { name, port, version } = container
 
     const alreadyRunning = await processManager.isRunning(name, {
       engine: ENGINE,
@@ -254,30 +240,7 @@ export class LibSQLEngine extends BaseEngine {
       }
     }
 
-    let sqldServer: string | null = null
-
-    if (binaryPath && existsSync(binaryPath)) {
-      const ext = platformService.getExecutableExtension()
-      const serverPath = join(binaryPath, 'bin', `sqld${ext}`)
-      if (existsSync(serverPath)) {
-        sqldServer = serverPath
-        logDebug(`Using stored binary path: ${sqldServer}`)
-      }
-    }
-
-    if (!sqldServer) {
-      try {
-        sqldServer = await this.getSqldServerPath(version)
-      } catch (error) {
-        const originalMessage =
-          error instanceof Error ? error.message : String(error)
-        throw new Error(
-          `libSQL ${version} is not installed. Run: spindb engines download libsql ${version}\n` +
-            `  Original error: ${originalMessage}`,
-        )
-      }
-    }
-
+    const sqldServer = await this.resolveSqld(container)
     logDebug(`Using sqld for version ${version}: ${sqldServer}`)
 
     const containerDir = paths.getContainerPath(name, { engine: ENGINE })
@@ -593,16 +556,20 @@ export class LibSQLEngine extends BaseEngine {
     backupPath: string,
     options?: { format?: string },
   ): Promise<RestoreResult> {
-    const containerDir = paths.getContainerPath(container.name, {
-      engine: ENGINE,
-    })
-    const dataDir = join(containerDir, 'data')
-
     return restoreBackup(backupPath, {
       containerName: container.name,
-      dataDir,
+      dataDir: paths.getContainerDataPath(container.name, { engine: ENGINE }),
       port: container.port,
       format: options?.format as 'sql' | 'binary' | undefined,
+      server: {
+        resolveSqld: () => this.resolveSqld(container),
+        isRunning: () =>
+          processManager.isRunning(container.name, { engine: ENGINE }),
+        stop: () => this.stop(container),
+        start: async () => {
+          await this.start(container)
+        },
+      },
     })
   }
 

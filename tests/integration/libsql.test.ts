@@ -7,6 +7,12 @@
  */
 
 import { describe, it, before, after } from 'node:test'
+import { rejects } from 'node:assert/strict'
+import { spawn } from 'child_process'
+import { existsSync } from 'fs'
+import { mkdtemp, readdir, rm, writeFile } from 'fs/promises'
+import { devNull, tmpdir } from 'os'
+import { join } from 'path'
 
 import {
   TEST_PORTS,
@@ -22,6 +28,8 @@ import { assert, assertEqual, assertTruthy } from '../utils/assertions'
 import { logDebug } from '../../core/error-handler'
 import { getDefaultUsername } from '../../core/credential-manager'
 import { containerManager } from '../../core/container-manager'
+import { paths } from '../../config/paths'
+import { platformService } from '../../core/platform-service'
 import { processManager } from '../../core/process-manager'
 import { getEngine } from '../../engines'
 import { Engine } from '../../types'
@@ -562,6 +570,141 @@ describe('libSQL Integration Tests', () => {
           .delete(targetName, { force: true })
           .catch(() => {})
       }
+    }
+  })
+
+  it('should restore an ordinary SQLite file, and refuse one it cannot serve', async (t) => {
+    const sqlite3 =
+      (await getEngine(Engine.SQLite).getSqlite3Path()) ??
+      (await platformService.findToolPath('sqlite3'))
+    if (!sqlite3) {
+      t.skip('sqlite3 is not installed')
+      return
+    }
+    const name = generateTestName('libsql-test-import')
+    const [port] = await findConsecutiveFreePorts(1, testPorts[1] + 1)
+    const engine = getEngine(ENGINE)
+    const dir = await mkdtemp(join(tmpdir(), 'spindb-libsql-import-'))
+    let writer: ReturnType<typeof spawn> | undefined
+    try {
+      await containerManager.create(name, {
+        engine: ENGINE,
+        version: TEST_VERSION,
+        port,
+        database: DATABASE,
+      })
+      await engine.initDataDir(name, TEST_VERSION, { port })
+      const config = (await containerManager.getConfig(name))!
+      await engine.start(config)
+      const created = await engine.createUser(config, {
+        username: getDefaultUsername(ENGINE),
+        password: '',
+      })
+      const authToken = created.apiKey!
+      await libsqlQuery(port, 'CREATE TABLE old_data (id INTEGER)', {
+        authToken,
+      })
+
+      // Page size 8192 (sqld aborts on it), WAL mode with rows that are only in
+      // the log, and one of each feature a plain copy could get wrong.
+      const file = join(dir, 'app.db')
+      const process = spawn(sqlite3, ['-init', devNull, file], {
+        stdio: ['pipe', 'pipe', 'inherit'],
+      })
+      writer = process
+      const committed = new Promise<void>((resolve) =>
+        process.stdout.on('data', (chunk) => {
+          if (String(chunk).includes('committed')) resolve()
+        }),
+      )
+      process.stdin.write(`
+        PRAGMA page_size = 8192; PRAGMA journal_mode = WAL;
+        PRAGMA wal_autocheckpoint = 0;
+        CREATE TABLE author (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+        CREATE TABLE post (id INTEGER PRIMARY KEY, author_id INTEGER REFERENCES author(id),
+          title TEXT, slug TEXT GENERATED ALWAYS AS (lower(title)) STORED);
+        CREATE TABLE kv (k TEXT PRIMARY KEY, v BLOB) WITHOUT ROWID;
+        CREATE TABLE no_key (v TEXT);
+        CREATE TABLE "odd ""name""" (n INTEGER);
+        CREATE VIRTUAL TABLE post_fts USING fts5(title);
+        CREATE TRIGGER post_ai AFTER INSERT ON post BEGIN
+          INSERT INTO post_fts(rowid, title) VALUES (new.id, new.title); END;
+        CREATE VIEW titles AS SELECT title FROM post;
+        INSERT INTO author VALUES (1, 'Ada');
+        INSERT INTO post(author_id, title) VALUES (1, 'Hello World'), (1, 'Second');
+        INSERT INTO kv VALUES ('blob', x'00ff10');
+        INSERT INTO no_key VALUES ('a'), ('b'), ('c');
+        DELETE FROM no_key WHERE v = 'a';
+        INSERT INTO "odd ""name""" VALUES (9007199254740993);
+        SELECT 'committed';
+      `)
+      await committed
+
+      const result = await engine.restore(config, file, { database: DATABASE })
+      assert(
+        existsSync(result.previousDataPath!),
+        'the replaced data must be kept',
+      )
+
+      async function one(sql: string): Promise<string> {
+        const { rows } = await libsqlQuery(port, sql, { authToken })
+        const cell = rows[0][0]
+        return cell.type === 'blob' ? cell.base64 : String(cell.value)
+      }
+      const checks: Array<[string, string]> = [
+        ['SELECT slug FROM post WHERE id = 1', 'hello world'],
+        ["SELECT count(*) FROM post_fts WHERE post_fts MATCH 'second'", '1'],
+        ["SELECT v FROM kv WHERE k = 'blob'", 'AP8Q'],
+        ['SELECT group_concat(rowid || v) FROM no_key', '2b,3c'],
+        ['SELECT n FROM "odd ""name"""', '9007199254740993'],
+        ['SELECT count(*) FROM titles', '2'],
+        ["SELECT count(*) FROM sqlite_master WHERE name = 'old_data'", '0'],
+        ["SELECT count(*) FROM sqlite_master WHERE name LIKE '%spindb%'", '0'],
+      ]
+      for (const [sql, expected] of checks) {
+        assertEqual(await one(sql), expected, sql)
+      }
+      await libsqlQuery(
+        port,
+        "INSERT INTO post(author_id, title) VALUES (1, 'Third')",
+        { authToken },
+      )
+      assertEqual(await one('SELECT count(*) FROM post_fts'), '3', 'trigger')
+
+      const anonymous = await fetch(`http://127.0.0.1:${port}/v2/pipeline`, {
+        method: 'POST',
+        body: JSON.stringify({
+          requests: [{ type: 'execute', stmt: { sql: 'SELECT 1' } }],
+        }),
+      })
+      assertEqual(anonymous.status, 401, 'a token must still be required')
+
+      // A damaged file must leave the running database alone.
+      const damaged = join(dir, 'damaged.db')
+      await writeFile(
+        damaged,
+        Buffer.concat([
+          Buffer.from('SQLite format 3\0'),
+          Buffer.alloc(8192, 0xff),
+        ]),
+      )
+      await rejects(engine.restore(config, damaged, { database: DATABASE }))
+      assertEqual(await one('SELECT count(*) FROM post'), '3', 'untouched')
+      const left = await readdir(
+        paths.getContainerDataPath(name, { engine: ENGINE }),
+      )
+      assert(
+        !left.some((entry) => entry.startsWith('.restore-')),
+        'no staging folder may be left behind',
+      )
+    } finally {
+      writer?.kill()
+      const config = await containerManager.getConfig(name)
+      if (config) {
+        await engine.stop(config)
+        await containerManager.delete(name, { force: true })
+      }
+      await rm(dir, { recursive: true, force: true })
     }
   })
 

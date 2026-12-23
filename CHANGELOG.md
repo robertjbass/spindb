@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.83.0] - 2026-12-23
+
+### Added
+
+- **`spindb restore` turns an ordinary SQLite file into a libSQL database.** `spindb restore mylibsql app.db --force` works while an app has the file open, and it is checked on a private server (every table's row count, then a committed write) before it replaces anything. The old data is kept as `data.db.before-restore`.
+
+### Fixed
+
+- Restoring a binary backup into a libSQL container from the command line or the menu always failed, because it tried to drop the database first, which libSQL does not support.
+- Copying a SQLite database no longer stalls while another process keeps writing to it.
+
 ## [0.82.7] - 2026-12-23
 
 ### Fixed
