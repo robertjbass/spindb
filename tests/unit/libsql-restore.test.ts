@@ -15,7 +15,11 @@ import {
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { assert, assertEqual } from '../utils/assertions'
-import { detectBackupFormat, restoreBackup } from '../../engines/libsql/restore'
+import {
+  detectBackupFormat,
+  recoverInterruptedRestore,
+  restoreBackup,
+} from '../../engines/libsql/restore'
 
 describe('libSQL Restore Module', () => {
   describe('detectBackupFormat', () => {
@@ -84,7 +88,8 @@ describe('libSQL Restore Module', () => {
         [join(dataDir, 'data.db.before-restore'), 'older copy'],
         [backup, 'backup'],
       ]) {
-        mkdirSync(dir, { recursive: true })
+        mkdirSync(join(dir, 'dbs', 'default'), { recursive: true })
+        writeFileSync(join(dir, 'dbs', 'default', 'data'), 'SQLite format 3\0')
         writeFileSync(join(dir, 'content'), content)
       }
       const calls: string[] = []
@@ -125,6 +130,44 @@ describe('libSQL Restore Module', () => {
       assertEqual(after.kept, 'current', 'replaced data')
       assertEqual(after.calls, 'stop start', 'server calls')
       assertEqual(after.entries, 'data.db data.db.before-restore', 'leftovers')
+    })
+
+    it('refuses a folder that is not a backup', async () => {
+      const root = mkdtempSync(join(tmpdir(), 'spindb-libsql-swap-'))
+      try {
+        const unused = async () => assert(false, 'the server must not be used')
+        await rejects(
+          restoreBackup(root, {
+            containerName: 'unused',
+            dataDir: join(root, 'data'),
+            server: {
+              resolveSqld: async () => 'unused',
+              isRunning: async () => true,
+              stop: unused,
+              start: unused,
+            },
+          }),
+          /not a libSQL backup/,
+        )
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it('puts the data back after a restore that was cut off', async () => {
+      const dataDir = mkdtempSync(join(tmpdir(), 'spindb-libsql-swap-'))
+      try {
+        const kept = join(dataDir, 'data.db.before-restore')
+        mkdirSync(kept)
+        await recoverInterruptedRestore(dataDir)
+        assertEqual(readdirSync(dataDir).join(' '), 'data.db', 'put back')
+        // After a finished restore both exist, and neither may move.
+        mkdirSync(kept)
+        await recoverInterruptedRestore(dataDir)
+        assertEqual(readdirSync(dataDir).length, 2, 'left alone')
+      } finally {
+        rmSync(dataDir, { recursive: true, force: true })
+      }
     })
 
     it('puts everything back when the server will not start on it', async () => {

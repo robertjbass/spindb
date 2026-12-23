@@ -162,6 +162,24 @@ export function detectBackupFormat(filePath: string): BackupFormat {
   }
 }
 
+function keptDataPath(dataDir: string): string {
+  return join(dataDir, 'data.db.before-restore')
+}
+
+/**
+ * Finish undoing a restore that was cut off between its two renames. Without
+ * this, sqld would create an empty database where the real one belongs.
+ */
+export async function recoverInterruptedRestore(
+  dataDir: string,
+): Promise<void> {
+  const dbPath = join(dataDir, 'data.db')
+  const kept = keptDataPath(dataDir)
+  if (existsSync(dbPath) || !existsSync(kept)) return
+  logDebug(`Restore was interrupted, putting ${kept} back`)
+  await rename(kept, dbPath)
+}
+
 /** What a binary restore needs from the engine to swap the data in. */
 export type LibsqlServerControl = {
   resolveSqld: () => Promise<string>
@@ -216,9 +234,17 @@ async function restoreBinaryBackup(
   }
 
   const workDir = await makeStagingDir(dataDir)
+  let keepWorkDir = false
   try {
     let staged = join(workDir, 'data.db')
     if (isDirectory) {
+      // A folder that is not a backup would start as an empty database.
+      const main = join(source, 'dbs', 'default', 'data')
+      if (!existsSync(main) || !(await isSqliteFile(main))) {
+        throw new Error(
+          `"${source}" is not a libSQL backup: it has no database at dbs/default/data.`,
+        )
+      }
       await cp(source, staged, { recursive: true })
     } else {
       const sqlite3 =
@@ -243,10 +269,16 @@ async function restoreBinaryBackup(
       code: 0,
       ...(previousDataPath ? { previousDataPath } : {}),
     }
+  } catch (error) {
+    // It may hold the only copy of something the rollback could not put back.
+    keepWorkDir = error instanceof RollbackError
+    throw error
   } finally {
-    await rm(workDir, { recursive: true, force: true })
+    if (!keepWorkDir) await rm(workDir, { recursive: true, force: true })
   }
 }
+
+class RollbackError extends Error {}
 
 /** Put `staged` in place of data.db, or leave everything as it was. */
 async function swapDataDir(options: {
@@ -257,7 +289,7 @@ async function swapDataDir(options: {
 }): Promise<string | undefined> {
   const { staged, workDir, dataDir, server } = options
   const dbPath = join(dataDir, 'data.db')
-  const kept = `${dbPath}.before-restore`
+  const kept = keptDataPath(dataDir)
   const wasRunning = await server.isRunning()
   const hadData = existsSync(dbPath)
 
@@ -283,11 +315,19 @@ async function swapDataDir(options: {
     undo.push(async () => {
       // The server may be half up on the new data.
       if (wasRunning) await server.stop()
-      await rm(dbPath, { recursive: true, force: true })
+      await rename(dbPath, join(workDir, 'rejected'))
     })
     if (wasRunning) await server.start()
   } catch (error) {
-    for (const step of undo.reverse()) await step()
+    try {
+      for (const step of undo.reverse()) await step()
+    } catch (undoError) {
+      throw new RollbackError(
+        `The restore failed (${(error as Error).message}) and the previous data could not be put back (${(undoError as Error).message}). ` +
+          `Nothing was deleted: look for it in ${kept} and ${workDir}.`,
+        { cause: error },
+      )
+    }
     throw error
   }
   return hadData ? kept : undefined

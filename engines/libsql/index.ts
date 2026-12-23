@@ -27,6 +27,7 @@ import { normalizeVersion, SUPPORTED_MAJOR_VERSIONS } from './version-maps'
 import { fetchAvailableVersions as fetchHostdbVersions } from './hostdb-releases'
 import {
   detectBackupFormat as detectBackupFormatImpl,
+  recoverInterruptedRestore,
   restoreBackup,
 } from './restore'
 import { createBackup } from './backup'
@@ -248,6 +249,8 @@ export class LibSQLEngine extends BaseEngine {
     const logFile = paths.getContainerLogPath(name, { engine: ENGINE })
     const pidFile = join(containerDir, 'libsql.pid')
     const dbPath = join(dataDir, 'data.db')
+
+    await recoverInterruptedRestore(dataDir)
 
     // Check if HTTP port is available
     if (!(await portManager.isPortAvailable(port))) {

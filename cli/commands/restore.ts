@@ -643,6 +643,15 @@ export const restoreCommand = new Command('restore')
         }
 
         let databaseName = options.database
+        if (isLibsql && databaseName && databaseName !== config.database) {
+          const msg = `libSQL has one database per container, and "${containerName}" calls it "${config.database}", not "${databaseName}".`
+          if (options.json) {
+            console.log(JSON.stringify({ error: msg }))
+          } else {
+            console.error(uiError(msg))
+          }
+          process.exit(1)
+        }
         if (!databaseName) {
           // File-based engines (SQLite, DuckDB) don't have separate databases
           // The file IS the database, so use the container name
@@ -723,19 +732,20 @@ export const restoreCommand = new Command('restore')
         const databaseExists =
           config.databases && config.databases.includes(databaseName)
 
-        // An RDB snapshot replaces every numbered database, so any saved data in
-        // the container counts, whichever database was named.
+        // A whole-instance restore replaces any saved data in the container,
+        // whichever database was named.
         const replacesSavedData =
-          isRdbRestore &&
+          replacesInstance &&
           existsSync(
             join(
               paths.getContainerDataPath(containerName, { engine: engineName }),
-              'dump.rdb',
+              isRdbRestore ? 'dump.rdb' : 'data.db',
             ),
           )
-        const overwriteWarning = replacesSavedData
-          ? `"${containerName}" already holds data, and an RDB snapshot replaces every database in it (0-15).`
-          : `Database "${databaseName}" already exists.`
+        const overwriteWarning =
+          replacesSavedData && isRdbRestore
+            ? `"${containerName}" already holds data, and an RDB snapshot replaces every database in it (0-15).`
+            : `Database "${databaseName}" already exists.`
 
         // --into-existing requires the database to already exist - it never
         // creates one (that is the destructive path's job) and it never drops

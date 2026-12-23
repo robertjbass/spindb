@@ -1475,6 +1475,19 @@ export async function handleRestoreForContainer(
     }
   }
 
+  if (config.engine === 'libsql') {
+    const confirmed = await promptConfirm(
+      `This will overwrite all data in "${databaseName}". Continue?`,
+      false,
+    )
+    if (!confirmed) {
+      if (isTempFile) {
+        await rm(backupPath, { force: true }).catch(() => {})
+      }
+      return
+    }
+  }
+
   // For Redis .redis text files, ask about merge vs replace behavior
   let flushBeforeRestore = false
   if (isRedis && format.format === 'redis') {
