@@ -1,7 +1,8 @@
 import { describe, it, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { containerManager } from '../../core/container-manager'
-import { branchManager, isFileLockedError } from '../../core/branch-manager'
+import { branchManager } from '../../core/branch-manager'
+import { isFileLockedError } from '../../core/file-database'
 import { processManager } from '../../core/process-manager'
 import { Engine, type ContainerConfig } from '../../types'
 

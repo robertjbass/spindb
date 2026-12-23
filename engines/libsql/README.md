@@ -178,8 +178,21 @@ Queries the running server via the HTTP API:
 
 | Format | Method | Server State |
 |--------|--------|--------------|
-| binary | Copy `.db` file to `data/data.db` | Must be stopped |
+| binary | Swap `data/data.db` for the backup folder or SQLite file | Running or stopped |
 | sql | Execute statements via HTTP API | Must be running |
+
+A binary restore replaces the whole database. The new data is prepared beside the old, a running server is stopped only for the swap, and the old data stays in `data/data.db.before-restore`. The auth key lives outside `data/`, so tokens keep working.
+
+### Restoring an ordinary SQLite file
+
+`spindb restore mylibsql app.db --force` accepts any SQLite file, also while an app has it open. `import-sqlite.ts`:
+
+1. Copies it with SQLite's online backup, so rows still in `app.db-wal` are included, and runs `PRAGMA integrity_check`.
+2. Rebuilds it with 4096-byte pages when it uses another size: sqld 0.24.32 aborts on the first committed write to any other page size. `VACUUM INTO` keeps implicit row ids; plain `VACUUM` renumbers them.
+3. Puts it at `dbs/default/data` in a fresh folder. sqld builds its replication log from the file, and an old log would not match it.
+4. Starts a private sqld on that folder and compares the row count of every table, then commits a create and a drop of an empty table. A write that is rolled back proves nothing: sqld aborts only when one commits.
+
+Any failure leaves the current database untouched. Needs `sqlite3` (`spindb engines download sqlite`).
 
 ### Format Detection
 

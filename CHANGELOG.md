@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.83.0] - 2026-12-23
+
+### Added
+
+- **`spindb restore` turns an ordinary SQLite file into a libSQL database.** `spindb restore mylibsql app.db --force` works while an app has the file open, and it is checked on a private server (every table's row count, then a committed write) before it replaces anything. The old data is kept as `data.db.before-restore`.
+
+### Fixed
+
+- Restoring a binary backup into a libSQL container from the command line or the menu always failed, because it tried to drop the database first, which libSQL does not support.
+- Copying a SQLite database no longer stalls while another process keeps writing to it.
+- `spindb backup --format rdb` on Redis or Valkey could copy an old `dump.rdb` and report it as a new backup when the engine saves under another file name or folder. It now succeeds only if the save it asked for rewrote `dump.rdb`; otherwise it fails and writes nothing.
+- Restoring an RDB snapshot into a Redis or Valkey container with a custom `dbfilename` reported success while the engine kept loading the other file. It is now refused before anything changes, with the steps to fix it. A config file that exists but cannot be read also stops the restore with nothing changed.
+
+## [0.82.7] - 2026-12-23
+
+### Fixed
+
+- **Backing up a SQLite or DuckDB database no longer misses recent rows.** Both engines keep recent writes in a log file beside the database, and `spindb backup` in the binary format copied only the main file, without an error. A database that an app had open could lose everything since its last checkpoint. The backup is now one complete file and can be taken while the app runs. If you have binary backups of a database that was in use, take new ones.
+- Restoring a SQLite or DuckDB file replaces the database in one step and removes the old database's log, which could otherwise have been applied to the restored data. A restore from a file that still has its own log beside it includes that log.
+- `spindb edit --relocate` and the menu's move option work again for SQLite and DuckDB. They moved the file, then failed with "no such file or directory" and kept pointing at the old path. A move now writes a complete copy, records the new path, and deletes the original only if nothing was written to it meanwhile. Docker export from the menu uses the same complete copy.
+
 ## [0.82.6] - 2026-12-21
 
 ### Fixed

@@ -574,6 +574,19 @@ describe('DuckDB branch with a pending WAL (C-142)', () => {
       'branch must contain the rows the parent had at branch time, WAL included',
     )
 
+    const backupPath = join(walDir, 'live-backup.duckdb')
+    const source = await containerManager.getConfig(sourceName)
+    await getEngine(ENGINE).backup(source!, backupPath, {
+      format: 'binary',
+      database: sourcePath,
+    })
+    assert(!existsSync(`${backupPath}.wal`), 'a backup must be a single file')
+    assertEqual(
+      await queryDuckDB(backupPath, 'SELECT count(*) FROM probe;'),
+      '99',
+      'backup must include the WAL',
+    )
+
     writer.kill('SIGKILL')
     writer = null
   })

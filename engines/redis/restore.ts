@@ -7,7 +7,7 @@
 
 import { spawn } from 'child_process'
 import { once } from 'events'
-import { open, readFile } from 'fs/promises'
+import { open } from 'fs/promises'
 import { existsSync, statSync, createReadStream } from 'fs'
 import { createInterface } from 'readline'
 import { join } from 'path'
@@ -24,11 +24,10 @@ import {
   buildRedisCliEnv,
   hasRedisCliError,
   type RedisCliAuth,
-  isAppendOnlyEnabled,
+  assertDumpRdbWillLoad,
   isCompleteRdb,
   replaceRdbFile,
 } from './cli-common'
-import { configHasInclude } from './online-branch'
 import { Engine, type BackupFormat, type RestoreResult } from '../../types'
 
 /**
@@ -383,23 +382,14 @@ async function restoreRdbBackup(
 
   logDebug(`Restoring RDB to: ${targetPath}`)
 
-  const config = await readFile(
-    join(
+  await assertDumpRdbWillLoad({
+    containerName,
+    configPath: join(
       paths.getContainerPath(containerName, { engine: 'redis' }),
       'redis.conf',
     ),
-    'utf8',
-  ).catch(() => '')
-  if (configHasInclude(config)) {
-    throw new Error(
-      `"${containerName}" uses "include" in its redis.conf, which could turn appendonly on and make Redis ignore this RDB snapshot. Move the included settings into redis.conf, then restore again.`,
-    )
-  }
-  if (isAppendOnlyEnabled(config)) {
-    throw new Error(
-      `"${containerName}" has appendonly enabled, so Redis would start from its append-only file and ignore this RDB snapshot. Set "appendonly no" in its redis.conf, then restore again.`,
-    )
-  }
+    engineLabel: 'Redis',
+  })
 
   if (!(await isCompleteRdb(backupPath))) {
     throw new Error(

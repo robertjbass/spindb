@@ -15,7 +15,7 @@
 import { spawn, execFile } from 'child_process'
 import { promisify } from 'util'
 import { existsSync, statSync, createWriteStream, createReadStream } from 'fs'
-import { copyFile, unlink, mkdir, open, writeFile } from 'fs/promises'
+import { unlink, mkdir, open, writeFile } from 'fs/promises'
 import { resolve, dirname, join } from 'path'
 import { tmpdir } from 'os'
 import { BaseEngine } from '../base-engine'
@@ -28,7 +28,9 @@ import { getBinaryUrl } from './binary-urls'
 import { SUPPORTED_MAJOR_VERSIONS, normalizeVersion } from './version-maps'
 import { fetchAvailableVersions } from './hostdb-releases'
 import { logDebug } from '../../core/error-handler'
+import { copyDatabaseFile } from '../../core/file-database'
 import {
+  Engine,
   type Platform,
   type Arch,
   type ContainerConfig,
@@ -321,8 +323,12 @@ export class DuckDBEngine extends BaseEngine {
       // For SQL format, we'll use a query to dump schema and data
       await this.dumpToFile(duckdb, entry.filePath, outputPath)
     } else {
-      // Binary copy for 'binary' format
-      await copyFile(entry.filePath, outputPath)
+      await copyDatabaseFile({
+        engine: Engine.DuckDB,
+        binary: await this.requireDuckDBPath(entry.version),
+        source: entry.filePath,
+        target: outputPath,
+      })
     }
 
     const stats = statSync(outputPath)
@@ -353,8 +359,12 @@ export class DuckDBEngine extends BaseEngine {
       await this.runSqlFile(duckdb, entry.filePath, backupPath)
       return { format: 'sql' }
     } else {
-      // Binary file copy
-      await copyFile(backupPath, entry.filePath)
+      await copyDatabaseFile({
+        engine: Engine.DuckDB,
+        binary: await this.requireDuckDBPath(entry.version),
+        source: backupPath,
+        target: entry.filePath,
+      })
       return { format: 'duckdb' }
     }
   }

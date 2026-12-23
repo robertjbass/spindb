@@ -48,6 +48,7 @@ import {
   header,
   uiSuccess,
   uiError,
+  uiInfo,
   uiWarning,
   connectionBox,
   formatBytes,
@@ -393,6 +394,26 @@ export async function handleCreateForRestore(): Promise<{
   return { name: containerName, config }
 }
 
+/**
+ * A SQL dump only adds to what a libSQL database already holds, and libSQL has
+ * no way to drop the database first, so the menu's promise to overwrite it
+ * would not be kept.
+ */
+async function refuseLibsqlSqlDump(backupPath: string): Promise<void> {
+  console.log()
+  console.log(
+    uiError(
+      'A SQL dump cannot replace a libSQL database, so nothing was changed.',
+    ),
+  )
+  console.log(
+    uiInfo(
+      `Turn it into a SQLite file first: sqlite3 restored.db < "${backupPath}". Then restore restored.db.`,
+    ),
+  )
+  await pressEnterToContinue()
+}
+
 export async function handleRestore(): Promise<void> {
   // Use a loop instead of recursion for "back" navigation
   while (true) {
@@ -708,13 +729,15 @@ export async function handleRestore(): Promise<void> {
 
     // Redis uses numbered databases 0-15, so "create new" doesn't apply
     const isRedis = config.engine === 'redis'
+    // One database per instance: nothing to choose, drop or create
+    const isSingleDatabase = isRedis || config.engine === 'libsql'
 
     // Restore mode selection
     type RestoreMode = 'new' | 'replace' | '__back__'
     let restoreMode: RestoreMode
 
-    if (isRedis) {
-      // Redis: Always restore to existing database (0-15)
+    if (isSingleDatabase) {
+      // Always restore over the existing database
       restoreMode = 'replace'
     } else {
       const result = await escapeablePrompt<{ restoreMode: RestoreMode }>([
@@ -800,8 +823,7 @@ export async function handleRestore(): Promise<void> {
         continue // Return to container selection
       }
 
-      // Redis doesn't need drop/create - databases 0-15 always exist
-      if (!isRedis) {
+      if (!isSingleDatabase) {
         // Drop the existing database before restore
         console.log()
         const dropSpinner = createSpinner(
@@ -826,6 +848,11 @@ export async function handleRestore(): Promise<void> {
 
     const format = await engine.detectBackupFormat(backupPath)
     detectSpinner.succeed(`Detected: ${format.description}`)
+
+    if (config.engine === 'libsql' && format.format !== 'binary') {
+      await refuseLibsqlSqlDump(backupPath)
+      return
+    }
 
     // For Redis .redis text files, ask about merge vs replace behavior
     let flushBeforeRestore = false
@@ -852,8 +879,7 @@ export async function handleRestore(): Promise<void> {
       flushBeforeRestore = restoreBehavior === 'replace'
     }
 
-    // Redis doesn't need createDatabase - databases 0-15 always exist
-    if (!isRedis) {
+    if (!isSingleDatabase) {
       const dbSpinner = createSpinner(`Creating database "${databaseName}"...`)
       dbSpinner.start()
 
@@ -1357,13 +1383,15 @@ export async function handleRestoreForContainer(
 
   // Redis uses numbered databases 0-15, so "create new" doesn't apply
   const isRedis = config.engine === 'redis'
+  // One database per instance: nothing to choose, drop or create
+  const isSingleDatabase = isRedis || config.engine === 'libsql'
 
   // Restore mode selection
   type RestoreMode = 'new' | 'replace' | '__back__'
   let restoreMode: RestoreMode
 
-  if (isRedis) {
-    // Redis: Always restore to existing database (0-15)
+  if (isSingleDatabase) {
+    // Always restore over the existing database
     restoreMode = 'replace'
   } else {
     const result = await escapeablePrompt<{ restoreMode: RestoreMode }>([
@@ -1470,6 +1498,23 @@ export async function handleRestoreForContainer(
         },
       ])
       databaseName = selectedDb
+    }
+  }
+
+  if (config.engine === 'libsql') {
+    if (format.format !== 'binary') {
+      await refuseLibsqlSqlDump(backupPath)
+      return
+    }
+    const confirmed = await promptConfirm(
+      `This will overwrite all data in "${databaseName}". Continue?`,
+      false,
+    )
+    if (!confirmed) {
+      if (isTempFile) {
+        await rm(backupPath, { force: true }).catch(() => {})
+      }
+      return
     }
   }
 

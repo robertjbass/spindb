@@ -1,17 +1,15 @@
 import { Command } from 'commander'
 import chalk from 'chalk'
 import inquirer from 'inquirer'
-import {
-  existsSync,
-  renameSync,
-  mkdirSync,
-  statSync,
-  unlinkSync,
-  copyFileSync,
-} from 'fs'
+import { existsSync, lstatSync, mkdirSync, statSync, unlinkSync } from 'fs'
 import { dirname, resolve, basename, join } from 'path'
 import { homedir } from 'os'
 import { containerManager } from '../../core/container-manager'
+import {
+  fileDatabaseState,
+  originalKeptMessage,
+  removeMovedOriginal,
+} from '../../core/file-database'
 import { processManager } from '../../core/process-manager'
 import { portManager } from '../../core/port-manager'
 import { getEngine } from '../../engines'
@@ -503,8 +501,6 @@ export const editCommand = new Command('edit')
           // Check if destination already exists
           if (existsSync(newPath)) {
             if (options.overwrite) {
-              // Remove existing file before move
-              unlinkSync(newPath)
               console.log(uiWarning(`Overwriting existing file: ${newPath}`))
             } else {
               console.error(
@@ -528,53 +524,39 @@ export const editCommand = new Command('edit')
           spinner.start()
 
           try {
-            // Track if we need to delete source file after registry update
-            // (for cross-device moves where rename doesn't work)
-            let needsSourceCleanup = false
             const originalPath = config.database
-
-            // Try rename first (fast, same filesystem)
-            try {
-              renameSync(config.database, newPath)
-            } catch (renameErr) {
-              const e = renameErr as NodeJS.ErrnoException
-              // EXDEV = cross-device link, need to copy+delete
-              if (e.code === 'EXDEV') {
-                try {
-                  // Copy file preserving mode/permissions
-                  copyFileSync(config.database, newPath)
-                  // Don't delete source yet - wait for registry update to succeed
-                  needsSourceCleanup = true
-                } catch (copyErr) {
-                  // Clean up partial target on failure
-                  if (existsSync(newPath)) {
-                    try {
-                      unlinkSync(newPath)
-                    } catch {
-                      // Ignore cleanup errors
-                    }
-                  }
-                  throw copyErr
-                }
-              } else {
-                throw renameErr
-              }
+            const fileEngine =
+              config.engine === Engine.DuckDB ? Engine.DuckDB : Engine.SQLite
+            const state = fileDatabaseState(fileEngine, originalPath)
+            // Overwriting a symlink replaces the link, never the database it
+            // points to. The link may also be this container's own path.
+            const link = lstatSync(newPath, { throwIfNoEntry: false })
+            const own = lstatSync(originalPath)
+            if (
+              link?.isSymbolicLink() &&
+              !(link.ino === own.ino && link.dev === own.dev)
+            ) {
+              unlinkSync(newPath)
             }
-
-            // Update the container config and file-based registry
-            await containerManager.updateConfig(containerName, {
-              database: newPath,
+            await getEngine(config.engine).backup(config, newPath, {
+              database: originalPath,
+              format: 'binary',
             })
+
+            // The registry is the only record of a file-based database
             await getRegistryForEngine(config.engine).update(containerName, {
               filePath: newPath,
             })
 
-            // Now safe to delete source file for cross-device moves
-            if (needsSourceCleanup && existsSync(originalPath)) {
-              unlinkSync(originalPath)
-            }
+            const removed = removeMovedOriginal({
+              engine: fileEngine,
+              filePath: originalPath,
+              state,
+            })
 
             spinner.succeed(`Database relocated to ${newPath}`)
+            if (!removed)
+              console.log(uiWarning(originalKeptMessage(originalPath)))
             changes.relocated = { from: originalPath, to: newPath }
           } catch (error) {
             spinner.fail('Failed to relocate database')

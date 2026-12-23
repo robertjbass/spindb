@@ -1,5 +1,5 @@
 import { describe, it, before, after } from 'node:test'
-import { mkdir, readFile, rm, writeFile } from 'fs/promises'
+import { mkdir, readFile, rename, rm, writeFile } from 'fs/promises'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import {
@@ -8,6 +8,8 @@ import {
   restoreBackup,
 } from '../../engines/redis/restore'
 import {
+  assertDumpRdbWillLoad,
+  expectNewRdbFile,
   isAppendOnlyEnabled,
   isCompleteRdb,
 } from '../../engines/redis/cli-common'
@@ -282,6 +284,76 @@ describe('Redis Restore', () => {
       await restoreBackup(safety, options)
       assert(rdb(2).equals(await readFile(dump)), 'Old data is back')
       assert(rdb(3).equals(await readFile(safety)), 'Replaced data is kept')
+    })
+  })
+
+  describe('assertDumpRdbWillLoad', () => {
+    // Redis and Valkey share this check; only the config file name differs.
+    async function check(configPath: string): Promise<string> {
+      try {
+        await assertDumpRdbWillLoad({
+          containerName: 'cache',
+          configPath,
+          engineLabel: 'Valkey',
+        })
+        return 'ok'
+      } catch (error) {
+        return (error as Error).message
+      }
+    }
+
+    it('refuses a config that loads another RDB file', async () => {
+      const configPath = join(testDir, 'valkey.conf')
+      const cases: Array<[string, string]> = [
+        ['dbfilename dump.rdb\n', 'ok'],
+        ['port 6379\n# dbfilename other.rdb\n', 'ok'],
+        ['dbfilename other.rdb\nDBFILENAME "dump.rdb"\n', 'ok'],
+        ['dbfilename dump.rdb\ndbfilename other.rdb\n', 'other.rdb'],
+        ['dbfilename "my data.rdb"\r\n', 'my data.rdb'],
+      ]
+      for (const [config, expected] of cases) {
+        await writeFile(configPath, config)
+        const outcome = await check(configPath)
+        assert(outcome.includes(expected), `${config}: ${outcome}`)
+      }
+    })
+
+    it('fails on an unreadable config but accepts a missing one', async () => {
+      assertEqual(await check(join(testDir, 'missing.conf')), 'ok', 'missing')
+      // A directory cannot be read as a file on any platform, also as root.
+      const unreadable = join(testDir, 'unreadable.conf')
+      await mkdir(unreadable)
+      const outcome = await check(unreadable)
+      assert(outcome.includes('Could not read'), outcome)
+    })
+  })
+
+  // Backup side of the same rule: only a file the engine really uses counts.
+  describe('expectNewRdbFile', () => {
+    async function passes(check: () => Promise<void>): Promise<boolean> {
+      try {
+        await check()
+        return true
+      } catch {
+        return false
+      }
+    }
+
+    it('accepts dump.rdb only when the save rewrote it', async () => {
+      const dump = join(testDir, 'backup-dump.rdb')
+      const missing = await expectNewRdbFile(dump, 'Redis')
+      assertEqual(await passes(missing), false, 'never written')
+
+      await writeFile(dump, 'same size')
+      assertEqual(await passes(missing), true, 'first save')
+
+      const stale = await expectNewRdbFile(dump, 'Redis')
+      assertEqual(await passes(stale), false, 'old file left in place')
+
+      // What BGSAVE does: write a temporary file, then rename it over.
+      await writeFile(`${dump}.tmp`, 'size same')
+      await rename(`${dump}.tmp`, dump)
+      assertEqual(await passes(stale), true, 'rewritten by the save')
     })
   })
 })

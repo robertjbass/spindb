@@ -293,6 +293,7 @@ spindb backups ./data --limit 50        # List backups in specific directory
 
 spindb restore mydb ./backup.sql        # Restore from file
 spindb restore mydb ./backup.dump -f    # Force overwrite (drop + recreate the DB)
+spindb restore mylibsql ./app.db -f     # Turn an ordinary SQLite file into a libSQL database
 spindb restore mydb ./backup.dump --into-existing  # In-place: restore INTO the existing DB
                                         # (no DROP DATABASE; safe with live connections / a pooler).
                                         # Replaces the backed-up objects; objects added after the
