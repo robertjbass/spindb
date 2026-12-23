@@ -1,13 +1,6 @@
 import chalk from 'chalk'
 import inquirer from 'inquirer'
-import {
-  existsSync,
-  renameSync,
-  statSync,
-  mkdirSync,
-  copyFileSync,
-  unlinkSync,
-} from 'fs'
+import { existsSync, statSync, mkdirSync } from 'fs'
 import { stat, mkdir, rm } from 'fs/promises'
 import { dirname, basename, join, resolve } from 'path'
 import { homedir } from 'os'
@@ -25,6 +18,11 @@ import { platformService } from '../../../core/platform-service'
 import { portManager } from '../../../core/port-manager'
 import { processManager } from '../../../core/process-manager'
 import { getEngine } from '../../../engines'
+import {
+  fileDatabaseState,
+  originalKeptMessage,
+  removeMovedOriginal,
+} from '../../../core/file-database'
 import { BaseEngine } from '../../../engines/base-engine'
 import { ensureStartBinaries } from '../../../core/start-binaries'
 import { sqliteRegistry } from '../../../engines/sqlite/registry'
@@ -2317,45 +2315,27 @@ async function handleEditContainer(
     spinner.start()
 
     try {
-      // Try rename first (fast, same filesystem)
-      try {
-        renameSync(config.database, finalPath)
-      } catch (renameErr) {
-        const e = renameErr as NodeJS.ErrnoException
-        // EXDEV = cross-device link, need to copy+delete
-        if (e.code === 'EXDEV') {
-          try {
-            // Copy file preserving mode/permissions
-            copyFileSync(config.database, finalPath)
-            // Only delete source after successful copy
-            unlinkSync(config.database)
-          } catch (copyErr) {
-            // Clean up partial target on failure
-            if (existsSync(finalPath)) {
-              try {
-                unlinkSync(finalPath)
-              } catch {
-                // Ignore cleanup errors
-              }
-            }
-            throw copyErr
-          }
-        } else {
-          throw renameErr
-        }
-      }
-
-      // Update the container config and registry
-      await containerManager.updateConfig(containerName, {
-        database: finalPath,
+      const originalPath = config.database
+      const fileEngine = isDuckDB ? Engine.DuckDB : Engine.SQLite
+      const state = fileDatabaseState(fileEngine, originalPath)
+      await getEngine(config.engine).backup(config, finalPath, {
+        database: originalPath,
+        format: 'binary',
       })
-      // Use appropriate registry based on engine
+
+      // The registry is the only record of a file-based database
       if (isSQLite) {
         await sqliteRegistry.update(containerName, { filePath: finalPath })
       } else if (isDuckDB) {
         await duckdbRegistry.update(containerName, { filePath: finalPath })
       }
+      const removed = removeMovedOriginal({
+        engine: fileEngine,
+        filePath: originalPath,
+        state,
+      })
       spinner.succeed(`Moved database to ${finalPath}`)
+      if (!removed) console.log(uiWarning(originalKeptMessage(originalPath)))
 
       // Wait for user to see success message before refreshing
       await pressEnterToContinue()
@@ -2922,7 +2902,10 @@ async function handleExportDocker(
 
       // Copy to data directory with original filename
       const destPath = join(outputDir, 'data', basename(dbFilePath))
-      copyFileSync(dbFilePath, destPath)
+      await getEngine(config.engine).backup(config, destPath, {
+        database: config.database,
+        format: 'binary',
+      })
 
       const fileSize = (await stat(destPath)).size
       backupPaths.push({ database: config.database, path: destPath })

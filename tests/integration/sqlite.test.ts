@@ -595,5 +595,38 @@ describe('SQLite branch with an open WAL (C-142)', () => {
       2,
       'the branch must contain the rows the parent had at branch time, WAL included',
     )
+
+    // `spindb backup` of the same live database, then a restore of that backup
+    // over a database that still has its own write-ahead log beside it.
+    const engine = getEngine(Engine.SQLite)
+    const backupPath = join(walDir, "it's a backup.sqlite")
+    const source = await containerManager.getConfig(containerName)
+    await engine.backup(source!, backupPath, {
+      format: 'binary',
+      database: dbPath,
+    })
+    const countIn = async (file: string) =>
+      (
+        await execFileAsync(sqlite3, [file, 'SELECT count(*) FROM probe;'])
+      ).stdout.trim()
+    assertEqual(await countIn(backupPath), '2', 'backup must include the WAL')
+
+    // The branch is in WAL mode but closed, so it has no log on disk.
+    const closedCopy = join(walDir, 'closed.sqlite')
+    const closed = await containerManager.getConfig(branchName)
+    await execFileAsync(sqlite3, [branchPath, 'PRAGMA journal_mode=WAL;'])
+    assert(!existsSync(`${branchPath}-wal`), 'the branch must be closed')
+    await engine.backup(closed!, closedCopy, {
+      format: 'binary',
+      database: branchPath,
+    })
+    assertEqual(await countIn(closedCopy), '2', 'a closed database must copy')
+
+    await execFileAsync(sqlite3, [branchPath, 'DELETE FROM probe;'])
+    await copyFile(walPath, `${branchPath}-wal`)
+    const branch = await containerManager.getConfig(branchName)
+    await engine.restore(branch!, backupPath)
+    assert(!existsSync(`${branchPath}-wal`), 'the replaced log must be gone')
+    assertEqual(await countIn(branchPath), '2', 'restore must match the backup')
   })
 })
