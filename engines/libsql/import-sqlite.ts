@@ -36,6 +36,9 @@ const SQLD_READY_TIMEOUT_MS = 60_000
 const SQLD_STOP_TIMEOUT_MS = 10_000
 const QUERY_TIMEOUT_MS = 10 * 60_000
 
+/** Holds the vector indexes of a remote copy, which only libSQL can create. */
+export const VECTOR_INDEX_TABLE = '_spindb_vector_indexes'
+
 export async function isSqliteFile(filePath: string): Promise<boolean> {
   const file = await open(filePath, 'r')
   try {
@@ -104,6 +107,30 @@ async function readContents(options: {
   }
 }
 
+/** Take the vector indexes that a remote copy left for libSQL out of the file. */
+async function takeVectorIndexes(options: {
+  sqlite3: string
+  file: string
+  cwd: string
+}): Promise<string[]> {
+  const found = await runSqlite({
+    ...options,
+    args: [
+      `SELECT count(*) FROM sqlite_master WHERE name = '${VECTOR_INDEX_TABLE}'`,
+    ],
+  })
+  if (found === '0') return []
+  const json = await runSqlite({
+    ...options,
+    args: ['.mode json', `SELECT sql FROM ${VECTOR_INDEX_TABLE}`],
+  })
+  await runSqlite({ ...options, args: [`DROP TABLE ${VECTOR_INDEX_TABLE}`] })
+  const indexes = json ? (JSON.parse(json) as Array<{ sql: string }>) : []
+  return indexes
+    .map(({ sql }) => sql)
+    .filter((sql) => /^CREATE\s+INDEX\b/i.test(sql))
+}
+
 async function freePort(): Promise<number> {
   const server = createServer()
   await new Promise<void>((resolve, reject) => {
@@ -117,15 +144,17 @@ async function freePort(): Promise<number> {
 
 /**
  * Serve `dbPath` with a private sqld (loopback, random port, one-off key) and
- * check that it holds `expected` and accepts writes.
+ * check that it holds `expected` and accepts writes. Then create the vector
+ * indexes, which plain SQLite cannot.
  */
 async function verifyWithSqld(options: {
   sqld: string
   dbPath: string
   workDir: string
   expected: Contents
+  vectorIndexes: string[]
 }): Promise<void> {
-  const { sqld, dbPath, workDir, expected } = options
+  const { sqld, dbPath, workDir, expected, vectorIndexes } = options
   const { publicKey, privateKey } = generateKeyPairSync('ed25519')
   const jwtKeyPath = join(workDir, 'verify-key.pem')
   await writeFile(
@@ -198,6 +227,7 @@ async function verifyWithSqld(options: {
     const probe = `"_spindb_write_check_${process.pid}_${Date.now()}"`
     await query(`CREATE TABLE ${probe} (a)`)
     await query(`DROP TABLE ${probe}`)
+    for (const sql of vectorIndexes) await query(sql)
     await query('SELECT 1')
   } catch (error) {
     const log = await readFile(logPath, 'utf8').catch(() => '')
@@ -274,14 +304,16 @@ export async function stageSqliteFile(options: {
     cwd: workDir,
     args: ['PRAGMA journal_mode = DELETE;'],
   })
-  const expected = await readContents({ sqlite3, file: ready, cwd: workDir })
+  const file = { sqlite3, file: ready, cwd: workDir }
+  const vectorIndexes = await takeVectorIndexes(file)
+  const expected = await readContents(file)
 
   // sqld builds its replication log from the database file when there is none,
   // so the directory has to be fresh: an old log would not match the new file.
   const dbPath = join(workDir, 'data.db')
   await mkdir(join(dbPath, 'dbs', 'default'), { recursive: true })
   await rename(ready, join(dbPath, 'dbs', 'default', 'data'))
-  await verifyWithSqld({ sqld, dbPath, workDir, expected })
+  await verifyWithSqld({ sqld, dbPath, workDir, expected, vectorIndexes })
   return dbPath
 }
 

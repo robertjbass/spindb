@@ -1,11 +1,20 @@
 # Changelog
 
+## [0.84.3] - 2026-12-24
+
+### Fixed
+
+- **Copying a remote libSQL database with full-text search tables failed**, and SQL backups of one did not restore cleanly. Both now work, and the search results still point to the right rows. A full-text table that does not keep its text (`content=''`), or does not record which rows it holds, is refused with a clear message.
+- **Copying a remote libSQL database with a vector index failed.** The index is now created in the copy.
+- **Restoring a libSQL SQL backup lost every trigger**, and only a "statements failed" count showed it. The backups themselves are fine: restore them again with this version.
+- **MySQL now starts on Ubuntu 24.04 and Debian 13 after `sudo apt-get install libaio1t64`.** You no longer need to create a link to the library by hand.
+
 ## [0.84.2] - 2026-12-24
 
 ### Fixed
 
 - **`spindb restore --from-url` works for every engine that can send a copy.** It accepted only PostgreSQL, MySQL and Redis addresses.
-- **InfluxDB restores moved every timestamp by your computer's time zone** and dropped everything past a millisecond. Backups you already have hold the right times, so they restore correctly with this version.
+- **InfluxDB restores moved every timestamp by your computer's time zone** and dropped everything past a millisecond. Backups made before such a restore hold the right times and restore correctly with this version; backups made after it can hold the moved ones.
 - InfluxDB backups lost rows with a line break in their text, rounded very large whole numbers, and turned some decimals and texts such as `007` into whole numbers. **Take new backups of InfluxDB databases with values like these.**
 - **`spindb restore --force` and `spindb databases drop` on InfluxDB left the old data in place.** They now remove it, and a restore keeps the retention period.
 - **Restoring a CouchDB backup into a database with another name emptied that database and reported success.** A backup of one database now goes into the database you name; a backup of several is refused before anything changes if none has that name.

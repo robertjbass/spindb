@@ -498,6 +498,13 @@ export class MySQLEngine extends BaseEngine {
       )
     }
 
+    try {
+      await assertLibrariesPresent([mysqld], 'MySQL')
+    } catch (error) {
+      await cleanupOnFailure()
+      throw error
+    }
+
     // MySQL initialization
     // --initialize-insecure creates root user without password (for local dev)
     const logFile = paths.getContainerLogPath(containerName, { engine: ENGINE })

@@ -345,11 +345,9 @@ jobs:
             echo "Installed libaio1"
           else
             sudo apt-get install -y libaio1t64
-            # Create symlink for MySQL which expects libaio.so.1
-            if [ -e /lib/x86_64-linux-gnu/libaio.so.1t64 ]; then
-              sudo ln -sf /lib/x86_64-linux-gnu/libaio.so.1t64 /lib/x86_64-linux-gnu/libaio.so.1
-            fi
-            echo "Installed libaio1t64 with symlink"
+            # SpinDB links the renamed library itself; no symlink here, so this
+            # job tests that.
+            echo "Installed libaio1t64"
           fi
 
       # Cache MySQL binaries - these are ~100MB+ downloads
