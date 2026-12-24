@@ -747,7 +747,7 @@ describe('libSQL Integration Tests', () => {
         "INSERT INTO draft(rowid, id, body) VALUES (42, 7, 'shown'), (43, 8, 'hidden')",
         "CREATE VIRTUAL TABLE draft_fts USING fts5(body, content='draft')",
         "INSERT INTO draft_fts(rowid, body) VALUES (42, 'shown')",
-        'CREATE VIRTUAL TABLE "odd ""fts""" USING fts5(body, note UNINDEXED)',
+        'CREATE VIRTUAL TABLE "odd ""fts""" /* USING none( */ USING fts5(body, note UNINDEXED)',
         `INSERT INTO "odd ""fts"""(rowid, body, note) VALUES (42, 'it''s here', 'n')`,
         'CREATE VIRTUAL TABLE old_fts USING fts4(body)',
         "INSERT INTO old_fts(docid, body) VALUES (7, 'older')",
@@ -801,17 +801,24 @@ describe('libSQL Integration Tests', () => {
         assertEqual(await one('SELECT n FROM counter'), '4', 'trigger body')
       }
 
-      await libsqlQuery(
-        source.port,
-        "CREATE VIRTUAL TABLE bare USING fts5(body, content='')",
-      )
-      await rejects(
-        engine.dumpFromConnectionString(
-          `http://127.0.0.1:${source.port}`,
-          copy,
-        ),
-        /does not keep its text/,
-      )
+      for (const [options, reason] of [
+        ["content=''", /does not keep its text/],
+        ['content=[]', /does not keep its text/],
+        ["content='post', columnsize=0", /does not record which rows/],
+      ] as Array<[string, RegExp]>) {
+        await libsqlQuery(
+          source.port,
+          `CREATE VIRTUAL TABLE bare USING fts5(title, ${options})`,
+        )
+        await rejects(
+          engine.dumpFromConnectionString(
+            `http://127.0.0.1:${source.port}`,
+            copy,
+          ),
+          reason,
+        )
+        await libsqlQuery(source.port, 'DROP TABLE bare')
+      }
     } finally {
       for (const name of names) {
         const config = await containerManager.getConfig(name)

@@ -116,15 +116,18 @@ async function linkRenamedLibaio(program: string): Promise<boolean> {
   const triplet = { x64: 'x86_64', arm64: 'aarch64' }[process.arch as string]
   const library = `/usr/lib/${triplet}-linux-gnu/libaio.so.1t64`
   if (!triplet || !existsSync(library)) return false
+  const libDir = join(dirname(program), '..', 'lib', 'private')
+  const link = join(libDir, 'libaio.so.1')
   try {
-    const libDir = join(dirname(program), '..', 'lib', 'private')
-    const link = join(libDir, 'libaio.so.1')
     await mkdir(libDir, { recursive: true })
     await rm(link, { force: true })
     await symlink(library, link)
     return true
-  } catch {
-    return false
+  } catch (error) {
+    throw new Error(
+      `MySQL needs libaio.so.1, and SpinDB could not link it in ${libDir}: ${(error as Error).message}\n` +
+        `Fix: sudo ln -s ${library} ${dirname(library)}/libaio.so.1`,
+    )
   }
 }
 

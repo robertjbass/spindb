@@ -99,9 +99,17 @@ async function createBinaryBackup(
   }
 }
 
+/** SQLite keeps comments in the SQL of a table: leave them out, but not in quotes. */
+function withoutComments(sql: string): string {
+  return sql.replace(
+    /("(?:[^"]|"")*"|'(?:[^']|'')*'|`[^`]*`|\[[^\]]*\])|\/\*[\s\S]*?\*\/|--[^\n]*/g,
+    (_match, quoted?: string) => quoted ?? ' ',
+  )
+}
+
 /** The module of a virtual table (such as fts5), or null for other tables. */
 function virtualTableModule(createSql: string): string | null {
-  const match = createSql.match(
+  const match = withoutComments(createSql).match(
     /^CREATE\s+VIRTUAL\s+TABLE\s+(?:"(?:[^"]|"")*"|'(?:[^']|'')*'|`[^`]*`|\[[^\]]*\]|[^\s"'`[]+)\s+USING\s+["'`[]?(\w+)/i,
   )
   return match ? match[1].toLowerCase() : null
@@ -192,9 +200,18 @@ export async function createSqlBackup(
     if (shadowTables.has(tableName)) continue
     const module = virtualTableModule(createSql)
     const isFullText = module !== null && /^fts[345]$/.test(module)
-    if (isFullText && /\bcontent\s*=\s*(''|"")/i.test(createSql)) {
+    const options = isFullText ? withoutComments(createSql) : ''
+    const hasDocsize = shadowTables.has(`${tableName}_docsize`)
+    // Without its text, or a list of the rows it holds, a full-text table would
+    // be copied with other search results.
+    const reason = /\bcontent\s*=\s*(''|""|``|\[\]|[,)])/i.test(options)
+      ? "does not keep its text (content='')"
+      : /\bcontent\s*=/i.test(options) && !hasDocsize
+        ? 'does not record which rows it holds'
+        : null
+    if (reason) {
       throw new Error(
-        `The full-text table "${tableName}" does not keep its text (content=''), so it cannot be written as SQL. ` +
+        `The full-text table "${tableName}" ${reason}, so it cannot be written as SQL. ` +
           (remote
             ? 'Drop it on the source, copy the database, then create and fill it again.'
             : 'Use a binary backup instead: spindb backup --format binary'),
@@ -221,7 +238,7 @@ export async function createSqlBackup(
     // An index on another table (content='...') lists every row of that table,
     // also those it does not hold. The docsize table knows which it holds.
     const indexedOnly =
-      isFullText && shadowTables.has(`${tableName}_docsize`)
+      isFullText && hasDocsize
         ? ` WHERE rowid IN (SELECT ${module === 'fts5' ? 'id' : 'docid'} FROM "${escapedName}_docsize")`
         : ''
     const dataResult = await libsqlQuery(
