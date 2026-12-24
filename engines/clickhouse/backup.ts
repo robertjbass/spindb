@@ -357,11 +357,22 @@ async function createSqlBackup(
     `-- Database: ${database}`,
     '',
   ]
-  const isLate = (engine: string) => /View$|^Dictionary$/.test(engine)
+  // Views come last, so none copies rows while they load. A dictionary comes
+  // after the tables, unless a column default reads it.
+  const isView = (engine: string) => engine.endsWith('View')
+  const isDictionary = (engine: string) => engine === 'Dictionary'
   for (const table of [
-    ...tables.filter(({ engine }) => !isLate(engine)),
     ...orderByDependency(
-      tables.filter(({ engine }) => isLate(engine)),
+      [
+        ...tables.filter(
+          ({ engine }) => !isView(engine) && !isDictionary(engine),
+        ),
+        ...tables.filter(({ engine }) => isDictionary(engine)),
+      ],
+      database,
+    ),
+    ...orderByDependency(
+      tables.filter(({ engine }) => isView(engine)),
       database,
     ),
   ]) {
