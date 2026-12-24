@@ -14,6 +14,7 @@ import {
   type ServerBinaryManagerConfig,
 } from '../../core/base-server-binary-manager'
 import { paths } from '../../config/paths'
+import { assertLibrariesPresent } from '../../core/library-env'
 import { spawnAsync } from '../../core/spawn-utils'
 import { getBinaryUrl } from './binary-urls'
 import { normalizeVersion } from './version-maps'
@@ -80,6 +81,8 @@ class PostgreSQLBinaryManager extends BaseServerBinaryManager {
         `${this.config.displayName} binary not found at ${binPath}/bin/`,
       )
     }
+
+    await assertLibrariesPresent([serverPath], this.config.displayName)
 
     let stdout: string
     try {
