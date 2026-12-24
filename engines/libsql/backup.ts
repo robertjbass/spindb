@@ -102,9 +102,10 @@ async function createBinaryBackup(
 /**
  * Create a SQL dump backup via the HTTP API
  */
-async function createSqlBackup(
-  container: ContainerConfig,
+export async function createSqlBackup(
+  container: Pick<ContainerConfig, 'name' | 'port'>,
   outputPath: string,
+  remote?: { baseUrl: string; authToken?: string },
 ): Promise<BackupResult> {
   const { port, name } = container
 
@@ -114,14 +115,17 @@ async function createSqlBackup(
 
   // Load auth token if credentials are stored
   const username = getDefaultUsername(Engine.LibSQL)
-  const creds = await loadCredentials(name, Engine.LibSQL, username)
-  const authToken = creds?.apiKey ?? undefined
+  const access = remote ?? {
+    authToken:
+      (await loadCredentials(name, Engine.LibSQL, username))?.apiKey ??
+      undefined,
+  }
 
   // Get all table names
   const tablesResult = await libsqlQuery(
     port,
-    "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_litestream_%' ORDER BY name",
-    { authToken },
+    "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE '\\_litestream\\_%' ESCAPE '\\' ORDER BY name",
+    access,
   )
 
   const lines: string[] = [
@@ -142,10 +146,17 @@ async function createSqlBackup(
     lines.push('')
 
     // Dump all rows
+    // Generated columns are left out: they cannot be inserted.
+    const columnResult = await libsqlQuery(
+      port,
+      `SELECT group_concat('"' || replace(name, '"', '""') || '"', ', ') FROM pragma_table_xinfo('${tableName.replace(/'/g, "''")}') WHERE hidden = 0`,
+      access,
+    )
+    const columnList = columnResult.rows[0]?.[0]
     const dataResult = await libsqlQuery(
       port,
-      `SELECT * FROM "${escapedName}"`,
-      { authToken },
+      `SELECT ${columnList?.type === 'text' ? columnList.value : '*'} FROM "${escapedName}"`,
+      access,
     )
 
     for (const dataRow of dataResult.rows) {
@@ -175,7 +186,7 @@ async function createSqlBackup(
   const indexResult = await libsqlQuery(
     port,
     "SELECT sql FROM sqlite_master WHERE type='index' AND sql IS NOT NULL ORDER BY name",
-    { authToken },
+    access,
   )
   for (const row of indexResult.rows) {
     const sql = String(row[0]?.type === 'text' ? row[0].value : row[0])
@@ -186,7 +197,7 @@ async function createSqlBackup(
   const viewResult = await libsqlQuery(
     port,
     "SELECT sql FROM sqlite_master WHERE type='view' ORDER BY name",
-    { authToken },
+    access,
   )
   for (const row of viewResult.rows) {
     const sql = String(row[0]?.type === 'text' ? row[0].value : row[0])
@@ -197,7 +208,7 @@ async function createSqlBackup(
   const triggerResult = await libsqlQuery(
     port,
     "SELECT sql FROM sqlite_master WHERE type='trigger' ORDER BY name",
-    { authToken },
+    access,
   )
   for (const row of triggerResult.rows) {
     const sql = String(row[0]?.type === 'text' ? row[0].value : row[0])
@@ -209,7 +220,7 @@ async function createSqlBackup(
   lines.push('')
 
   const content = lines.join('\n')
-  await writeFile(outputPath, content, 'utf-8')
+  await writeFile(outputPath, content, { mode: 0o600 })
 
   const stats = await stat(outputPath)
   return {

@@ -9,6 +9,7 @@ import { writeFile, rm, mkdir } from 'fs/promises'
 import { tmpdir } from 'os'
 import { assert, assertEqual } from '../utils/assertions'
 import {
+  databasesForTarget,
   assertAttachmentsIncluded,
   detectBackupFormat,
   parseConnectionString,
@@ -34,7 +35,20 @@ describe('CouchDB Restore Module', () => {
       /does not have the content of the attachments of 1 document/,
     )
     assertAttachmentsIncluded(database({ data: 'YWJj' }))
-    assertAttachmentsIncluded(database({ stub: true }), 'other')
+    assertAttachmentsIncluded(
+      [...database({ stub: true }), { name: 'other', docs: [] }],
+      'other',
+    )
+  })
+
+  it('puts a single database into the target, whatever its name was', () => {
+    const one = [{ name: 'live', docs: [{ _id: 'a' }] }]
+    const two = [...one, { name: 'other', docs: [] }]
+    assertEqual(databasesForTarget(one, 'copy')[0].name, 'copy', 'Renamed')
+    assertEqual(databasesForTarget(one, 'copy')[0].docs.length, 1, 'Documents')
+    assertEqual(databasesForTarget(two, 'other')[0].name, 'other', 'Matched')
+    nodeAssert.throws(() => databasesForTarget(two, 'copy'), /live, other/)
+    nodeAssert.throws(() => databasesForTarget([], 'copy'), /no databases/)
   })
 
   describe('detectBackupFormat', () => {

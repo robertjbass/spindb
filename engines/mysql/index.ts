@@ -3,6 +3,7 @@
  * Manages MySQL database containers using pre-built binaries from hostdb
  */
 
+import { breaksAsArgument, withSqlFile } from '../../core/windows-sql'
 import { normalizeRemoteDumpDefiners } from '../../core/mysql-import-definers'
 import { spawn, exec, execFile, type SpawnOptions } from 'child_process'
 import { promisify } from 'util'
@@ -1584,6 +1585,12 @@ export class MySQLEngine extends BaseEngine {
       quiet?: boolean
     },
   ): Promise<void> {
+    if (options.sql && breaksAsArgument(options.sql)) {
+      return withSqlFile(options.sql, (file) =>
+        this.runScript(container, { ...options, sql: undefined, file }),
+      )
+    }
+
     const { name, port } = container
     const db = options.database || container.database || 'mysql'
     assertValidDatabaseName(db)
@@ -1592,6 +1599,7 @@ export class MySQLEngine extends BaseEngine {
     const auth = await this.getLocalAdminAuth(name)
 
     const args = ['-h', '127.0.0.1', '-P', String(port), '-u', auth.user, db]
+    if (isWindows()) args.push('--default-character-set=utf8mb4')
 
     if (options.sql) {
       args.push('-e', options.sql)
@@ -1665,6 +1673,8 @@ export class MySQLEngine extends BaseEngine {
         : null
     const user = options?.username || localAuth?.user || engineDef.superuser
 
+    const useStdin = breaksAsArgument(query)
+
     // Use -B (batch mode) for tab-separated output
     const args = [
       '-h',
@@ -1675,8 +1685,7 @@ export class MySQLEngine extends BaseEngine {
       user,
       '-B',
       db,
-      '-e',
-      query,
+      ...(useStdin ? ['--default-character-set=utf8mb4'] : ['-e', query]),
     ]
 
     if (options?.ssl) {
@@ -1691,6 +1700,8 @@ export class MySQLEngine extends BaseEngine {
         stdio: ['pipe', 'pipe', 'pipe'],
         env,
       })
+
+      if (useStdin) proc.stdin?.end(query)
 
       let stdout = ''
       let stderr = ''

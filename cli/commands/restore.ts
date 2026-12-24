@@ -44,6 +44,11 @@ import {
   type RestoreOutcome,
 } from '../../core/restore-outcome'
 import { getEngineMetadata } from '../helpers'
+import { validateConnectionString } from './menu/validators'
+import {
+  getBackupExtension,
+  getDefaultFormat,
+} from '../../config/backup-formats'
 import {
   copyRedisKeyspace,
   type RedisCopyProgress,
@@ -315,54 +320,21 @@ export const restoreCommand = new Command('restore')
         }
 
         if (options.fromUrl) {
-          const isPgUrl =
-            options.fromUrl.startsWith('postgresql://') ||
-            options.fromUrl.startsWith('postgres://')
-          const isMysqlUrl = options.fromUrl.startsWith('mysql://')
           const isRedisUrl =
             options.fromUrl.startsWith('redis://') ||
             options.fromUrl.startsWith('rediss://')
 
-          if (engineName === 'postgresql' && !isPgUrl) {
-            const msg =
-              'Connection string must start with postgresql:// or postgres:// for PostgreSQL containers'
-            if (options.json) {
-              console.log(JSON.stringify({ error: msg }))
-            } else {
-              console.error(uiError(msg))
-            }
-            process.exit(1)
-          }
+          // The Redis copy below only speaks redis:// and rediss://.
+          const urlCheck =
+            isRedisLike && !isRedisUrl
+              ? 'Connection string must start with redis:// or rediss:// for Redis/Valkey containers'
+              : validateConnectionString(options.fromUrl, config.engine)
 
-          if (engineName === 'mysql' && !isMysqlUrl) {
-            const msg =
-              'Connection string must start with mysql:// for MySQL containers'
+          if (urlCheck !== true) {
             if (options.json) {
-              console.log(JSON.stringify({ error: msg }))
+              console.log(JSON.stringify({ error: urlCheck }))
             } else {
-              console.error(uiError(msg))
-            }
-            process.exit(1)
-          }
-
-          if (isRedisLike && !isRedisUrl) {
-            const msg =
-              'Connection string must start with redis:// or rediss:// for Redis/Valkey containers'
-            if (options.json) {
-              console.log(JSON.stringify({ error: msg }))
-            } else {
-              console.error(uiError(msg))
-            }
-            process.exit(1)
-          }
-
-          if (!isPgUrl && !isMysqlUrl && !isRedisUrl) {
-            const msg =
-              'Connection string must start with postgresql://, postgres://, mysql://, redis://, or rediss://'
-            if (options.json) {
-              console.log(JSON.stringify({ error: msg }))
-            } else {
-              console.error(uiError(msg))
+              console.error(uiError(urlCheck))
             }
             process.exit(1)
           }
@@ -504,7 +476,12 @@ export const restoreCommand = new Command('restore')
           }
 
           const timestamp = Date.now()
-          tempDumpPath = join(tmpdir(), `spindb-dump-${timestamp}.dump`)
+          // Some engines recognize a backup by its file extension.
+          const extension = getBackupExtension(
+            config.engine,
+            getDefaultFormat(config.engine),
+          )
+          tempDumpPath = join(tmpdir(), `spindb-dump-${timestamp}${extension}`)
           // A SIGTERM at a supervisor's deadline skips the `finally` below, so
           // the partial dump needs its own removal path.
           registerTempDump(tempDumpPath)
@@ -847,7 +824,7 @@ export const restoreCommand = new Command('restore')
 
             try {
               await engine.prepareRestore(config)
-              await engine.dropDatabase(config, databaseName)
+              await engine.clearDatabase(config, databaseName)
               // Don't remove from tracking - the database name stays the same
               // and addDatabase() is idempotent, so tracking remains valid
               dropSpinner.succeed(`Dropped database "${databaseName}"`)
@@ -943,7 +920,7 @@ export const restoreCommand = new Command('restore')
                   description: `Drop database "${databaseName}"`,
                   execute: async () => {
                     try {
-                      await engine.dropDatabase(config, databaseName)
+                      await engine.clearDatabase(config, databaseName)
                       logDebug(
                         `Rolled back: dropped database "${databaseName}"`,
                       )

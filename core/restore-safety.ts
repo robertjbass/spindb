@@ -127,7 +127,7 @@ export async function putCopyBack(
     if (!isFileBasedEngine(config.engine)) {
       await engine.prepareRestore(config)
       // Whatever the failed restore left behind.
-      await engine.dropDatabase(config, database).catch((error: unknown) => {
+      await engine.clearDatabase(config, database).catch((error: unknown) => {
         logDebug(`Nothing to drop before putting it back: ${String(error)}`)
       })
       if (!restoreCreatesDatabase(config.engine)) {
