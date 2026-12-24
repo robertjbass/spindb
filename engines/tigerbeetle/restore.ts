@@ -55,6 +55,7 @@ export async function detectBackupFormat(
 // Restore options for TigerBeetle
 export type RestoreOptions = {
   containerName: string
+  port: number
   server: InstanceServer
 }
 
@@ -74,11 +75,12 @@ export async function restoreBackup(
   backupPath: string,
   options: RestoreOptions,
 ): Promise<RestoreResult> {
-  const { containerName, server } = options
+  const { containerName, port, server } = options
   assertCompatibleFormat(await detectBackupFormat(backupPath))
   const previousDataPath = await replaceDataFolder({
     containerName,
     engine: Engine.TigerBeetle,
+    ports: [port],
     server,
     stage: ({ dataDir }) =>
       copyFile(backupPath, join(dataDir, '0_0.tigerbeetle')),

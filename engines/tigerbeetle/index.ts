@@ -742,6 +742,7 @@ export class TigerBeetleEngine extends BaseEngine {
     const { name } = container
     return restoreBackup(backupPath, {
       containerName: name,
+      port: container.port,
       server: {
         isRunning: () => processManager.isRunning(name, { engine: ENGINE }),
         stop: () => this.stop(container),

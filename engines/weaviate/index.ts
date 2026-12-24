@@ -651,7 +651,10 @@ export class WeaviateEngine extends BaseEngine {
     const ready = await this.waitForReady(port)
 
     if (ready) {
-      await writeFile(raftAddressFile, raftAddress)
+      // Without it the next start uses recovery mode, as before.
+      await writeFile(raftAddressFile, raftAddress).catch((error) => {
+        logDebug(`Could not save ${raftAddressFile}: ${String(error)}`)
+      })
       return {
         port,
         connectionString: this.getConnectionString(container),

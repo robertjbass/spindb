@@ -558,12 +558,15 @@ while the restore runs is not in the copy. To go back after a restore that worke
 Only a later restore that fully works removes older copies, and it never removes
 one from a failed or partial restore. `--no-backup` skips the copy.
 
-A file that writes to another database, was cut off, or belongs to another
-engine is refused before anything changes.
+A file that belongs to another engine, that creates, drops, switches to or
+inserts into another database, or that ends inside a value or a table's rows, is
+refused before anything changes.
 
 Qdrant, Meilisearch, Weaviate and TigerBeetle backups replace the whole
 container, running or stopped. The old data stays beside the new as
-`data.before-restore` (Qdrant: `storage.before-restore`).
+`data.before-restore` (Qdrant: `storage.before-restore`). If SpinDB is killed
+during such a restore, the next start goes back to the old data and sets the new
+data aside as `data.interrupted-restore`.
 
 The usual fix for a partial restore is to create the missing pieces first:
 

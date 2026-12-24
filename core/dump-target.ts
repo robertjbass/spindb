@@ -162,7 +162,12 @@ export async function scanDump(
   }
 
   function wantsMore(): boolean {
-    return head.length < HEAD_LENGTH || NAMES_A_LIST.test(head)
+    // `FROM stdin` comes after every column of a wide table.
+    return (
+      head.length < HEAD_LENGTH ||
+      NAMES_A_LIST.test(head) ||
+      (isPostgres && /^\s*COPY\s/i.test(head))
+    )
   }
 
   for await (const line of lines) {

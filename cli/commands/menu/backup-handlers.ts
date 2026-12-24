@@ -60,6 +60,7 @@ import {
   WHOLE_INSTANCE_RESTORE_ENGINES,
   assertExhaustive,
   restoreCreatesDatabase,
+  type ContainerConfig,
   type RestoreResult,
 } from '../../../types'
 import { pressEnterToContinue } from './shared'
@@ -427,6 +428,12 @@ async function refuseLibsqlSqlDump(backupPath: string): Promise<void> {
   await pressEnterToContinue()
 }
 
+function overwriteQuestion(config: ContainerConfig, database: string): string {
+  return WHOLE_INSTANCE_RESTORE_ENGINES.has(config.engine)
+    ? `This will replace everything in the container "${config.name}". Continue?`
+    : `This will overwrite all data in "${database}". Continue?`
+}
+
 export async function handleRestore(): Promise<void> {
   // Use a loop instead of recursion for "back" navigation
   while (true) {
@@ -737,6 +744,18 @@ export async function handleRestore(): Promise<void> {
 
     const engine = getEngine(config.engine)
 
+    // Before the drop: nothing after it may fail outside the put-back below.
+    const detectSpinner = createSpinner('Detecting backup format...')
+    detectSpinner.start()
+
+    const format = await engine.detectBackupFormat(backupPath)
+    detectSpinner.succeed(`Detected: ${format.description}`)
+
+    if (config.engine === 'libsql' && format.format !== 'binary') {
+      await refuseLibsqlSqlDump(backupPath)
+      return
+    }
+
     // Get existing databases in this container
     const existingDatabases = config.databases || [config.database]
 
@@ -833,7 +852,7 @@ export async function handleRestore(): Promise<void> {
 
       // Confirm overwrite
       const confirmed = await promptConfirm(
-        `This will overwrite all data in "${databaseName}". Continue?`,
+        overwriteQuestion(config, databaseName),
         false,
       )
 
@@ -844,13 +863,12 @@ export async function handleRestore(): Promise<void> {
       if (!isSingleDatabase) {
         // Refuse a wrong file and save a copy before anything is removed.
         try {
-          const detected = await engine.detectBackupFormat(backupPath)
-          engine.assertCompatibleBackup(detected)
+          engine.assertCompatibleBackup(format)
           if (!isTempFile) {
             await assertDumpFitsDatabase(backupPath, {
               database: databaseName,
               engine: config.engine,
-              format: detected.format,
+              format: format.format,
             })
           }
           savedCopy = await saveCopyBeforeRestore({
@@ -886,17 +904,6 @@ export async function handleRestore(): Promise<void> {
           return
         }
       }
-    }
-
-    const detectSpinner = createSpinner('Detecting backup format...')
-    detectSpinner.start()
-
-    const format = await engine.detectBackupFormat(backupPath)
-    detectSpinner.succeed(`Detected: ${format.description}`)
-
-    if (config.engine === 'libsql' && format.format !== 'binary') {
-      await refuseLibsqlSqlDump(backupPath)
-      return
     }
 
     // For Redis .redis text files, ask about merge vs replace behavior
@@ -1583,13 +1590,16 @@ export async function handleRestoreForContainer(
     }
   }
 
-  if (config.engine === 'libsql') {
-    if (format.format !== 'binary') {
-      await refuseLibsqlSqlDump(backupPath)
-      return
-    }
+  if (config.engine === 'libsql' && format.format !== 'binary') {
+    await refuseLibsqlSqlDump(backupPath)
+    return
+  }
+  if (
+    config.engine === 'libsql' ||
+    WHOLE_INSTANCE_RESTORE_ENGINES.has(config.engine)
+  ) {
     const confirmed = await promptConfirm(
-      `This will overwrite all data in "${databaseName}". Continue?`,
+      overwriteQuestion(config, databaseName),
       false,
     )
     if (!confirmed) {

@@ -14,7 +14,7 @@
 import { writeFile, stat } from 'fs/promises'
 import { spawn } from 'child_process'
 import { configManager } from '../../core/config-manager'
-import { logDebug, logWarning } from '../../core/error-handler'
+import { logDebug } from '../../core/error-handler'
 import {
   type ContainerConfig,
   type BackupOptions,
@@ -129,8 +129,9 @@ export async function createBackup(
           lines.push('')
         }
       } catch (error) {
-        logWarning(`Could not get CREATE TABLE for ${table}: ${error}`)
-        continue
+        throw new Error(
+          `Could not read the definition of table "${table}": ${(error as Error).message}`,
+        )
       }
 
       // Export table data
@@ -208,7 +209,9 @@ export async function createBackup(
           lines.push('')
         }
       } catch (error) {
-        logWarning(`Could not export data for ${table}: ${error}`)
+        throw new Error(
+          `Could not read table "${table}": ${(error as Error).message}`,
+        )
       }
     }
 

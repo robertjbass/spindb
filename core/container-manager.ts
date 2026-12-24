@@ -641,6 +641,8 @@ export class ContainerManager {
       for (const kept of [
         join(targetPath, 'before-restore'),
         `${targetData}.before-restore`,
+        `${targetData}.interrupted-restore`,
+        `${targetData}.restoring`,
       ]) {
         await rm(kept, { recursive: true, force: true })
       }

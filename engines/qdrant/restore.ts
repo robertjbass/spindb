@@ -77,6 +77,7 @@ export async function detectBackupFormat(
 // Restore options for Qdrant
 export type RestoreOptions = {
   containerName: string
+  port: number
   server: InstanceServer
 }
 
@@ -96,7 +97,7 @@ export async function restoreBackup(
   backupPath: string,
   options: RestoreOptions,
 ): Promise<RestoreResult> {
-  const { containerName, server } = options
+  const { containerName, port, server } = options
   assertCompatibleFormat(await detectBackupFormat(backupPath))
 
   const containerDir = paths.getContainerPath(containerName, {
@@ -107,6 +108,7 @@ export async function restoreBackup(
   const previousDataPath = await replaceDataFolder({
     containerName,
     engine: Engine.Qdrant,
+    ports: [port, port + 1],
     server,
     stage: ({ workDir }) =>
       copyFile(backupPath, join(workDir, 'restore.snapshot')),

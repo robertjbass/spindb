@@ -443,7 +443,7 @@ export class QdrantEngine extends BaseEngine {
       }
     }
 
-    await recoverInterruptedDataFolder(name, ENGINE)
+    await recoverInterruptedDataFolder(name, ENGINE, 'pending-storage-snapshot')
 
     // Use stored binary path if available (from container creation)
     let qdrantServer: string | null = null
@@ -933,6 +933,7 @@ export class QdrantEngine extends BaseEngine {
     const { name } = container
     return restoreBackup(backupPath, {
       containerName: name,
+      port: container.port,
       server: {
         isRunning: () => processManager.isRunning(name, { engine: ENGINE }),
         stop: () => this.stop(container),
