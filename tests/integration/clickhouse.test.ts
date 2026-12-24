@@ -389,6 +389,34 @@ describe(
       const sourceConfig = await containerManager.getConfig(containerName)
       assert(sourceConfig !== null, 'Source container config should exist')
 
+      // One view is replaced after the views that read it were created, and
+      // one keeps its rows in another table.
+      for (const sql of [
+        'CREATE TABLE view_src (x Int32) ENGINE = MergeTree ORDER BY x',
+        'CREATE TABLE view_dst (x Int32) ENGINE = MergeTree ORDER BY x',
+        'CREATE VIEW view_a AS SELECT x FROM view_src',
+        'CREATE MATERIALIZED VIEW `my view` TO view_dst AS SELECT x FROM view_src',
+        'CREATE MATERIALIZED VIEW `own rows` ENGINE = MergeTree ORDER BY x AS SELECT x FROM view_src',
+        'CREATE MATERIALIZED VIEW view_b ENGINE = MergeTree ORDER BY x AS SELECT x FROM view_a',
+        'INSERT INTO view_src VALUES (1), (2)',
+        'CREATE OR REPLACE VIEW view_a AS SELECT x, 1 AS y FROM view_src',
+      ]) {
+        await engine.runScript(sourceConfig!, { sql, database: DATABASE })
+      }
+      const viewCounts = async (config: typeof sourceConfig) => {
+        const counts: number[] = []
+        for (const name of ['view_dst', '`own rows`', 'view_b', 'view_a']) {
+          const { rows } = await engine.executeQuery(
+            config!,
+            `SELECT count() AS n FROM ${name}`,
+            { database: DATABASE },
+          )
+          counts.push(Number(rows[0].n))
+        }
+        return counts.join()
+      }
+      const sourceCounts = await viewCounts(sourceConfig)
+
       await engine.backup(sourceConfig!, backupPath, {
         database: DATABASE,
         format: 'sql',
@@ -398,6 +426,25 @@ describe(
       await engine.restore(clonedConfig!, backupPath, {
         database: DATABASE,
       })
+      assertEqual(
+        await viewCounts(clonedConfig),
+        sourceCounts,
+        'Views should hold the same rows after a restore',
+      )
+      for (const config of [sourceConfig, clonedConfig]) {
+        for (const name of ['`my view`', '`own rows`', 'view_b', 'view_a']) {
+          await engine.runScript(config!, {
+            sql: `DROP VIEW ${name}`,
+            database: DATABASE,
+          })
+        }
+        for (const name of ['view_src', 'view_dst']) {
+          await engine.runScript(config!, {
+            sql: `DROP TABLE ${name}`,
+            database: DATABASE,
+          })
+        }
+      }
 
       // Clean up backup file
       const { rm } = await import('fs/promises')
@@ -431,6 +478,18 @@ describe(
           'test_user',
         )
 
+        // A leftover view would copy the rows a second time.
+        for (const sql of [
+          'CREATE TABLE view_src (x Int32) ENGINE = MergeTree ORDER BY x',
+          'CREATE TABLE view_dst (x Int32) ENGINE = MergeTree ORDER BY x',
+          'CREATE MATERIALIZED VIEW `my view` TO view_dst AS SELECT x FROM view_src',
+          'CREATE MATERIALIZED VIEW `own rows` ENGINE = MergeTree ORDER BY x AS SELECT x FROM view_src',
+          `CREATE DICTIONARY dict (x Int32, y Int32) PRIMARY KEY x SOURCE(CLICKHOUSE(TABLE 'view_src' DB '${DATABASE}')) LAYOUT(FLAT()) LIFETIME(0)`,
+          'INSERT INTO view_src VALUES (1), (2)',
+        ]) {
+          await runScriptSQL(containerName, sql, DATABASE)
+        }
+
         // 2. Back up the current state (this becomes the "source of truth")
         await engine.backup(config!, backupPath, {
           database: DATABASE,
@@ -445,6 +504,15 @@ describe(
           "INSERT INTO test_user (id, name, email) VALUES (9001, 'Ghost Row', 'ghost@example.com')",
           DATABASE,
         )
+
+        // Added after the backup, so the restore keeps them.
+        for (const sql of [
+          "CREATE TABLE `late table` (x UInt64, y Int32 DEFAULT dictGet('dict', 'y', x)) ENGINE = MergeTree ORDER BY x",
+          'INSERT INTO `late table` (x, y) VALUES (1, 1), (2, 2)',
+          'CREATE MATERIALIZED VIEW `late view` ENGINE = MergeTree ORDER BY x POPULATE AS SELECT x FROM view_src',
+        ]) {
+          await runScriptSQL(containerName, sql, DATABASE)
+        }
 
         // 4. Assert the extra row is present: count is now before + 1
         const afterInsert = await getRowCount(
@@ -491,6 +559,45 @@ describe(
           0,
           'Extra (non-backup) row should be gone after clean restore',
         )
+
+        for (const name of [
+          'view_src',
+          'view_dst',
+          '`own rows`',
+          '`late table`',
+          '`late view`',
+        ]) {
+          const { rows } = await executeQuery(
+            containerName,
+            `SELECT count() AS count FROM ${name}`,
+            DATABASE,
+          )
+          assertEqual(Number(rows[0].count), 2, `${name} should hold 2 rows`)
+        }
+        // The view that was paused for the restore works again.
+        await runScriptSQL(
+          containerName,
+          'INSERT INTO view_src VALUES (3)',
+          DATABASE,
+        )
+        const late = await executeQuery(
+          containerName,
+          'SELECT count() AS count FROM `late view`',
+          DATABASE,
+        )
+        assertEqual(Number(late.rows[0].count), 3, 'The late view should run')
+
+        for (const sql of [
+          'DROP VIEW `late view`',
+          'DROP TABLE `late table`',
+          'DROP VIEW `my view`',
+          'DROP VIEW `own rows`',
+          'DROP DICTIONARY dict',
+          'DROP TABLE view_src',
+          'DROP TABLE view_dst',
+        ]) {
+          await runScriptSQL(containerName, sql, DATABASE)
+        }
 
         console.log(
           `   Clean restore replaced contents: ${before} -> ${afterInsert} -> ${afterRestore} rows`,

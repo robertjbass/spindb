@@ -19,6 +19,31 @@ describe('scanDump', () => {
       Engine.PostgreSQL,
       'SET x = 1;\nCREATE DATABASE billing WITH TEMPLATE = template0;',
     ],
+    [
+      'a DROP after \\g',
+      Engine.PostgreSQL,
+      'SELECT 1\n\\g\nDROP DATABASE billing;',
+    ],
+    [
+      'a DROP after \\gset at the end of a line',
+      Engine.PostgreSQL,
+      'SELECT 1 AS a \\gset\nDROP DATABASE billing;',
+    ],
+    [
+      'a DROP sent with \\gexec',
+      Engine.PostgreSQL,
+      'DROP DATABASE billing \\gexec\nSELECT 1;',
+    ],
+    [
+      'a DROP after \\;',
+      Engine.PostgreSQL,
+      'SELECT 1\\; DROP DATABASE billing;',
+    ],
+    [
+      'a DROP after \\r',
+      Engine.PostgreSQL,
+      'SELECT 1\n\\r\nDROP DATABASE billing;',
+    ],
     ['a psql connect', Engine.PostgreSQL, 'SELECT 1;\n\\connect billing'],
     [
       'a psql connect string',
@@ -151,6 +176,21 @@ describe('scanDump', () => {
       'COPY rows',
       Engine.PostgreSQL,
       "COPY public.t (a) FROM stdin;\nCREATE DATABASE billing; it's\n\\connect billing\n\\.\nSELECT 1;",
+    ],
+    [
+      'a statement \\r throws away',
+      Engine.PostgreSQL,
+      'DROP DATABASE billing\n\\r\nSELECT 1;',
+    ],
+    [
+      'a backslash command in a string',
+      Engine.PostgreSQL,
+      "INSERT INTO t VALUES ('\n\\g\nDROP DATABASE billing;\n\\connect billing');",
+    ],
+    [
+      'pg_dump restrict lines',
+      Engine.PostgreSQL,
+      '\\restrict abc\nSELECT 1;\n\\unrestrict abc',
     ],
     [
       'connect to the same database',

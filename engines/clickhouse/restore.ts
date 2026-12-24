@@ -5,6 +5,7 @@
 
 import { spawn } from 'child_process'
 import { open } from 'fs/promises'
+import { createInterface } from 'readline'
 import { existsSync, statSync, createReadStream } from 'fs'
 import {
   getDefaultUsername,
@@ -14,7 +15,6 @@ import { logDebug, logWarning } from '../../core/error-handler'
 import {
   requireClickHousePath,
   validateClickHouseIdentifier,
-  escapeClickHouseIdentifier,
 } from './cli-utils'
 import { Engine, type BackupFormat, type RestoreResult } from '../../types'
 
@@ -207,6 +207,9 @@ async function executeQuery(
       String(port),
       '--database',
       database,
+      // What the restore drops, it creates again.
+      '--check_table_dependencies',
+      '0',
       '--query',
       query,
     ]
@@ -239,79 +242,83 @@ async function executeQuery(
   })
 }
 
-/**
- * Get list of tables in a database
- */
-async function getTablesInDatabase(
-  clickhousePath: string,
-  port: number,
-  database: string,
-  auth?: ClickHouseLocalAuth,
-): Promise<string[]> {
-  try {
-    // Validate database name
-    validateClickHouseIdentifier(database, 'database')
-    const escapedDb = database.replace(/'/g, "''")
+const CREATES =
+  /^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:MATERIALIZED\s+|LIVE\s+|WINDOW\s+)?VIEW|TABLE|DICTIONARY)\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:(?:`(?:[^`\\]|\\.|``)*`|"[^"]*"|\w+)\.)?(?:`((?:[^`\\]|\\.|``)*)`|"([^"]*)"|(\w+))/i
 
-    const result = await executeQuery(
-      clickhousePath,
-      port,
-      database,
-      `SELECT name FROM system.tables WHERE database = '${escapedDb}'`,
-      auth,
-    )
-
-    if (!result) {
-      return []
-    }
-
-    return result
-      .split('\n')
-      .map((line) => line.trim())
-      .filter(Boolean)
-  } catch (error) {
-    logDebug(`Failed to get tables: ${error}`)
-    return []
+/** The names of the tables, views and dictionaries a backup creates. */
+export async function namesInBackup(
+  lines: AsyncIterable<string> | Iterable<string>,
+): Promise<Set<string>> {
+  const names = new Set<string>()
+  for await (const line of lines) {
+    const [, quoted, doubleQuoted, plain] = CREATES.exec(line) ?? []
+    const name =
+      quoted?.replace(/\\(.)|``/g, (_, char?: string) => char ?? '`') ??
+      doubleQuoted ??
+      plain
+    if (name) names.add(name)
   }
+  return names
 }
 
 /**
- * Drop all tables in a database (for clean restore)
+ * Make room for a clean restore. Drops what the backup creates again and keeps
+ * the rest. A materialized view that is kept would copy the restored rows a
+ * second time, so it is detached until the rows are in. Returns those views,
+ * already quoted.
  */
-async function dropAllTables(
-  clickhousePath: string,
-  port: number,
+async function clearForRestore(
+  run: (sql: string) => Promise<string>,
   database: string,
-  auth?: ClickHouseLocalAuth,
-): Promise<void> {
-  const tables = await getTablesInDatabase(clickhousePath, port, database, auth)
-
-  if (tables.length === 0) {
-    logDebug('No existing tables to drop')
-    return
-  }
-
-  logDebug(
-    `Dropping ${tables.length} existing table(s) in database "${database}"`,
+  backupPath: string,
+): Promise<string[]> {
+  validateClickHouseIdentifier(database, 'database')
+  const restored = await namesInBackup(
+    createInterface({ input: createReadStream(backupPath) }),
   )
+  // The hidden `.inner` table of a materialized view goes with its view.
+  const found = (
+    await run(
+      `SELECT name, engine FROM system.tables
+       WHERE database = '${database}' AND NOT is_temporary
+         AND NOT startsWith(name, '.inner')
+       ORDER BY endsWith(engine, 'View') DESC FORMAT JSONEachRow`,
+    )
+  )
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as { name: string; engine: string })
 
-  for (const table of tables) {
+  const detached: string[] = []
+  try {
+    for (const { name, engine } of found) {
+      const quoted = `\`${name.replace(/[\\`]/g, '\\$&')}\``
+      if (restored.has(name)) {
+        const kind = engine === 'Dictionary' ? 'DICTIONARY' : 'TABLE'
+        await run(`DROP ${kind} IF EXISTS ${quoted}`)
+      } else if (engine === 'MaterializedView') {
+        await run(`DETACH TABLE ${quoted}`)
+        detached.push(quoted)
+      }
+    }
+  } catch (error) {
+    await attachViews(run, detached)
+    throw error
+  }
+  return detached
+}
+
+async function attachViews(
+  run: (sql: string) => Promise<string>,
+  views: string[],
+): Promise<void> {
+  for (const view of views) {
     try {
-      // Validate table name
-      validateClickHouseIdentifier(table, 'table')
-      const escapedTable = escapeClickHouseIdentifier(table)
-
-      await executeQuery(
-        clickhousePath,
-        port,
-        database,
-        `DROP TABLE IF EXISTS ${escapedTable}`,
-        auth,
-      )
-      logDebug(`Dropped table: ${table}`)
+      await run(`ATTACH TABLE ${view}`)
     } catch (error) {
-      // Log warning but continue with other tables
-      logWarning(`Failed to drop table "${table}": ${error}`)
+      logWarning(
+        `The view ${view} was paused for the restore and could not be started again. Run: ATTACH TABLE ${view}. ${error}`,
+      )
     }
   }
 }
@@ -331,12 +338,23 @@ async function restoreSqlBackup(
   const clickhousePath = await requireClickHousePath(version)
   const auth = await loadLocalClickHouseAuth(containerName)
 
-  // If clean mode, drop existing tables first
-  if (clean) {
-    logDebug('Clean mode: dropping existing tables before restore')
-    await dropAllTables(clickhousePath, port, database, auth)
+  const run = (sql: string) =>
+    executeQuery(clickhousePath, port, database, sql, auth)
+  const detached = clean ? await clearForRestore(run, database, backupPath) : []
+  try {
+    return await loadSqlBackup(clickhousePath, port, database, backupPath, auth)
+  } finally {
+    await attachViews(run, detached)
   }
+}
 
+function loadSqlBackup(
+  clickhousePath: string,
+  port: number,
+  database: string,
+  backupPath: string,
+  auth?: ClickHouseLocalAuth,
+): Promise<RestoreResult> {
   return new Promise<RestoreResult>((resolve, reject) => {
     const args = [
       'client',

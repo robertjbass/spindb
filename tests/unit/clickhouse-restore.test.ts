@@ -4,6 +4,7 @@ import { join } from 'path'
 import { tmpdir } from 'os'
 import {
   detectBackupFormat,
+  namesInBackup,
   parseConnectionString,
 } from '../../engines/clickhouse/restore'
 import { assert, assertEqual } from '../utils/assertions'
@@ -22,6 +23,23 @@ describe('ClickHouse Restore', () => {
     } catch {
       // Ignore errors (e.g., ENOENT if already cleaned up)
     }
+  })
+
+  it('finds what a backup creates, and nothing in its rows', async () => {
+    const names = await namesInBackup([
+      '-- Table: not_this',
+      'CREATE TABLE plain (`x` Int32) ENGINE = Memory;',
+      'CREATE TABLE IF NOT EXISTS shop.`with space` (x Int32)',
+      'CREATE MATERIALIZED VIEW `a``b\\`c` TO plain AS SELECT x FROM t',
+      'CREATE OR REPLACE VIEW "quoted" AS SELECT 1',
+      'CREATE DICTIONARY dict (x Int32)',
+      "INSERT INTO plain VALUES ('CREATE TABLE other (x)');",
+    ])
+    assertEqual(
+      [...names].join('|'),
+      ['plain', 'with space', 'a`b`c', 'quoted', 'dict'].join('|'),
+      'Names in the backup',
+    )
   })
 
   describe('detectBackupFormat', () => {
