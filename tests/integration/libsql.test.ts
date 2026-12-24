@@ -708,6 +708,112 @@ describe('libSQL Integration Tests', () => {
     }
   })
 
+  it('should copy full-text tables, their row numbers and triggers', async () => {
+    const engine = getEngine(ENGINE)
+    const dir = await mkdtemp(join(tmpdir(), 'spindb-libsql-fts-'))
+    const names = ['source', 'sql', 'url'].map((suffix) =>
+      generateTestName(`libsql-test-fts-${suffix}`),
+    )
+    const ports = await findConsecutiveFreePorts(3, testPorts[1] + 1)
+    try {
+      const configs = []
+      for (const [index, name] of names.entries()) {
+        await containerManager.create(name, {
+          engine: ENGINE,
+          version: TEST_VERSION,
+          port: ports[index],
+          database: DATABASE,
+        })
+        await engine.initDataDir(name, TEST_VERSION, { port: ports[index] })
+        const config = (await containerManager.getConfig(name))!
+        await engine.start(config)
+        configs.push(config)
+      }
+      const [source, fromSql, fromUrl] = configs
+
+      for (const sql of [
+        // No INTEGER PRIMARY KEY, and a deleted row: a copy could renumber it.
+        'CREATE TABLE post (title TEXT)',
+        "CREATE VIRTUAL TABLE post_fts USING fts5(title, content='post')",
+        `CREATE TRIGGER post_ai AFTER INSERT ON post BEGIN
+          INSERT INTO post_fts(rowid, title) VALUES (new.rowid, new.title);
+          UPDATE counter SET n = CASE WHEN n IS NULL THEN 1 ELSE n + 1 END; END`,
+        'CREATE TABLE counter (n INTEGER)',
+        'INSERT INTO counter VALUES (0)',
+        "INSERT INTO post VALUES ('gone'), ('Hello; World'), ('Second')",
+        "INSERT INTO post_fts(post_fts, rowid, title) VALUES ('delete', 1, 'gone')",
+        'DELETE FROM post WHERE rowid = 1',
+        'CREATE VIRTUAL TABLE "odd ""fts""" USING fts5(body, note UNINDEXED)',
+        `INSERT INTO "odd ""fts"""(rowid, body, note) VALUES (42, 'it''s here', 'n')`,
+        'CREATE VIRTUAL TABLE old_fts USING fts4(body)',
+        "INSERT INTO old_fts(docid, body) VALUES (7, 'older')",
+        "CREATE VIRTUAL TABLE words USING fts5vocab('post_fts', 'row')",
+      ]) {
+        await libsqlQuery(source.port, sql)
+      }
+
+      const dump = join(dir, 'fts.sql')
+      await engine.backup(source, dump, { database: DATABASE, format: 'sql' })
+      const { stdout } = await engine.restore(fromSql, dump, {
+        database: DATABASE,
+      })
+      assert(!stdout?.includes('failed'), `every statement must run: ${stdout}`)
+
+      const copy = join(dir, 'fts.db')
+      await engine.dumpFromConnectionString(
+        `http://127.0.0.1:${source.port}`,
+        copy,
+      )
+      await engine.restore(fromUrl, copy, { database: DATABASE })
+
+      const checks: Array<[string, string]> = [
+        ["SELECT rowid FROM post_fts WHERE post_fts MATCH 'world'", '2'],
+        ['SELECT group_concat(rowid) FROM post', '2,3'],
+        [`SELECT rowid FROM "odd ""fts""" WHERE body MATCH 'here'`, '42'],
+        [`SELECT note FROM "odd ""fts"""`, 'n'],
+        ["SELECT docid FROM old_fts WHERE old_fts MATCH 'older'", '7'],
+        ["SELECT count(*) FROM words WHERE term = 'gone'", '0'],
+        ['SELECT n FROM counter', '3'],
+      ]
+      for (const { port } of [fromSql, fromUrl]) {
+        const one = async (sql: string) => {
+          const cell = (await libsqlQuery(port, sql)).rows[0]?.[0]
+          return cell?.type === 'blob' ? cell.base64 : String(cell?.value)
+        }
+        for (const [sql, expected] of checks) {
+          assertEqual(await one(sql), expected, sql)
+        }
+        await libsqlQuery(port, "INSERT INTO post VALUES ('Third')")
+        assertEqual(
+          await one("SELECT rowid FROM post_fts WHERE post_fts MATCH 'third'"),
+          '4',
+          'the trigger must work',
+        )
+        assertEqual(await one('SELECT n FROM counter'), '4', 'trigger body')
+      }
+
+      await libsqlQuery(
+        source.port,
+        "CREATE VIRTUAL TABLE bare USING fts5(body, content='')",
+      )
+      await rejects(
+        engine.dumpFromConnectionString(
+          `http://127.0.0.1:${source.port}`,
+          copy,
+        ),
+        /does not keep its text/,
+      )
+    } finally {
+      for (const name of names) {
+        const config = await containerManager.getConfig(name)
+        if (!config) continue
+        await engine.stop(config)
+        await containerManager.delete(name, { force: true })
+      }
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
   it('should verify cloned data matches source', async () => {
     console.log('\n Verifying cloned data matches source...')
 

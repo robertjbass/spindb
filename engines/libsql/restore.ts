@@ -32,7 +32,8 @@ import {
 
 /**
  * Split SQL content into individual statements, respecting quoted strings
- * and comments. Avoids breaking on semicolons inside string literals.
+ * and comments. Avoids breaking on semicolons inside string literals, and
+ * keeps the statements inside a trigger together.
  */
 function splitSqlStatements(content: string): string[] {
   const statements: string[] = []
@@ -41,6 +42,8 @@ function splitSqlStatements(content: string): string[] {
   let inDoubleQuote = false
   let inLineComment = false
   let inBlockComment = false
+  // Where the last statement inside the current trigger ended.
+  let triggerFrom = 0
   let i = 0
 
   while (i < content.length) {
@@ -121,6 +124,17 @@ function splitSqlStatements(content: string): string[] {
     }
 
     if (ch === ';') {
+      // Each statement in a trigger ends with a semicolon, so its END is alone.
+      if (
+        /^\s*CREATE\s+(TEMP\s+|TEMPORARY\s+)?TRIGGER\b/i.test(current) &&
+        !/^\s*END\s*$/i.test(current.slice(triggerFrom))
+      ) {
+        current += ch
+        triggerFrom = current.length
+        i++
+        continue
+      }
+      triggerFrom = 0
       const trimmed = current.trim()
       if (trimmed) {
         statements.push(trimmed)
