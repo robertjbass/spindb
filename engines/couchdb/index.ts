@@ -1698,7 +1698,9 @@ export class CouchDBEngine extends BaseEngine {
 
     // Write backup to file
     await mkdir(dirname(outputPath), { recursive: true })
-    await writeFile(outputPath, JSON.stringify(backup, null, 2))
+    await writeFile(outputPath, JSON.stringify(backup, null, 2), {
+      mode: 0o600,
+    })
 
     return {
       filePath: outputPath,

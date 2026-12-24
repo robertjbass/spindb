@@ -1066,7 +1066,7 @@ export class InfluxDBEngine extends BaseEngine {
     }
 
     // Write SQL content to file
-    await writeFile(outputPath, sqlContent, 'utf-8')
+    await writeFile(outputPath, sqlContent, { mode: 0o600 })
 
     return {
       filePath: outputPath,

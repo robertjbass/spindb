@@ -182,6 +182,28 @@ export async function createSqlBackup(
     lines.push('')
   }
 
+  // The last ID each AUTOINCREMENT table gave out. Without it, a restored table
+  // could give out the ID of a deleted row again.
+  const sequenceTable = await libsqlQuery(
+    port,
+    "SELECT 1 FROM sqlite_master WHERE name = 'sqlite_sequence'",
+    access,
+  )
+  if (sequenceTable.rows.length > 0) {
+    const sequences = await libsqlQuery(
+      port,
+      "SELECT quote(name), CAST(seq AS TEXT) FROM sqlite_sequence WHERE typeof(seq) = 'integer'",
+      access,
+    )
+    for (const [name, seq] of sequences.rows) {
+      if (name?.type !== 'text' || seq?.type !== 'text') continue
+      lines.push(
+        `DELETE FROM sqlite_sequence WHERE name = ${name.value};`,
+        `INSERT INTO sqlite_sequence (name, seq) VALUES (${name.value}, ${seq.value});`,
+      )
+    }
+  }
+
   // Get indexes
   const indexResult = await libsqlQuery(
     port,

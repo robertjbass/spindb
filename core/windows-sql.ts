@@ -16,6 +16,17 @@ export function breaksAsArgument(
   return platform === 'win32' && /[^\x00-\x7f]/.test(sql)
 }
 
+/**
+ * SQL for `psql -f` that behaves like `psql -c`: it stops at the first error,
+ * and several statements succeed or fail together.
+ */
+export function psqlScript(sql: string): string {
+  const stop = '\\set ON_ERROR_STOP on\n'
+  if (!/;\s*\S/.test(sql)) return `${stop}${sql}\n`
+  // QUIET keeps the added BEGIN and COMMIT out of the output.
+  return `${stop}\\set QUIET on\nBEGIN;\n\\set QUIET off\n${sql}\n;\n\\set QUIET on\nCOMMIT;\n`
+}
+
 export async function withSqlFile<T>(
   sql: string,
   run: (file: string) => Promise<T>,

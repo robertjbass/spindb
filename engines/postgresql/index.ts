@@ -1,4 +1,8 @@
-import { breaksAsArgument, withSqlFile } from '../../core/windows-sql'
+import {
+  breaksAsArgument,
+  psqlScript,
+  withSqlFile,
+} from '../../core/windows-sql'
 import { join } from 'path'
 import { spawn, exec, type SpawnOptions } from 'child_process'
 import { promisify } from 'util'
@@ -1289,7 +1293,7 @@ export class PostgreSQLEngine extends BaseEngine {
     },
   ): Promise<void> {
     if (options.sql && breaksAsArgument(options.sql)) {
-      return withSqlFile(options.sql, (file) =>
+      return withSqlFile(psqlScript(options.sql), (file) =>
         this.runScript(container, { ...options, sql: undefined, file }),
       )
     }
@@ -1388,7 +1392,7 @@ export class PostgreSQLEngine extends BaseEngine {
       '-d',
       db,
       '--csv',
-      ...(useStdin ? ['-v', 'ON_ERROR_STOP=1', '-f', '-'] : ['-c', query]),
+      ...(useStdin ? ['-f', '-'] : ['-c', query]),
     ]
 
     // Pass password and SSL mode via env for remote containers
@@ -1407,7 +1411,7 @@ export class PostgreSQLEngine extends BaseEngine {
         env,
       })
 
-      if (useStdin) proc.stdin?.end(query)
+      if (useStdin) proc.stdin?.end(psqlScript(query))
 
       let stdout = ''
       let stderr = ''
