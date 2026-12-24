@@ -168,6 +168,7 @@ export async function createSqlBackup(
 
   // A virtual table keeps its data in shadow tables, which creating it makes
   // again. A full-text index finds its rows by rowid, so rowids must not change.
+  // A primary key without an index is the rowid, and is copied as a column.
   const shadowTables = new Set<string>()
   const rowidTables = new Set<string>()
   if (tables.some(({ sql }) => virtualTableModule(sql))) {
@@ -176,7 +177,8 @@ export async function createSqlBackup(
       `SELECT l.name, l.type FROM pragma_table_list l
        WHERE l.schema = 'main' AND (l.type = 'shadow' OR (l.type = 'table' AND l.wr = 0
          AND NOT EXISTS (SELECT 1 FROM pragma_table_xinfo(l.name) c WHERE lower(c.name) = 'rowid')
-         AND NOT EXISTS (SELECT 1 FROM pragma_table_xinfo(l.name) c WHERE c.pk = 1 AND upper(c.type) = 'INTEGER')))`,
+         AND (EXISTS (SELECT 1 FROM pragma_index_list(l.name) i WHERE i.origin = 'pk')
+           OR NOT EXISTS (SELECT 1 FROM pragma_table_xinfo(l.name) c WHERE c.pk > 0))))`,
       access,
     )
     for (const [name, type] of list.rows) {
@@ -216,9 +218,15 @@ export async function createSqlBackup(
     const columnList = columnResult.rows[0]?.[0]
     const rowid =
       isFullText || rowidTables.has(tableName) ? 'rowid AS "rowid", ' : ''
+    // An index on another table (content='...') lists every row of that table,
+    // also those it does not hold. The docsize table knows which it holds.
+    const indexedOnly =
+      isFullText && shadowTables.has(`${tableName}_docsize`)
+        ? ` WHERE rowid IN (SELECT ${module === 'fts5' ? 'id' : 'docid'} FROM "${escapedName}_docsize")`
+        : ''
     const dataResult = await libsqlQuery(
       port,
-      `SELECT ${rowid}${columnList?.type === 'text' ? columnList.value : '*'} FROM "${escapedName}"`,
+      `SELECT ${rowid}${columnList?.type === 'text' ? columnList.value : '*'} FROM "${escapedName}"${indexedOnly}`,
       access,
     )
 
