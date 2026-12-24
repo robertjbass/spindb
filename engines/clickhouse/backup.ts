@@ -238,8 +238,17 @@ export function referencedNames(
   const tokens = statement.matchAll(
     /'((?:[^'\\]|\\.|'')*)'|(?<![\w`.])(`(?:[^`\\]|\\.|``)*`|\w+)(?:\.(`(?:[^`\\]|\\.|``)*`|\w+))?/gs,
   )
-  for (const [, literal, first, second] of tokens) {
-    if (literal?.startsWith(`${database}.`)) {
+  for (const token of tokens) {
+    const [, literal, first, second] = token
+    if (literal !== undefined) {
+      // Any other text can look like a name without being one.
+      const before = statement.slice(0, token.index)
+      if (
+        !literal.startsWith(`${database}.`) ||
+        !/\b(?:dict|joinGet)\w*\(\s*$/i.test(before)
+      ) {
+        continue
+      }
       names.add(literal.slice(database.length + 1))
     } else if (second && unquote(first) === database) {
       names.add(unquote(second))

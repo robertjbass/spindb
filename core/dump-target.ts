@@ -44,7 +44,7 @@ const PSQL_CONNECT = /^\\c(?:onnect)?\s+(?:-\S+\s+)*(?:"([^"]+)"|(\S+))/
 // psql commands that send the statement typed so far, as `;` does.
 const PSQL_SEND =
   /^\\(?:;|(?:g|gx|gset|gexec|gdesc|crosstabview|watch)(?![A-Za-z_]))/
-const PSQL_RESET = /^\\r(?:eset)?(?![A-Za-z_])/
+const PSQL_RESET = /^\\r(?:eset)?(?=\s|\\|$)/
 
 // Everything between the verb and the object a statement changes.
 const CHANGES =
@@ -222,7 +222,13 @@ export async function scanDump(
         if (name && name !== '-' && name !== options.database) {
           return { otherDatabase: name, isComplete: true }
         }
-        if (PSQL_RESET.test(command)) head = ''
+        // `\r` throws the statement away, but not inside a skipped `\if`, so
+        // look at it first.
+        if (PSQL_RESET.test(command)) {
+          const other = otherIn(head)
+          if (other) return { otherDatabase: other, isComplete: true }
+          head = ''
+        }
       }
       if (token[0] === delimiter || (command && PSQL_SEND.test(command))) {
         const other = otherIn(head)

@@ -20,7 +20,7 @@ Every engine runs on **5 runners**, with darwin-x64 reduced to a smoke set:
 |---------------|--------|-------|
 | linux-x64 | ubuntu-22.04 | Older glibc (2.35) — catches binary compatibility issues |
 | linux-x64 | ubuntu-24.04 | Newer glibc (2.39) — catches library renames (e.g., libaio) |
-| linux-arm64 | `ubuntu-24.04-arm` + Docker | **Native arm64, runs on every PR and the nightly cron** (no emulation since the 0.70.x cycle). Full engine set, same image and timeouts as the x64 Docker job. In the `CI Success` gate since 0.70.2, so a red arm64 leg blocks the PR - still worth reading by name on hostdb bumps |
+| linux-arm64 | `ubuntu-24.04-arm` + Docker | **Native arm64, runs on every PR and the nightly cron** (no emulation since the 0.70.x cycle). Every engine except the [manual ones](#engines-tested-only-by-hand), same image and timeouts as the x64 Docker job. In the `CI Success` gate since 0.70.2, so a red arm64 leg blocks the PR - still worth reading by name on hostdb bumps |
 | darwin-x64 | macos-15-intel | **Smoke set only**: PostgreSQL + Redis (see below) |
 | darwin-arm64 | macos-14 | Apple Silicon |
 | win32-x64 | windows-latest | |
@@ -47,7 +47,7 @@ runners — see the OS Coverage Strategy header in `ci.yml`.
 
 ### linux-arm64 runs natively, not under QEMU
 
-The `Docker Linux ARM64` job reuses the Docker E2E image (`tests/docker/Dockerfile`) and `run-e2e.sh` in smoke test mode, exactly like the x64 leg, on GitHub's hosted native arm64 runner (`ubuntu-24.04-arm`, free for public repositories). Because it is real hardware rather than emulation it runs on every PR and on the nightly cron with no special timeouts and no skipped engines.
+The `Docker Linux ARM64` job reuses the Docker E2E image (`tests/docker/Dockerfile`) and `run-e2e.sh` in smoke test mode, exactly like the x64 leg, on GitHub's hosted native arm64 runner (`ubuntu-24.04-arm`, free for public repositories). Because it is real hardware rather than emulation it runs on every PR and on the nightly cron with no special timeouts. Like the x64 leg, it skips only the engines tested by hand.
 
 It replaced a QEMU-emulated, dispatch-only version of the same job that **failed every dispatch it ever had**: TigerBeetle requires io_uring and QEMU user-mode emulation does not implement io_uring at all (`error(io): io_uring is not available ... SystemOutdated`). 16 of 17 engines passed, the job was permanently red, and a hostdb bump shipped against it. Emulation also forced SurrealDB and ClickHouse to be skipped and the startup timeouts inflated roughly 5x; none of that is needed now.
 

@@ -44,6 +44,16 @@ describe('scanDump', () => {
       Engine.PostgreSQL,
       'SELECT 1\n\\r\nDROP DATABASE billing;',
     ],
+    [
+      'a DROP before a \\r that psql skips',
+      Engine.PostgreSQL,
+      'DROP DATABASE billing\n\\if false\n\\r\n\\endif\n;',
+    ],
+    [
+      'a DROP before an invalid \\r;',
+      Engine.PostgreSQL,
+      'DROP DATABASE billing\n\\r;\n;',
+    ],
     ['a psql connect', Engine.PostgreSQL, 'SELECT 1;\n\\connect billing'],
     [
       'a psql connect string',
@@ -176,11 +186,6 @@ describe('scanDump', () => {
       'COPY rows',
       Engine.PostgreSQL,
       "COPY public.t (a) FROM stdin;\nCREATE DATABASE billing; it's\n\\connect billing\n\\.\nSELECT 1;",
-    ],
-    [
-      'a statement \\r throws away',
-      Engine.PostgreSQL,
-      'DROP DATABASE billing\n\\r\nSELECT 1;',
     ],
     [
       'a backslash command in a string',

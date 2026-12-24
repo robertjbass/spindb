@@ -80,7 +80,10 @@ describe('CockroachDB and ClickHouse SQL export', () => {
     // A column or a text with the name of a view is not that view.
     assert.deepEqual(
       order(
-        ['a', "CREATE VIEW shop.a AS SELECT x AS b, 'b' AS y, t.b FROM shop.t"],
+        [
+          'a',
+          "CREATE VIEW shop.a AS SELECT x AS b, 'shop.b' AS y, t.b FROM shop.t",
+        ],
         ['b', 'CREATE MATERIALIZED VIEW shop.b AS SELECT x FROM shop.a'],
       ),
       ['a', 'b'],
