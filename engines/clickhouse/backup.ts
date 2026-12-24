@@ -213,30 +213,41 @@ export function withoutDatabaseName(
   )
 }
 
-type Definition = { name: string; statement: string }
+type Definition = { name: string; create_table_query: string }
 
 /**
- * Put each definition after the ones its statement names. The rest keep their
- * order, and so do definitions that name each other. A name can also be inside
- * a string, as in `dictGet('prices', ...)`.
+ * Put each definition after the ones it reads. ClickHouse writes the database
+ * name before every table it refers to, also inside `dictGet('shop.d', ...)`,
+ * which tells a table from a column or an alias with the same name. The rest
+ * keep their order.
  */
-export function orderByDependency<T extends Definition>(definitions: T[]): T[] {
+export function orderByDependency<T extends Definition>(
+  definitions: T[],
+  database: string,
+): T[] {
   const byName = new Map(definitions.map((item) => [item.name, item]))
   const ordered = new Set<T>()
   const visited = new Set<T>()
+  const unquote = (name: string) =>
+    name.startsWith('`')
+      ? name
+          .slice(1, -1)
+          .replace(/\\(.)|``/gs, (_, char?: string) => char ?? '`')
+      : name
 
   function visit(item: T): void {
     if (visited.has(item)) return
     visited.add(item)
-    const tokens = item.statement.matchAll(
-      /`((?:[^`\\]|\\.|``)*)`|'((?:[^'\\]|\\.|'')*)'|\w+/gs,
+    const tokens = item.create_table_query.matchAll(
+      /'((?:[^'\\]|\\.|'')*)'|(?<![\w`.])(`(?:[^`\\]|\\.|``)*`|\w+)(?:\.(`(?:[^`\\]|\\.|``)*`|\w+))?/gs,
     )
-    for (const [text, quoted, literal] of tokens) {
-      const name =
-        quoted?.replace(/\\(.)|``/gs, (_, char?: string) => char ?? '`') ??
-        literal?.split('.').pop() ??
-        text
-      const needed = byName.get(name)
+    for (const [, literal, first, second] of tokens) {
+      const name = literal?.startsWith(`${database}.`)
+        ? literal.slice(database.length + 1)
+        : second && unquote(first) === database
+          ? unquote(second)
+          : null
+      const needed = name === null ? undefined : byName.get(name)
       if (needed) visit(needed)
     }
     ordered.add(item)
@@ -326,7 +337,10 @@ async function createSqlBackup(
   const isLate = (engine: string) => /View$|^Dictionary$/.test(engine)
   for (const table of [
     ...tables.filter(({ engine }) => !isLate(engine)),
-    ...orderByDependency(tables.filter(({ engine }) => isLate(engine))),
+    ...orderByDependency(
+      tables.filter(({ engine }) => isLate(engine)),
+      database,
+    ),
   ]) {
     lines.push(`-- Table: ${table.name}`, '', `${table.statement};`, '')
     const keepsOwnRows =

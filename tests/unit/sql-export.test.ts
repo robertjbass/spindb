@@ -38,31 +38,38 @@ describe('CockroachDB and ClickHouse SQL export', () => {
   it('writes a ClickHouse view after the ones it reads', () => {
     const order = (...definitions: Array<[string, string]>) =>
       orderByDependency(
-        definitions.map(([name, statement]) => ({ name, statement })),
+        definitions.map(([name, create_table_query]) => ({
+          name,
+          create_table_query,
+        })),
+        'shop',
       ).map(({ name }) => name)
 
     assert.deepEqual(
       order(
-        ['c', 'CREATE VIEW c AS SELECT x FROM `my b`'],
-        ['my b', 'CREATE VIEW `my b` AS SELECT x FROM a'],
-        ['other', 'CREATE VIEW other AS SELECT 1'],
-        ['a', 'CREATE VIEW a AS SELECT x FROM t'],
+        ['c', 'CREATE VIEW shop.c AS SELECT x FROM shop.`my b`'],
+        ['my b', 'CREATE VIEW shop.`my b` AS SELECT x FROM shop.a'],
+        ['other', 'CREATE VIEW shop.other AS SELECT 1'],
+        ['a', 'CREATE VIEW shop.a AS SELECT x FROM shop.t'],
       ),
       ['a', 'my b', 'c', 'other'],
     )
     assert.deepEqual(
       order(
-        ['v', "CREATE VIEW v AS SELECT dictGet('shop.d', 'p', id) FROM t"],
-        ['d', 'CREATE DICTIONARY d (id UInt64) PRIMARY KEY id'],
+        [
+          'v',
+          "CREATE VIEW shop.v AS SELECT dictGet('shop.d', 'p', x) FROM shop.t",
+        ],
+        ['d', 'CREATE DICTIONARY shop.d (`x` UInt64) PRIMARY KEY x'],
       ),
       ['d', 'v'],
     )
-    // Each names the other: nothing is lost.
+    // A column or a text with the name of a view is not that view.
     assert.deepEqual(
       order(
-        ['a', 'CREATE VIEW a AS SELECT b FROM t'],
-        ['b', 'CREATE VIEW b AS SELECT a FROM t'],
-      ).sort(),
+        ['a', "CREATE VIEW shop.a AS SELECT x AS b, 'b' AS y, t.b FROM shop.t"],
+        ['b', 'CREATE MATERIALIZED VIEW shop.b AS SELECT x FROM shop.a'],
+      ),
       ['a', 'b'],
     )
   })

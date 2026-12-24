@@ -505,12 +505,14 @@ describe(
           DATABASE,
         )
 
-        // Added after the backup, and it needs the dictionary: both must go.
-        await runScriptSQL(
-          containerName,
-          "CREATE TABLE uses_dict (x UInt64, y Int32 DEFAULT dictGet('dict', 'y', x)) ENGINE = MergeTree ORDER BY x",
-          DATABASE,
-        )
+        // Added after the backup, so the restore keeps them.
+        for (const sql of [
+          "CREATE TABLE `late table` (x UInt64, y Int32 DEFAULT dictGet('dict', 'y', x)) ENGINE = MergeTree ORDER BY x",
+          'INSERT INTO `late table` (x, y) VALUES (1, 1), (2, 2)',
+          'CREATE MATERIALIZED VIEW `late view` ENGINE = MergeTree ORDER BY x POPULATE AS SELECT x FROM view_src',
+        ]) {
+          await runScriptSQL(containerName, sql, DATABASE)
+        }
 
         // 4. Assert the extra row is present: count is now before + 1
         const afterInsert = await getRowCount(
@@ -558,17 +560,13 @@ describe(
           'Extra (non-backup) row should be gone after clean restore',
         )
 
-        const leftover = await executeQuery(
-          containerName,
-          "SELECT count() AS count FROM system.tables WHERE database = currentDatabase() AND name = 'uses_dict'",
-          DATABASE,
-        )
-        assertEqual(
-          Number(leftover.rows[0].count),
-          0,
-          'A table that is not in the backup should be gone',
-        )
-        for (const name of ['view_src', 'view_dst', '`own rows`']) {
+        for (const name of [
+          'view_src',
+          'view_dst',
+          '`own rows`',
+          '`late table`',
+          '`late view`',
+        ]) {
           const { rows } = await executeQuery(
             containerName,
             `SELECT count() AS count FROM ${name}`,
@@ -576,7 +574,22 @@ describe(
           )
           assertEqual(Number(rows[0].count), 2, `${name} should hold 2 rows`)
         }
+        // The view that was paused for the restore works again.
+        await runScriptSQL(
+          containerName,
+          'INSERT INTO view_src VALUES (3)',
+          DATABASE,
+        )
+        const late = await executeQuery(
+          containerName,
+          'SELECT count() AS count FROM `late view`',
+          DATABASE,
+        )
+        assertEqual(Number(late.rows[0].count), 3, 'The late view should run')
+
         for (const sql of [
+          'DROP VIEW `late view`',
+          'DROP TABLE `late table`',
           'DROP VIEW `my view`',
           'DROP VIEW `own rows`',
           'DROP DICTIONARY dict',
