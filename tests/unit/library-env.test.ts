@@ -262,5 +262,15 @@ describe('library-env', () => {
       assert(result !== null, 'Should detect libc.so error')
       assert(result!.includes('GLIBC'), 'Should mention GLIBC in the message')
     })
+
+    it('names a missing library and the package that has it', () => {
+      const output =
+        '/x/bin/mysql: error while loading shared libraries: libncurses.so.6: cannot open shared object file: No such file or directory'
+      const result = detectLibraryError(output, 'MySQL')
+      assert(
+        result!.includes('apt-get install libncurses6'),
+        `Should name the package, got: ${result}`,
+      )
+    })
   })
 })

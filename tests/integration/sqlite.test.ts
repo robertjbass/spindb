@@ -547,6 +547,8 @@ describe('SQLite branch with an open WAL (C-142)', () => {
 
     // A writer that stays connected, so the WAL is never checkpointed away.
     writer = spawn(sqlite3, [dbPath])
+    let answers = ''
+    writer.stdout!.on('data', (data: Buffer) => (answers += data.toString()))
     writer.stdin!.write('PRAGMA journal_mode=WAL;\n')
     writer.stdin!.write('CREATE TABLE probe (id INTEGER, label TEXT);\n')
     writer.stdin!.write("INSERT INTO probe VALUES (1,'a'),(2,'b');\n")
@@ -555,7 +557,8 @@ describe('SQLite branch with an open WAL (C-142)', () => {
     const walPath = `${dbPath}-wal`
     const deadline = Date.now() + 15000
     while (Date.now() < deadline) {
-      if (existsSync(walPath) && statSync(walPath).size > 0) break
+      // The log file grows before the rows are committed, so wait for the count.
+      if (/^2$/m.test(answers)) break
       await new Promise((resolve) => setTimeout(resolve, 100))
     }
 

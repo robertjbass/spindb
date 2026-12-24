@@ -13,6 +13,7 @@
 - libSQL SQL backups failed to restore for tables with generated columns, and left out tables such as `sqlitecache`.
 - A copy from a remote InfluxDB ignored a database name in the path, and reported success when it had copied nothing.
 - **Starting PostgreSQL on Windows took 30 seconds**, although the server was ready within one or two.
+- **MySQL on Linux without `libaio` or `libncurses6` waited until it timed out**, or showed a loader error. It now names the missing library and the command that installs it.
 - **SQL with characters such as `é` or `你` failed on Windows** for PostgreSQL, MySQL and MariaDB.
 - A copy from a remote Meilisearch now says at once that Meilisearch cannot send one, and how to restore from a snapshot file.
 

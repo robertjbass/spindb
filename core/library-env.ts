@@ -13,6 +13,8 @@
  *   and returns an actionable error message.
  */
 
+import { execFile } from 'child_process'
+import { promisify } from 'util'
 import { platform as osPlatform } from 'os'
 import { join } from 'path'
 
@@ -95,6 +97,36 @@ export function getWindowsDllEnv(
   return { PATH: prependPath(dllDir, process.env.PATH, ';') }
 }
 
+const LINUX_LIBRARY_FIXES: Record<string, string> = {
+  'libaio.so.1':
+    'sudo apt-get install libaio1\n' +
+    'On Ubuntu 24.04 or Debian 13 and newer: sudo apt-get install libaio1t64 && ' +
+    'sudo ln -s libaio.so.1t64 /usr/lib/$(uname -m)-linux-gnu/libaio.so.1',
+  'libncurses.so.6': 'sudo apt-get install libncurses6',
+  'libnuma.so.1': 'sudo apt-get install libnuma1',
+}
+
+/**
+ * Throws when a program cannot start on this Linux system because a shared
+ * library is missing. Without this, a client that cannot run looks like a
+ * server that never becomes ready.
+ */
+export async function assertLibrariesPresent(
+  programs: string[],
+  engineName: string,
+): Promise<void> {
+  if (osPlatform() !== 'linux') return
+  for (const program of programs) {
+    try {
+      await promisify(execFile)(program, ['--version'], { timeout: 15000 })
+    } catch (error) {
+      const { stderr } = error as { stderr?: string }
+      const message = detectLibraryError(stderr ?? '', engineName)
+      if (message) throw new Error(message)
+    }
+  }
+}
+
 /**
  * Scans stderr/log output for dynamic library loading errors and returns
  * an actionable message, or null if no library error was detected.
@@ -161,6 +193,12 @@ export function detectLibraryError(
         `     sudo dnf install openssl-devel   (Fedora/RHEL)\n` +
         `See: https://github.com/robertjbass/hostdb/issues`
       )
+    }
+
+    const library = output.match(/([\w+.-]+\.so[\d.]*): cannot open/)?.[1]
+    const fix = library ? LINUX_LIBRARY_FIXES[library] : undefined
+    if (fix) {
+      return `${engineName} needs ${library}, which this system does not have.\nFix: ${fix}`
     }
 
     return (

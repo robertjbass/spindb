@@ -3,6 +3,7 @@
  * Manages MySQL database containers using pre-built binaries from hostdb
  */
 
+import { assertLibrariesPresent } from '../../core/library-env'
 import { breaksAsArgument, withSqlFile } from '../../core/windows-sql'
 import { normalizeRemoteDumpDefiners } from '../../core/mysql-import-definers'
 import { spawn, exec, execFile, type SpawnOptions } from 'child_process'
@@ -650,6 +651,11 @@ export class MySQLEngine extends BaseEngine {
           'Re-download the MySQL binaries: spindb engines download mysql',
       )
     }
+
+    await assertLibrariesPresent(
+      [mysqld, await this.getContainerClientPath(container)],
+      'MySQL',
+    )
 
     const logFile = paths.getContainerLogPath(name, { engine: ENGINE })
     const pidFile = paths.getContainerPidPath(name, { engine: ENGINE })
