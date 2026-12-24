@@ -54,6 +54,7 @@ import {
 } from './drop-database-sql'
 import { createBackup } from './backup'
 import { ensurePostgresLogDefaults } from './log-config'
+import { assertLibrariesPresent } from '../../core/library-env'
 import {
   copyOnlinePostgresContainer,
   refreshOnlineBranchPaths,
@@ -606,6 +607,12 @@ export class PostgreSQLEngine extends BaseEngine {
     const pgCtlPath = join(binPath, 'bin', `pg_ctl${ext}`)
     const dataDir = paths.getContainerDataPath(name, { engine: this.name })
     const logFile = paths.getContainerLogPath(name, { engine: this.name })
+
+    // A system upgrade can remove a library that was there at the download.
+    await assertLibrariesPresent(
+      [join(binPath, 'bin', `postgres${ext}`)],
+      this.displayName,
+    )
 
     await refreshOnlineBranchPaths(dataDir)
     await configurePostgresCron({

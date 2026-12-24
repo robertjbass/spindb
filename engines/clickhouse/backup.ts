@@ -197,7 +197,8 @@ const STORES_ROWS = /MergeTree$|Log$|^(?:Memory|Join|EmbeddedRocksDB|File)$/
 
 /**
  * ClickHouse writes the database's own name into views and dictionaries. Leave
- * it out, so the backup can be restored under another name.
+ * it out, so the backup can be restored under another name. That includes the
+ * dictionary in `dictGet('shop.d', ...)`: ClickHouse adds the new name there.
  */
 export function withoutDatabaseName(
   statement: string,
@@ -209,7 +210,13 @@ export function withoutDatabaseName(
       `'(?:[^'\\\\]|\\\\.|'')*'|(?<![\\w\`.])(?:${name}|\`${name}\`)\\.(?=[\\w\`])`,
       'gs',
     ),
-    (match) => (match.startsWith("'") ? match : ''),
+    (match, offset: number) => {
+      if (!match.startsWith("'")) return ''
+      const isDictionary = /\bdict\w*\(\s*$/i.test(statement.slice(0, offset))
+      return isDictionary && match.startsWith(`'${database}.`)
+        ? `'${match.slice(database.length + 2)}`
+        : match
+    },
   )
 }
 
@@ -357,11 +364,22 @@ async function createSqlBackup(
     `-- Database: ${database}`,
     '',
   ]
-  const isLate = (engine: string) => /View$|^Dictionary$/.test(engine)
+  // Views come last, so none copies rows while they load. A dictionary comes
+  // after the tables, unless a column default reads it.
+  const isView = (engine: string) => engine.endsWith('View')
+  const isDictionary = (engine: string) => engine === 'Dictionary'
   for (const table of [
-    ...tables.filter(({ engine }) => !isLate(engine)),
     ...orderByDependency(
-      tables.filter(({ engine }) => isLate(engine)),
+      [
+        ...tables.filter(
+          ({ engine }) => !isView(engine) && !isDictionary(engine),
+        ),
+        ...tables.filter(({ engine }) => isDictionary(engine)),
+      ],
+      database,
+    ),
+    ...orderByDependency(
+      tables.filter(({ engine }) => isView(engine)),
       database,
     ),
   ]) {

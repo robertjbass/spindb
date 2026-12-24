@@ -220,9 +220,12 @@ export function detectLibraryError(
 
     if (needsOpenssl) {
       return (
-        `${engineName} failed to start: missing OpenSSL libraries.\n` +
-        `Fix: sudo apt-get install libssl-dev  (Debian/Ubuntu)\n` +
-        `     sudo dnf install openssl-devel   (Fedora/RHEL)\n` +
+        `${engineName} failed to start: it needs OpenSSL 3, which this system does not have.\n` +
+        `Fix: sudo apt-get install libssl-dev   (Debian/Ubuntu)\n` +
+        `     sudo pacman -S openssl-3          (Arch)\n` +
+        `     sudo dnf install openssl3-libs    (Fedora 45 and newer)\n` +
+        `     sudo dnf install openssl-libs     (older Fedora, RHEL)\n` +
+        `OpenSSL 4 does not replace it. Both can be installed together.\n` +
         `See: https://github.com/robertjbass/hostdb/issues`
       )
     }

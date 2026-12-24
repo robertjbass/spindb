@@ -485,6 +485,8 @@ describe(
           'CREATE MATERIALIZED VIEW `my view` TO view_dst AS SELECT x FROM view_src',
           'CREATE MATERIALIZED VIEW `own rows` ENGINE = MergeTree ORDER BY x AS SELECT x FROM view_src',
           `CREATE DICTIONARY dict (x Int32, y Int32) PRIMARY KEY x SOURCE(CLICKHOUSE(TABLE 'view_src' DB '${DATABASE}')) LAYOUT(FLAT()) LIFETIME(0)`,
+          "CREATE TABLE uses_dict (x UInt64, y Int32 DEFAULT dictGet('dict', 'y', x)) ENGINE = MergeTree ORDER BY x",
+          'INSERT INTO uses_dict (x, y) VALUES (1, 1), (2, 2)',
           'INSERT INTO view_src VALUES (1), (2)',
         ]) {
           await runScriptSQL(containerName, sql, DATABASE)
@@ -563,6 +565,7 @@ describe(
         for (const name of [
           'view_src',
           'view_dst',
+          'uses_dict',
           '`own rows`',
           '`late table`',
           '`late view`',
@@ -590,6 +593,7 @@ describe(
         for (const sql of [
           'DROP VIEW `late view`',
           'DROP TABLE `late table`',
+          'DROP TABLE uses_dict',
           'DROP VIEW `my view`',
           'DROP VIEW `own rows`',
           'DROP DICTIONARY dict',
