@@ -4,12 +4,12 @@
 
 ### Added
 
-- **`spindb restore --force` keeps your data if the restore fails.** It saves a copy of the database first and puts it back when the restore fails. The copy stays in the container's folder (`before-restore/<database>/`), is named in the output, and is `previousDataPath` with `--json`; a failed restore also reports `previousDataRestored`. Each restore that fully works removes the older copies of that database; a copy from a failed or partial restore is never removed. `--no-backup` skips the copy. Redis and Valkey text restores keep the copy but do not put it back automatically.
+- **`spindb restore --force` keeps your data if the restore fails.** It saves a copy of the database first and puts it back when the restore fails. The copy stays in the container's folder (`before-restore/<database>/`), is named in the output, and is `previousDataPath` with `--json`; a failed restore also reports `previousDataRestored`. Each restore that fully works removes the older copies of that database; a copy from a failed or partial restore is never removed. `--no-backup` skips the copy, and `--into-existing` does not make one. Redis and Valkey text restores keep the copy but do not put it back automatically.
 
 ### Changed
 
 - **Restoring a Qdrant, Meilisearch, Weaviate or TigerBeetle backup is one step and works while the container runs.** The server loads the backup before the command returns, and a backup it rejects leaves the old data in place. The replaced data is kept as `data.before-restore` (Qdrant: `storage.before-restore`) until the next restore. These restores replace everything in the container, so they now ask for `--force` when it has data.
-- A file that writes to another database (`pg_dump --create`, `mysqldump --databases`, `USE other`, `INSERT INTO other.table`) or was cut off is refused before anything changes, for PostgreSQL, MySQL, MariaDB, ClickHouse and CockroachDB. `--into-existing` and `--from-url` skip this check.
+- A file that writes to another database (`pg_dump --create`, `mysqldump --databases`, `USE other`, `INSERT INTO other.table`) or ends inside a value, a comment or a table's rows, is refused before anything changes, for PostgreSQL, MySQL, MariaDB, ClickHouse and CockroachDB. `--into-existing` and `--from-url` skip this check.
 - A file `pg_restore` cannot read at all is now an error. It was reported as completed with errors, after the database had been emptied.
 - A clone or branch no longer includes the copies kept by restores.
 
@@ -17,7 +17,9 @@
 
 - **CockroachDB backups were missing rows, without an error.** Every row of a table without a primary key was left out, and so was any row with a line break in it. A text value `NULL` came back as a real NULL. Backups now also include other schemas, enums, foreign keys, views, functions, triggers and sequence positions. **If you have CockroachDB backups made by SpinDB, take new ones.**
 - ClickHouse backups of a database with views could not be restored.
-- A CockroachDB or ClickHouse backup now fails if part of the database cannot be read. It used to skip that part and report success.
+- A cut-off or unreadable PostgreSQL archive is now a failed restore, not "completed with errors", and `spindb create --from` removes the new container when that happens.
+- CouchDB backups now include design documents (views and validation rules).
+- A CockroachDB, ClickHouse, InfluxDB or QuestDB backup now fails if part of the database cannot be read. It used to skip that part and report success.
 - `spindb restore --force` with a dump for another engine deleted the database before noticing.
 - `spindb restore` failed for Qdrant, Meilisearch, Weaviate and TigerBeetle, and `spindb backup` for TigerBeetle.
 - Weaviate could lose restored collections when it was restarted.

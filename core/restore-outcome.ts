@@ -59,7 +59,13 @@ export function classifyRestoreOutcome(result: RestoreResult): RestoreOutcome {
     diagnostics.restoreErrorCount > 0 ||
     (diagnostics.restoreIgnoredErrors ?? 0) > 0
 
-  const isFatal = stderr.includes('FATAL')
+  // pg_restore ends with "errors ignored on restore" when it carried on past an
+  // error. Without that line it gave up, on a cut-off file for example.
+  const pgRestoreGaveUp =
+    !!result.code &&
+    stderr.includes('pg_restore: error:') &&
+    diagnostics.restoreIgnoredErrors === null
+  const isFatal = stderr.includes('FATAL') || pgRestoreGaveUp
   const unexplainedFailure =
     result.code !== undefined &&
     result.code !== 0 &&

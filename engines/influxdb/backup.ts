@@ -138,16 +138,20 @@ export async function createBackup(
         30000,
         token,
       )
-      if (colResponse.status === 200 && Array.isArray(colResponse.data)) {
-        for (const col of colResponse.data as Array<Record<string, unknown>>) {
-          const dataType = String(col.data_type || '')
-          if (dataType.includes('Dictionary')) {
-            tagColumns.push(String(col.column_name))
-          }
+      if (colResponse.status !== 200 || !Array.isArray(colResponse.data)) {
+        throw new Error(JSON.stringify(colResponse.data))
+      }
+      for (const col of colResponse.data as Array<Record<string, unknown>>) {
+        const dataType = String(col.data_type || '')
+        if (dataType.includes('Dictionary')) {
+          tagColumns.push(String(col.column_name))
         }
       }
-    } catch {
-      logDebug(`Warning: Could not query column metadata for ${table}`)
+    } catch (error) {
+      // Without it, a restore would turn the tags into fields.
+      throw new Error(
+        `Could not read the columns of table "${table}": ${(error as Error).message}`,
+      )
     }
 
     // Query all data from the table
@@ -165,10 +169,9 @@ export async function createBackup(
     )
 
     if (dataResponse.status !== 200) {
-      logDebug(
-        `Warning: Failed to export table ${table}: ${JSON.stringify(dataResponse.data)}`,
+      throw new Error(
+        `Could not read table "${table}": ${JSON.stringify(dataResponse.data)}`,
       )
-      continue
     }
 
     const rows = dataResponse.data as Array<Record<string, unknown>>

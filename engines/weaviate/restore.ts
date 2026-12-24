@@ -253,6 +253,7 @@ export async function restoreBackup(
   const previousDataPath = await replaceDataFolder({
     containerName,
     engine: Engine.Weaviate,
+    ports: [port, port + 1],
     server,
     stage: ({ dataDir }) =>
       cp(backupPath, join(dataDir, 'backups', backup.id), { recursive: true }),

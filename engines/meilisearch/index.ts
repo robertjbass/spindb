@@ -379,7 +379,7 @@ export class MeilisearchEngine extends BaseEngine {
       }
     }
 
-    await recoverInterruptedDataFolder(name, ENGINE)
+    await recoverInterruptedDataFolder(name, ENGINE, 'pending-snapshot-import')
 
     // Use stored binary path if available (from container creation)
     let meilisearchServer: string | null = null
@@ -877,6 +877,7 @@ export class MeilisearchEngine extends BaseEngine {
     const { name } = container
     return restoreBackup(backupPath, {
       containerName: name,
+      port: container.port,
       server: {
         isRunning: () => processManager.isRunning(name, { engine: ENGINE }),
         stop: () => this.stop(container),

@@ -3,8 +3,9 @@
  *
  * A restore drops the database first, so a damaged file would leave nothing.
  * Copies live in the container's own folder, `before-restore/<database>/`, and
- * go away with the container. A copy is named `unfinished-<time>` until its
- * restore has fully worked. Only a later restore that fully works removes older
+ * go away with the container. Each has its own folder, because TypeDB writes two
+ * files. The folder is named `unfinished-<time>` until its restore has fully
+ * worked. Only a later restore that fully works removes older
  * copies, and it never removes an unfinished one.
  */
 
@@ -66,15 +67,16 @@ export async function saveCopyBeforeRestore(
   const folder = databaseFolder(target)
   const stamp = new Date().toISOString().replace(/[:.]/g, '-')
   const format = getDefaultFormat(config.engine)
+  const copyFolder = join(folder, `${UNFINISHED}${stamp}`)
   const path = join(
-    folder,
-    `${UNFINISHED}${stamp}${getBackupExtension(config.engine, format)}`,
+    copyFolder,
+    `backup${getBackupExtension(config.engine, format)}`,
   )
   try {
-    await mkdir(folder, { recursive: true, mode: 0o700 })
+    await mkdir(copyFolder, { recursive: true, mode: 0o700 })
     await engine.backup(config, path, { database, format })
   } catch (error) {
-    await rm(path, { recursive: true, force: true }).catch(() => {})
+    await rm(copyFolder, { recursive: true, force: true }).catch(() => {})
     throw new Error(
       `Could not save a copy of "${database}" first, so nothing was changed: ${error instanceof Error ? error.message : String(error)}. Free up disk space, or add --no-backup to restore without a copy.`,
       { cause: error },
@@ -88,11 +90,11 @@ export async function saveCopyBeforeRestore(
  * the previous versions before it. Returns where the copy is now.
  */
 export async function finishCopy(path: string): Promise<string> {
-  const folder = dirname(path)
-  const name = basename(path).slice(UNFINISHED.length)
-  const finished = join(folder, name)
+  const copyFolder = dirname(path)
+  const folder = dirname(copyFolder)
+  const name = basename(copyFolder).slice(UNFINISHED.length)
   try {
-    await rename(path, finished)
+    await rename(copyFolder, join(folder, name))
   } catch (error) {
     logDebug(`Could not rename ${path}: ${String(error)}`)
     return path
@@ -105,7 +107,7 @@ export async function finishCopy(path: string): Promise<string> {
   } catch (error) {
     logDebug(`Could not remove older copies: ${String(error)}`)
   }
-  return finished
+  return join(folder, name, basename(path))
 }
 
 /**

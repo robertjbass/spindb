@@ -94,6 +94,18 @@ describe('scanDump', () => {
     )
   })
 
+  it('reads the rows of a table with many columns', async () => {
+    const columns = Array.from({ length: 200 }, (_, i) => `"column_${i}"`)
+    const sql = `COPY public.t (${columns.join(', ')}) FROM stdin;\nit's\n\\.\n`
+    assert.deepEqual(
+      await scanDump(sql.split('\n'), {
+        database: 'shop',
+        engine: Engine.PostgreSQL,
+      }),
+      { otherDatabase: null, isComplete: true },
+    )
+  })
+
   const allowed: Array<[string, Engine, string]> = [
     [
       'the chosen database',
