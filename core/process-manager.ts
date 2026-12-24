@@ -262,52 +262,67 @@ export class ProcessManager {
       logDebug('pg_ctl start command (Windows)', { cmd })
 
       return new Promise((resolve, reject) => {
-        exec(cmd, { timeout: 30000 }, async (error, stdout, stderr) => {
-          logDebug('pg_ctl start initiated', {
-            error: error?.message,
-            stdout,
-            stderr,
-          })
-
-          if (error) {
-            reject(
-              new Error(
-                await withPostgresLogReason(
-                  `pg_ctl start failed with code ${error.code}: ${stderr || stdout || error.message}`,
-                  logFile,
-                  logOffset,
-                ),
-              ),
-            )
-            return
-          }
-
-          // Poll for PostgreSQL to be ready using pg_isready or status check
-          const statusCmd = `"${pgCtlPath}" status -D "${dataDir}"`
-          let attempts = 0
-          const maxAttempts = 30
-          const pollInterval = 1000
-
-          const checkReady = () => {
-            attempts++
-            exec(statusCmd, (statusError, statusStdout) => {
-              if (!statusError && statusStdout.includes('server is running')) {
-                logDebug('pg_ctl start completed (Windows)', { attempts })
-                resolve({ stdout, stderr })
-              } else if (attempts >= maxAttempts) {
-                void withPostgresLogReason(
-                  `PostgreSQL failed to start within ${maxAttempts} seconds`,
-                  logFile,
-                  logOffset,
-                ).then((message) => reject(new Error(message)))
-              } else {
-                setTimeout(checkReady, pollInterval)
-              }
+        const child = exec(
+          cmd,
+          { timeout: 30000 },
+          async (error, stdout, stderr) => {
+            logDebug('pg_ctl start initiated', {
+              error: error?.message,
+              stdout,
+              stderr,
             })
-          }
 
-          // Give it a moment before starting to poll
-          setTimeout(checkReady, 500)
+            if (error) {
+              reject(
+                new Error(
+                  await withPostgresLogReason(
+                    `pg_ctl start failed with code ${error.code}: ${stderr || stdout || error.message}`,
+                    logFile,
+                    logOffset,
+                  ),
+                ),
+              )
+              return
+            }
+
+            // Poll for PostgreSQL to be ready using pg_isready or status check
+            const statusCmd = `"${pgCtlPath}" status -D "${dataDir}"`
+            let attempts = 0
+            const maxAttempts = 30
+            const pollInterval = 1000
+
+            const checkReady = () => {
+              attempts++
+              exec(statusCmd, (statusError, statusStdout) => {
+                if (
+                  !statusError &&
+                  statusStdout.includes('server is running')
+                ) {
+                  logDebug('pg_ctl start completed (Windows)', { attempts })
+                  resolve({ stdout, stderr })
+                } else if (attempts >= maxAttempts) {
+                  void withPostgresLogReason(
+                    `PostgreSQL failed to start within ${maxAttempts} seconds`,
+                    logFile,
+                    logOffset,
+                  ).then((message) => reject(new Error(message)))
+                } else {
+                  setTimeout(checkReady, pollInterval)
+                }
+              })
+            }
+
+            // Give it a moment before starting to poll
+            setTimeout(checkReady, 500)
+          },
+        )
+        // The server inherits these pipes and keeps them open, so exec would
+        // wait for its whole timeout after pg_ctl is done.
+        child.on('exit', () => {
+          setTimeout(() => {
+            child.stdout?.destroy()
+            child.stderr?.destroy()
+          }, 200)
         })
       })
     }
