@@ -3,6 +3,8 @@
  */
 
 import { describe, it, after } from 'node:test'
+import nodeAssert from 'node:assert/strict'
+import { parseRows, sqlLiteral } from '../../engines/questdb/backup'
 import { join } from 'path'
 import { writeFile, rm, mkdir } from 'fs/promises'
 import { tmpdir } from 'os'
@@ -10,6 +12,7 @@ import { assert, assertEqual } from '../utils/assertions'
 import {
   detectBackupFormat,
   parseConnectionString,
+  tablesInDump,
 } from '../../engines/questdb/restore'
 
 describe('QuestDB Restore Module', () => {
@@ -21,6 +24,39 @@ describe('QuestDB Restore Module', () => {
     } catch {
       // Ignore errors (e.g., ENOENT if already cleaned up)
     }
+  })
+
+  it('replaces only the tables a dump creates', () => {
+    nodeAssert.deepEqual(
+      tablesInDump(
+        `CREATE TABLE "a b" (v STRING);\nINSERT INTO "a b" VALUES ('it''s CREATE TABLE kept (x)');\n-- CREATE TABLE note (x)\n/* CREATE TABLE old (x) */ DROP TABLE own; CREATE TABLE own (x INT);\nCREATE TABLE IF NOT EXISTS 'c' (x INT);`,
+      ),
+      ['a b', 'c'],
+    )
+  })
+
+  it('writes each value the way QuestDB reads it back', () => {
+    const marks = { field: '<f>', row: '<r>', null: '<n>' }
+    nodeAssert.deepEqual(parseRows('', marks), [])
+    const [row, empty] = parseRows(
+      "007<f>x|y\nit's<f><n><f><f>end<r><f>end\n",
+      marks,
+    )
+    nodeAssert.deepEqual(row, ['007', "x|y\nit's", null, '', 'end'])
+    nodeAssert.deepEqual(empty, ['', 'end'])
+    nodeAssert.deepEqual(
+      row.slice(0, 4).map((value) => sqlLiteral(value, 'VARCHAR')),
+      ["'007'", "'x|y\nit''s'", 'NULL', "''"],
+    )
+    nodeAssert.equal(sqlLiteral('1.0E-7', 'DOUBLE'), '1.0E-7')
+    nodeAssert.equal(sqlLiteral('Infinity', 'DOUBLE'), "'Infinity'")
+    nodeAssert.equal(sqlLiteral('t', 'BOOLEAN'), 'true')
+    nodeAssert.equal(sqlLiteral('01011', 'GEOHASH(5b)'), '##01011')
+    nodeAssert.equal(
+      sqlLiteral('{{1,2},{3,4}}', 'DOUBLE[][]'),
+      'ARRAY[[1,2],[3,4]]',
+    )
+    nodeAssert.throws(() => sqlLiteral('x', 'BINARY'), /BINARY/)
   })
 
   describe('detectBackupFormat', () => {

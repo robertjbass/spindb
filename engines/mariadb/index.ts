@@ -6,7 +6,8 @@
 import { normalizeRemoteDumpDefiners } from '../../core/mysql-import-definers'
 import { spawn, exec, type SpawnOptions } from 'child_process'
 import { existsSync, createReadStream } from 'fs'
-import { mkdir, readFile, realpath, rm } from 'fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm } from 'fs/promises'
+import { tmpdir } from 'os'
 import { join } from 'path'
 import { BaseEngine, type ListDatabasesOptions } from '../base-engine'
 import { paths } from '../../config/paths'
@@ -427,10 +428,19 @@ export class MariaDBEngine extends BaseEngine {
       args.push(`--user=${process.env.USER}`)
     }
 
-    return new Promise((resolve, reject) => {
+    // Every MariaDB server that starts deletes the temporary tables it finds in
+    // its temp folder, so in a shared one another server can break this setup
+    // ("Unknown table 'mysql.tmp_...'").
+    const setupTemp = await mkdtemp(join(tmpdir(), 'spindb-mariadb-'))
+
+    return new Promise<string>((resolve, reject) => {
       const proc = spawn(installDb, args, {
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: { ...process.env, ...getLibraryEnv(binPath) },
+        env: {
+          ...process.env,
+          ...getLibraryEnv(binPath),
+          TMPDIR: setupTemp,
+        },
       })
 
       let stdout = ''
@@ -462,7 +472,7 @@ export class MariaDBEngine extends BaseEngine {
         await cleanupOnFailure()
         reject(err)
       })
-    })
+    }).finally(() => rm(setupTemp, { recursive: true, force: true }))
   }
 
   async start(

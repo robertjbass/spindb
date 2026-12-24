@@ -3,7 +3,8 @@
  * Supports JSON-based backup using CouchDB's REST API
  *
  * CouchDB backup strategy:
- * - Export all documents from each database using _all_docs?include_docs=true
+ * - Export all documents from each database, attachments included, using
+ *   _all_docs?include_docs=true&attachments=true
  * - Store as a JSON file with metadata about databases and their documents
  */
 
@@ -116,7 +117,7 @@ export async function createBackup(
     const docsResponse = await couchdbApiRequest(
       port,
       'GET',
-      `/${encodeURIComponent(dbName)}/_all_docs?include_docs=true`,
+      `/${encodeURIComponent(dbName)}/_all_docs?include_docs=true&attachments=true`,
       undefined,
       BACKUP_TIMEOUT_MS,
       auth,

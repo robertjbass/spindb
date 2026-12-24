@@ -11,6 +11,7 @@
  * - Output as standard SQL statements
  */
 
+import { randomUUID } from 'crypto'
 import { writeFile, stat } from 'fs/promises'
 import { spawn } from 'child_process'
 import { configManager } from '../../core/config-manager'
@@ -25,12 +26,16 @@ import { loadLocalQuestAuth, type QuestLocalAuth } from './auth'
 /**
  * Execute a query against QuestDB using psql (PostgreSQL protocol)
  */
-async function executeQuery(
+async function queryRows(
   port: number,
   database: string,
   query: string,
   auth: QuestLocalAuth,
-): Promise<string> {
+): Promise<Row[]> {
+  // Text can hold any character, so the separators are random.
+  const id = randomUUID()
+  const marks = { field: `<f${id}>`, row: `<r${id}>`, null: `<n${id}>` }
+
   // Try to find psql from config or PATH
   let psqlPath = await configManager.getBinaryPath('psql')
   if (!psqlPath) {
@@ -48,8 +53,15 @@ async function executeQuery(
       auth.user,
       '-d',
       database,
+      '-X', // A user's psqlrc could change the output
       '-t', // Tuples only (no headers)
       '-A', // Unaligned output
+      '-F',
+      marks.field,
+      '-R',
+      marks.row,
+      '-P',
+      `null=${marks.null}`,
       '-c',
       query,
     ]
@@ -62,8 +74,10 @@ async function executeQuery(
     let stdout = ''
     let stderr = ''
 
-    proc.stdout.on('data', (data: Buffer) => {
-      stdout += data.toString()
+    // Decoded as a stream: a character can be split between two chunks.
+    proc.stdout.setEncoding('utf8')
+    proc.stdout.on('data', (data: string) => {
+      stdout += data
     })
     proc.stderr.on('data', (data: Buffer) => {
       stderr += data.toString()
@@ -71,7 +85,7 @@ async function executeQuery(
 
     proc.on('close', (code) => {
       if (code === 0) {
-        resolve(stdout.trim())
+        resolve(parseRows(stdout, marks))
       } else {
         reject(new Error(`psql error: ${stderr || `exit code ${code}`}`))
       }
@@ -80,6 +94,55 @@ async function executeQuery(
       reject(new Error(`Failed to execute psql: ${err.message}`))
     })
   })
+}
+
+type Row = Array<string | null>
+
+export function parseRows(
+  output: string,
+  marks: { field: string; row: string; null: string },
+): Row[] {
+  // psql ends the output with one line break of its own.
+  const text = output.replace(/\r?\n$/, '')
+  if (text === '') return []
+  return text
+    .split(marks.row)
+    .map((row) =>
+      row
+        .split(marks.field)
+        .map((value) => (value === marks.null ? null : value)),
+    )
+}
+
+/** A value as QuestDB reads it back for a column of this type. */
+export function sqlLiteral(value: string | null, type: string): string {
+  if (value === null) return 'NULL'
+  const upper = type.toUpperCase()
+  const base = upper.replace(/\(.*$/, '')
+  if (base.endsWith('[]')) {
+    return `ARRAY${value.replace(/{/g, '[').replace(/}/g, ']')}`
+  }
+  switch (base) {
+    case 'BYTE':
+    case 'SHORT':
+    case 'INT':
+    case 'LONG':
+    case 'FLOAT':
+    case 'DOUBLE':
+      if (/^-?\d+(\.\d+)?(E[+-]?\d+)?$/i.test(value)) return value
+      break // Infinity
+    case 'DECIMAL':
+      return `${value}m`
+    case 'BOOLEAN':
+      return value === 't' ? 'true' : 'false'
+    case 'LONG256':
+      return value
+    case 'GEOHASH':
+      return `${upper.endsWith('B)') ? '##' : '#'}${value}`
+    case 'BINARY':
+      throw new Error('SQL cannot hold the values of a BINARY column')
+  }
+  return `'${value.replace(/'/g, "''")}'`
 }
 
 /**
@@ -103,21 +166,21 @@ export async function createBackup(
   try {
     // Get list of tables
     const tablesQuery = `SELECT table_name FROM tables() WHERE table_name NOT LIKE 'sys.%'`
-    const tablesResult = await executeQuery(port, database, tablesQuery, auth)
-    const tables = tablesResult.split('\n').filter((t) => t.trim())
+    const tables = (await queryRows(port, database, tablesQuery, auth)).map(
+      ([table]) => table ?? '',
+    )
 
     logDebug(`Found ${tables.length} tables in database ${database}`)
 
     for (const table of tables) {
-      if (!table.trim()) continue
-
       lines.push(`-- Table: ${table}`)
       lines.push('')
 
       // Get CREATE TABLE statement
       try {
         const createQuery = `SHOW CREATE TABLE "${table}"`
-        let createResult = await executeQuery(port, database, createQuery, auth)
+        const [definition] = await queryRows(port, database, createQuery, auth)
+        let createResult = definition?.[0]?.trim()
         if (createResult) {
           // QuestDB's SHOW CREATE TABLE uses single quotes for table names,
           // but SQL requires double quotes for identifiers. Fix the quoting.
@@ -136,75 +199,40 @@ export async function createBackup(
 
       // Export table data
       try {
-        // Try to get column names using table_columns() function
-        // This ensures INSERT statements have explicit column names for reliability
-        let columns: string[] = []
-        let useExplicitColumns = false
-
-        try {
-          const columnsQuery = `SELECT column FROM table_columns('${table}')`
-          const columnsResult = await executeQuery(
-            port,
-            database,
-            columnsQuery,
-            auth,
-          )
-          columns = columnsResult.split('\n').filter((c) => c.trim())
-          useExplicitColumns = columns.length > 0
-        } catch {
-          // table_columns() failed - will use SELECT * without explicit column names
-          logDebug(`Could not get columns for ${table}, using SELECT *`)
-        }
+        const columns = await queryRows(
+          port,
+          database,
+          `SELECT "column", type FROM table_columns('${table}')`,
+          auth,
+        )
 
         // Get the designated timestamp column (if any) for ordering
         // QuestDB tables have a designated timestamp column that can have any name
         let orderClause = ''
         try {
           const tsQuery = `SELECT designatedTimestamp FROM tables() WHERE table_name = '${table}'`
-          const tsResult = await executeQuery(port, database, tsQuery, auth)
-          if (tsResult && tsResult.trim()) {
-            orderClause = ` ORDER BY "${tsResult.trim()}"`
+          const [row] = await queryRows(port, database, tsQuery, auth)
+          if (row?.[0]) {
+            orderClause = ` ORDER BY "${row[0]}"`
           }
         } catch {
           // No designated timestamp or query failed - export without ordering
         }
 
-        // Build SELECT query - use explicit columns if available, otherwise SELECT *
-        const columnList = useExplicitColumns
-          ? columns.map((c) => `"${c}"`).join(', ')
-          : '*'
-        const dataQuery = `SELECT ${columnList} FROM "${table}"${orderClause}`
-        const dataResult = await executeQuery(port, database, dataQuery, auth)
+        const columnList = columns.map(([name]) => `"${name}"`).join(', ')
+        // The last column keeps a row of empty text apart from no row.
+        const dataQuery = `SELECT ${columnList}, 'end' FROM "${table}"${orderClause}`
+        const rows = await queryRows(port, database, dataQuery, auth)
 
-        if (dataResult) {
-          const rows = dataResult.split('\n').filter((r) => r.trim())
+        if (rows.length > 0) {
           lines.push(`-- Data for ${table}: ${rows.length} rows`)
-
-          // Generate INSERT statements
           for (const row of rows) {
-            // Parse the pipe-delimited output and convert to INSERT
-            // Trim each value to handle Windows CRLF line endings
-            const values = row.split('|').map((v) => {
-              const trimmed = v.trim()
-              if (trimmed === '' || trimmed === 'null') return 'NULL'
-              // Check if value looks like a number (int or float)
-              if (/^-?\d+(\.\d+)?$/.test(trimmed)) {
-                return trimmed // Don't quote numbers
-              }
-              // Escape single quotes and wrap strings
-              return `'${trimmed.replace(/'/g, "''")}'`
-            })
-
-            // Use explicit column names if available, otherwise positional VALUES
-            if (useExplicitColumns) {
-              lines.push(
-                `INSERT INTO "${table}" (${columnList}) VALUES (${values.join(', ')});`,
-              )
-            } else {
-              lines.push(
-                `INSERT INTO "${table}" VALUES (${values.join(', ')});`,
-              )
-            }
+            const values = columns.map(([, type], i) =>
+              sqlLiteral(row[i], type ?? ''),
+            )
+            lines.push(
+              `INSERT INTO "${table}" (${columnList}) VALUES (${values.join(', ')});`,
+            )
           }
           lines.push('')
         }

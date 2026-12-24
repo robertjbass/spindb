@@ -105,6 +105,22 @@ export function parseConnectionString(connectionString: string): {
   }
 }
 
+/**
+ * The tables a dump creates and does not drop itself. Text inside values and
+ * comments is skipped.
+ */
+export function tablesInDump(sql: string): string[] {
+  const pattern =
+    /(CREATE|DROP)\s+TABLE\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?(?:"([^"]+)"|'([^']+)'|(\w+))|'(?:[^']|'')*'|--[^\n]*|\/\*[\s\S]*?\*\//gi
+  const created = new Set<string>()
+  const dropped = new Set<string>()
+  for (const [, verb, ...names] of sql.matchAll(pattern)) {
+    const name = names.find(Boolean)
+    if (name) (verb.toUpperCase() === 'DROP' ? dropped : created).add(name)
+  }
+  return [...created].filter((name) => !dropped.has(name))
+}
+
 export type RestoreOptions = {
   containerName: string
   port: number
@@ -163,18 +179,7 @@ export async function restoreBackup(
 
     // Read the SQL file and extract table names from CREATE TABLE statements
     const sqlContent = await readFile(backupPath, 'utf-8')
-    // Match CREATE TABLE [IF NOT EXISTS] "table_name" or CREATE TABLE [IF NOT EXISTS] table_name
-    const tableRegex =
-      /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"([^"]+)"|(\w+))/gi
-    const tables: string[] = []
-    let match
-
-    while ((match = tableRegex.exec(sqlContent)) !== null) {
-      const tableName = match[1] || match[2]
-      if (tableName && !tables.includes(tableName)) {
-        tables.push(tableName)
-      }
-    }
+    const tables = tablesInDump(sqlContent)
 
     if (tables.length > 0) {
       logDebug(`Found ${tables.length} tables to drop: ${tables.join(', ')}`)
@@ -203,13 +208,9 @@ export async function restoreBackup(
           },
         )
 
-        if (dropResult.error) {
-          logDebug(
-            `Warning: Failed to drop table ${table}: ${dropResult.error.message}`,
-          )
-        } else if (dropResult.status !== 0) {
-          logDebug(
-            `Warning: DROP TABLE ${table} exited with code ${dropResult.status}`,
+        if (dropResult.error || dropResult.status !== 0) {
+          throw new Error(
+            `Could not replace table "${table}": ${dropResult.error?.message ?? dropResult.stderr.toString().trim()}`,
           )
         }
       }

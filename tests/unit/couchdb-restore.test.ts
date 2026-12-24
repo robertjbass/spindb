@@ -3,11 +3,13 @@
  */
 
 import { describe, it, after } from 'node:test'
+import nodeAssert from 'node:assert/strict'
 import { join } from 'path'
 import { writeFile, rm, mkdir } from 'fs/promises'
 import { tmpdir } from 'os'
 import { assert, assertEqual } from '../utils/assertions'
 import {
+  assertAttachmentsIncluded,
   detectBackupFormat,
   parseConnectionString,
 } from '../../engines/couchdb/restore'
@@ -21,6 +23,18 @@ describe('CouchDB Restore Module', () => {
     } catch {
       // Ignore errors (e.g., ENOENT if already cleaned up)
     }
+  })
+
+  it('refuses a backup that lacks the content of an attachment', () => {
+    const database = (attachment: object) => [
+      { name: 'app', docs: [{ _id: 'a', _attachments: { f: attachment } }] },
+    ]
+    nodeAssert.throws(
+      () => assertAttachmentsIncluded(database({ stub: true, length: 3 })),
+      /does not have the content of the attachments of 1 document/,
+    )
+    assertAttachmentsIncluded(database({ data: 'YWJj' }))
+    assertAttachmentsIncluded(database({ stub: true }), 'other')
   })
 
   describe('detectBackupFormat', () => {
