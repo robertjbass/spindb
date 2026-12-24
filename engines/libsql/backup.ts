@@ -13,6 +13,7 @@ import {
   getDefaultUsername,
 } from '../../core/credential-manager'
 import { libsqlQuery } from './api-client'
+import { VECTOR_INDEX_TABLE } from './import-sqlite'
 import {
   Engine,
   type ContainerConfig,
@@ -174,6 +175,25 @@ export async function createSqlBackup(
     sql: String(row[1]?.type === 'text' ? row[1].value : row[1]),
   }))
 
+  // Creating a vector index makes its helper tables and fills them again.
+  const indexResult = await libsqlQuery(
+    port,
+    "SELECT name, sql FROM sqlite_master WHERE type='index' AND sql IS NOT NULL ORDER BY name",
+    access,
+  )
+  const indexes = indexResult.rows.map((row) => ({
+    name: String(row[0]?.type === 'text' ? row[0].value : row[0]),
+    sql: String(row[1]?.type === 'text' ? row[1].value : row[1]),
+  }))
+  const vectorIndexes = indexes.filter(({ sql }) =>
+    /\blibsql_vector_idx\s*\(/i.test(withoutComments(sql)),
+  )
+  const vectorHelpers = new Set(['libsql_vector_meta_shadow'])
+  for (const { name } of vectorIndexes) {
+    vectorHelpers.add(`${name}_shadow`)
+    vectorHelpers.add(`${name}_shadow_idx`)
+  }
+
   // A virtual table keeps its data in shadow tables, which creating it makes
   // again. A full-text index finds its rows by rowid, so rowids must not change.
   // A primary key without an index is the rowid, and is copied as a column.
@@ -197,7 +217,7 @@ export async function createSqlBackup(
   }
 
   for (const { name: tableName, sql: createSql } of tables) {
-    if (shadowTables.has(tableName)) continue
+    if (shadowTables.has(tableName) || vectorHelpers.has(tableName)) continue
     const module = virtualTableModule(createSql)
     const isFullText = module !== null && /^fts[345]$/.test(module)
     const options = isFullText ? withoutComments(createSql) : ''
@@ -292,15 +312,20 @@ export async function createSqlBackup(
     }
   }
 
-  // Get indexes
-  const indexResult = await libsqlQuery(
-    port,
-    "SELECT sql FROM sqlite_master WHERE type='index' AND sql IS NOT NULL ORDER BY name",
-    access,
-  )
-  for (const row of indexResult.rows) {
-    const sql = String(row[0]?.type === 'text' ? row[0].value : row[0])
-    lines.push(`${sql};`)
+  for (const index of indexes) {
+    if (vectorHelpers.has(index.name)) continue
+    if (remote && vectorIndexes.includes(index)) continue
+    lines.push(`${index.sql};`)
+  }
+  // sqlite3, which builds the file of a remote copy, cannot make these. The
+  // restore creates them with libSQL.
+  if (remote && vectorIndexes.length > 0) {
+    lines.push(`CREATE TABLE ${VECTOR_INDEX_TABLE} (sql TEXT);`)
+    for (const { sql } of vectorIndexes) {
+      lines.push(
+        `INSERT INTO ${VECTOR_INDEX_TABLE} VALUES ('${sql.replace(/'/g, "''")}');`,
+      )
+    }
   }
 
   // Get views

@@ -708,7 +708,7 @@ describe('libSQL Integration Tests', () => {
     }
   })
 
-  it('should copy full-text tables, their row numbers and triggers', async () => {
+  it('should copy full-text tables, vector indexes, row numbers and triggers', async () => {
     const engine = getEngine(ENGINE)
     const dir = await mkdtemp(join(tmpdir(), 'spindb-libsql-fts-'))
     const names = ['source', 'sql', 'url'].map((suffix) =>
@@ -751,6 +751,9 @@ describe('libSQL Integration Tests', () => {
         `INSERT INTO "odd ""fts"""(rowid, body, note) VALUES (42, 'it''s here', 'n')`,
         'CREATE VIRTUAL TABLE old_fts USING fts4(body)',
         "INSERT INTO old_fts(docid, body) VALUES (7, 'older')",
+        'CREATE TABLE place (id INTEGER PRIMARY KEY, spot F32_BLOB(2))',
+        "INSERT INTO place VALUES (1, vector32('[1,9]')), (2, vector32('[9,1]'))",
+        `CREATE INDEX near_by ON place(libsql_vector_idx(spot, 'metric=l2'))`,
         "CREATE VIRTUAL TABLE words USING fts5vocab('post_fts', 'row')",
       ]) {
         await libsqlQuery(source.port, sql)
@@ -783,6 +786,8 @@ describe('libSQL Integration Tests', () => {
         ["SELECT docid FROM old_fts WHERE old_fts MATCH 'older'", '7'],
         ["SELECT count(*) FROM words WHERE term = 'gone'", '0'],
         ['SELECT n FROM counter', '3'],
+        ["SELECT id FROM vector_top_k('near_by', vector32('[8,1]'), 1)", '2'],
+        ["SELECT count(*) FROM sqlite_master WHERE name LIKE '%spindb%'", '0'],
       ]
       for (const { port } of [fromSql, fromUrl]) {
         const one = async (sql: string) => {
@@ -799,6 +804,17 @@ describe('libSQL Integration Tests', () => {
           'the trigger must work',
         )
         assertEqual(await one('SELECT n FROM counter'), '4', 'trigger body')
+        await libsqlQuery(
+          port,
+          "INSERT INTO place VALUES (3, vector32('[50,50]'))",
+        )
+        assertEqual(
+          await one(
+            "SELECT id FROM vector_top_k('near_by', vector32('[49,50]'), 1)",
+          ),
+          '3',
+          'the vector index must take new rows',
+        )
       }
 
       for (const [options, reason] of [

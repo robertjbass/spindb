@@ -4,7 +4,8 @@
 
 ### Fixed
 
-- **Copying a remote libSQL database with full-text search tables failed**, and SQL backups of one did not restore cleanly. Both now work, and the search results still point to the right rows. A full-text table that does not keep its text (`content=''`) is refused with a clear message.
+- **Copying a remote libSQL database with full-text search tables failed**, and SQL backups of one did not restore cleanly. Both now work, and the search results still point to the right rows. A full-text table that does not keep its text (`content=''`), or does not record which rows it holds, is refused with a clear message.
+- **Copying a remote libSQL database with a vector index failed.** The index is now created in the copy.
 - **Restoring a libSQL SQL backup lost every trigger**, and only a "statements failed" count showed it. The backups themselves are fine: restore them again with this version.
 - **MySQL now starts on Ubuntu 24.04 and Debian 13 after `sudo apt-get install libaio1t64`.** You no longer need to create a link to the library by hand.
 
