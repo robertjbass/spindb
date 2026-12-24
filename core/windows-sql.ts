@@ -27,7 +27,7 @@ export function psqlScript(sql: string): string {
   if (/^\s*\\/.test(sql)) return `${start}${sql}\n`
   let tag = '$spindb$'
   for (let n = 1; sql.includes(tag); n++) tag = `$spindb${n}$`
-  return `${start}SELECT ${tag}${sql}${tag} \\gexec\n`
+  return `${start}SELECT ${tag}${sql}\n${tag} \\gexec\n`
 }
 
 export async function withSqlFile<T>(

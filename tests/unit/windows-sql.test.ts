@@ -17,7 +17,7 @@ describe('SQL on Windows', () => {
   it('sends the SQL to psql unchanged, whatever it contains', () => {
     const sql = "BEGIN; DELETE FROM t; SELECT '$spindb$ é'"
     assertEqual(
-      psqlScript(sql).endsWith(`SELECT $spindb1$${sql}$spindb1$ \\gexec\n`),
+      psqlScript(sql).endsWith(`SELECT $spindb1$${sql}\n$spindb1$ \\gexec\n`),
       true,
       'Quoted with a tag the SQL does not contain',
     )

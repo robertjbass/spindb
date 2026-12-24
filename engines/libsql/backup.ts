@@ -128,13 +128,27 @@ export async function createSqlBackup(
     access,
   )
 
+  // A remote copy becomes a SQLite file. Apps use this number to track their
+  // migrations, and without a write sqlite3 leaves an empty file.
+  const versionLines: string[] = []
+  if (remote) {
+    const version = await libsqlQuery(
+      port,
+      'SELECT user_version FROM pragma_user_version',
+      access,
+    )
+    const value = version.rows[0]?.[0]
+    versionLines.push(
+      `PRAGMA user_version = ${value?.type === 'integer' ? Number(value.value) : 0};`,
+    )
+  }
+
   const lines: string[] = [
     '-- libSQL SQL dump',
     `-- Server port: ${port}`,
     `-- Date: ${new Date().toISOString()}`,
     '',
-    // Without a write, sqlite3 leaves an empty file for an empty database.
-    'PRAGMA user_version = 0;',
+    ...versionLines,
     'BEGIN TRANSACTION;',
     '',
   ]
