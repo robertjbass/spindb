@@ -15,6 +15,7 @@ import {
   assertValidUsername,
 } from '../../core/error-handler'
 import { processManager } from '../../core/process-manager'
+import { recoverInterruptedDataFolder } from '../../core/instance-swap'
 import { portManager } from '../../core/port-manager'
 import { qdrantBinaryManager } from './binary-manager'
 import { getBinaryUrl } from './binary-urls'
@@ -25,6 +26,7 @@ import {
 } from './version-maps'
 import { fetchAvailableVersions as fetchHostdbVersions } from './hostdb-releases'
 import {
+  assertCompatibleFormat,
   detectBackupFormat as detectBackupFormatImpl,
   restoreBackup,
 } from './restore'
@@ -440,6 +442,8 @@ export class QdrantEngine extends BaseEngine {
         connectionString: this.getConnectionString(container),
       }
     }
+
+    await recoverInterruptedDataFolder(name, ENGINE)
 
     // Use stored binary path if available (from container creation)
     let qdrantServer: string | null = null
@@ -913,6 +917,10 @@ export class QdrantEngine extends BaseEngine {
     return detectBackupFormatImpl(filePath)
   }
 
+  assertCompatibleBackup(format: BackupFormat): void {
+    assertCompatibleFormat(format)
+  }
+
   /**
    * Restore a backup
    * IMPORTANT: Qdrant must be stopped before restore
@@ -923,21 +931,15 @@ export class QdrantEngine extends BaseEngine {
     _options: { database?: string; flush?: boolean } = {},
   ): Promise<RestoreResult> {
     const { name } = container
-
-    // Check if container is running - Qdrant must be stopped for snapshot restore
-    const statusResult = await this.status(container)
-    if (statusResult.running) {
-      throw new Error(
-        `Qdrant container "${name}" must be stopped before restore. ` +
-          `Run: spindb stop ${name}`,
-      )
-    }
-
-    const dataDir = paths.getContainerDataPath(name, { engine: ENGINE })
-
     return restoreBackup(backupPath, {
       containerName: name,
-      dataDir,
+      server: {
+        isRunning: () => processManager.isRunning(name, { engine: ENGINE }),
+        stop: () => this.stop(container),
+        start: async () => {
+          await this.start(container)
+        },
+      },
     })
   }
 

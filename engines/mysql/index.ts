@@ -42,6 +42,7 @@ import {
 import { SUPPORTED_MAJOR_VERSIONS, FALLBACK_VERSION_MAP } from './version-maps'
 import { resolveEngineVersion } from '../../core/version-resolver'
 import {
+  assertCompatibleFormat,
   detectBackupFormat as detectBackupFormatImpl,
   restoreBackup,
   parseConnectionString,
@@ -964,6 +965,10 @@ export class MySQLEngine extends BaseEngine {
 
   async detectBackupFormat(filePath: string): Promise<BackupFormat> {
     return detectBackupFormatImpl(filePath)
+  }
+
+  assertCompatibleBackup(format: BackupFormat): void {
+    assertCompatibleFormat(format)
   }
 
   async restore(

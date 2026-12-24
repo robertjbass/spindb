@@ -2,15 +2,17 @@
  * TigerBeetle restore module
  * Supports restoring from a TigerBeetle data file backup.
  *
- * Restore copies the backup data file into the container's data directory.
- * The server must be stopped before restore.
+ * Restore puts a copy of the backup in a new data directory and starts on it.
  */
 
-import { copyFile, mkdir, stat } from 'fs/promises'
+import { copyFile, stat } from 'fs/promises'
 import { existsSync } from 'fs'
 import { join } from 'path'
-import { logDebug } from '../../core/error-handler'
-import type { BackupFormat, RestoreResult } from '../../types'
+import {
+  replaceDataFolder,
+  type InstanceServer,
+} from '../../core/instance-swap'
+import { Engine, type BackupFormat, type RestoreResult } from '../../types'
 
 /**
  * Detect backup format from a file path.
@@ -53,40 +55,40 @@ export async function detectBackupFormat(
 // Restore options for TigerBeetle
 export type RestoreOptions = {
   containerName: string
-  dataDir: string
+  server: InstanceServer
+}
+
+/** Throw if this file cannot be restored here. */
+export function assertCompatibleFormat(format: BackupFormat): void {
+  if (format.format === 'binary') return
+  throw new Error(
+    `Invalid backup format: ${format.description}. Use a TigerBeetle data file (.tigerbeetle) for restore.`,
+  )
 }
 
 /**
- * Restore from a TigerBeetle data file backup.
- * Copies the backup file into the container's data directory.
+ * Restore from a copy of the data file. The server opens it before this
+ * returns, so a file it rejects changes nothing.
  */
 export async function restoreBackup(
   backupPath: string,
   options: RestoreOptions,
 ): Promise<RestoreResult> {
-  const { dataDir } = options
-
-  if (!existsSync(backupPath)) {
-    throw new Error(`Backup not found: ${backupPath}`)
-  }
-
-  const format = await detectBackupFormat(backupPath)
-  logDebug(`Detected backup format: ${format.format}`)
-
-  // Ensure data directory exists
-  if (!existsSync(dataDir)) {
-    await mkdir(dataDir, { recursive: true })
-  }
-
-  const targetPath = join(dataDir, '0_0.tigerbeetle')
-
-  logDebug(`Restoring TigerBeetle data file to: ${targetPath}`)
-  await copyFile(backupPath, targetPath)
-
+  const { containerName, server } = options
+  assertCompatibleFormat(await detectBackupFormat(backupPath))
+  const previousDataPath = await replaceDataFolder({
+    containerName,
+    engine: Engine.TigerBeetle,
+    server,
+    stage: ({ dataDir }) =>
+      copyFile(backupPath, join(dataDir, '0_0.tigerbeetle')),
+    load: () => server.start(),
+  })
   return {
     format: 'binary',
-    stdout: `Restored TigerBeetle data file to ${targetPath}`,
+    stdout: 'Restored the TigerBeetle data file.',
     code: 0,
+    ...(previousDataPath ? { previousDataPath } : {}),
   }
 }
 

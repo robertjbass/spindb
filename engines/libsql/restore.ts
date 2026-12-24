@@ -4,9 +4,15 @@
  */
 
 import { existsSync } from 'fs'
-import { cp, readFile, rename, rm, stat } from 'fs/promises'
+import { cp, readFile, rm, stat } from 'fs/promises'
 import { join, resolve } from 'path'
 import { configManager } from '../../core/config-manager'
+import {
+  recoverInterruptedSwap,
+  swapInstanceData,
+  SwapRollbackError,
+  type InstanceServer,
+} from '../../core/instance-swap'
 import { logDebug } from '../../core/error-handler'
 import { platformService } from '../../core/platform-service'
 import {
@@ -166,26 +172,19 @@ function keptDataPath(dataDir: string): string {
   return join(dataDir, 'data.db.before-restore')
 }
 
-/**
- * Finish undoing a restore that was cut off between its two renames. Without
- * this, sqld would create an empty database where the real one belongs.
- */
+/** See {@link recoverInterruptedSwap}. */
 export async function recoverInterruptedRestore(
   dataDir: string,
 ): Promise<void> {
-  const dbPath = join(dataDir, 'data.db')
-  const kept = keptDataPath(dataDir)
-  if (existsSync(dbPath) || !existsSync(kept)) return
-  logDebug(`Restore was interrupted, putting ${kept} back`)
-  await rename(kept, dbPath)
+  await recoverInterruptedSwap({
+    live: join(dataDir, 'data.db'),
+    kept: keptDataPath(dataDir),
+  })
 }
 
 /** What a binary restore needs from the engine to swap the data in. */
-export type LibsqlServerControl = {
+export type LibsqlServerControl = InstanceServer & {
   resolveSqld: () => Promise<string>
-  isRunning: () => Promise<boolean>
-  stop: () => Promise<void>
-  start: () => Promise<void>
 }
 
 /**
@@ -262,7 +261,13 @@ async function restoreBinaryBackup(
         sqld: await server.resolveSqld(),
       })
     }
-    const previousDataPath = await swapDataDir({ staged, workDir, ...options })
+    const previousDataPath = await swapInstanceData({
+      staged,
+      workDir,
+      live: join(dataDir, 'data.db'),
+      kept: keptDataPath(dataDir),
+      server,
+    })
     return {
       format: 'binary',
       stdout: `Restored ${isDirectory ? 'binary backup' : 'SQLite file'} to ${join(dataDir, 'data.db')}.`,
@@ -271,66 +276,11 @@ async function restoreBinaryBackup(
     }
   } catch (error) {
     // It may hold the only copy of something the rollback could not put back.
-    keepWorkDir = error instanceof RollbackError
+    keepWorkDir = error instanceof SwapRollbackError
     throw error
   } finally {
     if (!keepWorkDir) await rm(workDir, { recursive: true, force: true })
   }
-}
-
-class RollbackError extends Error {}
-
-/** Put `staged` in place of data.db, or leave everything as it was. */
-async function swapDataDir(options: {
-  staged: string
-  workDir: string
-  dataDir: string
-  server: LibsqlServerControl
-}): Promise<string | undefined> {
-  const { staged, workDir, dataDir, server } = options
-  const dbPath = join(dataDir, 'data.db')
-  const kept = keptDataPath(dataDir)
-  const wasRunning = await server.isRunning()
-  const hadData = existsSync(dbPath)
-
-  // The old data goes straight to the name we report, so it can be found even
-  // if this process dies halfway. An earlier safety copy waits in the staging
-  // folder until the restore has worked.
-  const olderCopy = join(workDir, 'older-copy')
-  const undo: Array<() => Promise<void>> = []
-  try {
-    if (wasRunning) {
-      undo.push(server.start)
-      await server.stop()
-    }
-    if (hadData) {
-      if (existsSync(kept)) {
-        await rename(kept, olderCopy)
-        undo.push(() => rename(olderCopy, kept))
-      }
-      await rename(dbPath, kept)
-      undo.push(() => rename(kept, dbPath))
-    }
-    await rename(staged, dbPath)
-    undo.push(async () => {
-      // The server may be half up on the new data.
-      if (wasRunning) await server.stop()
-      await rename(dbPath, join(workDir, 'rejected'))
-    })
-    if (wasRunning) await server.start()
-  } catch (error) {
-    try {
-      for (const step of undo.reverse()) await step()
-    } catch (undoError) {
-      throw new RollbackError(
-        `The restore failed (${(error as Error).message}) and the previous data could not be put back (${(undoError as Error).message}). ` +
-          `Nothing was deleted: look for it in ${kept} and ${workDir}.`,
-        { cause: error },
-      )
-    }
-    throw error
-  }
-  return hadData ? kept : undefined
 }
 
 /**

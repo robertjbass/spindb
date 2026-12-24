@@ -292,7 +292,8 @@ spindb backups --all                    # Include ~/.spindb/backups
 spindb backups ./data --limit 50        # List backups in specific directory
 
 spindb restore mydb ./backup.sql        # Restore from file
-spindb restore mydb ./backup.dump -f    # Force overwrite (drop + recreate the DB)
+spindb restore mydb ./backup.dump -f    # Force overwrite (saves a copy, then drop + recreate the DB)
+spindb restore mydb ./backup.dump -f --no-backup  # Do not save a copy first
 spindb restore mylibsql ./app.db -f     # Turn an ordinary SQLite file into a libSQL database
 spindb restore mydb ./backup.dump --into-existing  # In-place: restore INTO the existing DB
                                         # (no DROP DATABASE; safe with live connections / a pooler).
@@ -545,6 +546,23 @@ anything is destroyed:
 
 `phase: "drop-target"` says the restore never started: the existing database is
 untouched. Without `--json` the same label and detail are written to stderr.
+
+### A failed `--force` restore puts your data back
+
+Before the drop, `--force` saves a copy of the database in the container's
+folder and names it in the output (`previousDataPath` with `--json`). If the
+restore fails, the copy is restored and `previousDataRestored` says whether all
+of it came back. To go back after a restore that worked, restore that file.
+
+Only a later restore that fully works removes older copies, and it never removes
+one from a failed or partial restore. `--no-backup` skips the copy.
+
+A file that writes to another database, was cut off, or belongs to another
+engine is refused before anything changes.
+
+Qdrant, Meilisearch, Weaviate and TigerBeetle backups replace the whole
+container, running or stopped. The old data stays beside the new as
+`data.before-restore` (Qdrant: `storage.before-restore`).
 
 The usual fix for a partial restore is to create the missing pieces first:
 

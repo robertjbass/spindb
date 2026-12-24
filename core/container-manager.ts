@@ -636,6 +636,15 @@ export class ContainerManager {
         await cp(sourcePath, targetPath, { recursive: true })
       }
 
+      // Copies a restore kept belong to the source, not to its copy.
+      const targetData = paths.getContainerDataPath(targetName, { engine })
+      for (const kept of [
+        join(targetPath, 'before-restore'),
+        `${targetData}.before-restore`,
+      ]) {
+        await rm(kept, { recursive: true, force: true })
+      }
+
       // Update target config
       const config = await this.getConfig(targetName, { engine })
       if (!config) {
