@@ -26,13 +26,17 @@ describe('QuestDB Restore Module', () => {
     }
   })
 
-  it('replaces only the tables a dump creates', () => {
-    nodeAssert.deepEqual(
-      tablesInDump(
-        `CREATE TABLE "a b" (v STRING);\nINSERT INTO "a b" VALUES ('it''s CREATE TABLE kept (x)');\n-- CREATE TABLE note (x)\n/* CREATE TABLE old (x) */ DROP TABLE own; CREATE TABLE own (x INT);\nCREATE TABLE IF NOT EXISTS 'c' (x INT);`,
-      ),
-      ['a b', 'c'],
-    )
+  it('replaces only the tables a dump creates', async () => {
+    const dump = `/* CREATE TABLE old (x INT); */ -- CREATE TABLE note (x INT);
+CREATE TABLE "a b" (v STRING);
+INSERT INTO "a b" VALUES ('it''s; CREATE TABLE kept (x INT); -- no');
+DROP TABLE Own; CREATE TABLE own (x INT);
+create table if not exists 'c' (x INT);
+CREATE TABLE trades東京 (x INT)`
+    const tables = ['a b', 'c', 'trades東京']
+    nodeAssert.deepEqual(await tablesInDump([dump]), tables)
+    // The same in pieces of one character, as a file can be split anywhere.
+    nodeAssert.deepEqual(await tablesInDump([...dump]), tables)
   })
 
   it('writes each value the way QuestDB reads it back', () => {
