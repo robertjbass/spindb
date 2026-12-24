@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.84.2] - 2026-12-24
+
+### Fixed
+
+- **`spindb restore --from-url` works for every engine that can send a copy.** It accepted only PostgreSQL, MySQL and Redis addresses.
+- **InfluxDB restores moved every timestamp by your computer's time zone** and dropped everything past a millisecond. Backups you already have hold the right times, so they restore correctly with this version.
+- InfluxDB backups lost rows with a line break in their text, rounded very large whole numbers, and turned some decimals and texts such as `007` into whole numbers. **Take new backups of InfluxDB databases with values like these.**
+- **`spindb restore --force` and `spindb databases drop` on InfluxDB left the old data in place.** They now remove it.
+- **Restoring a CouchDB backup into a database with another name emptied that database and reported success.** A backup of one database now goes into the database you name; a backup of several is refused before anything changes if none has that name.
+- **A copy from a remote libSQL server read the same port on your own computer.** It now reads the address you give, accepts `libsql://` and `?authToken=`, and replaces the database like a file restore does.
+- A copy from a remote InfluxDB ignored a database name in the path, and reported success when it had copied nothing.
+- A copy from a remote Meilisearch now says at once that Meilisearch cannot send one, and how to restore from a snapshot file.
+
 ## [0.84.1] - 2026-12-24
 
 ### Fixed

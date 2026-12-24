@@ -93,13 +93,31 @@ export type RestoreOptions = {
   flush?: boolean
 }
 
+/**
+ * The databases to restore. One from a backup of a single database goes into
+ * the target whatever its name was.
+ */
+export function databasesForTarget(
+  databases: CouchDBBackup['databases'],
+  target?: string,
+): CouchDBBackup['databases'] {
+  if (!target) return databases
+  const match = databases.find(({ name }) => name === target)
+  if (match) return [match]
+  if (databases.length === 1) return [{ ...databases[0], name: target }]
+  throw new Error(
+    databases.length === 0
+      ? 'This backup has no databases in it.'
+      : `This backup has no database named "${target}". It has: ${databases.map(({ name }) => name).join(', ')}. Restore into a database with one of those names.`,
+  )
+}
+
 /** Refuse a backup that has the names of attachments but not their content. */
 export function assertAttachmentsIncluded(
   databases: CouchDBBackup['databases'],
   targetDatabase?: string,
 ): void {
-  for (const { name, docs } of databases) {
-    if (targetDatabase && name !== targetDatabase) continue
+  for (const { name, docs } of databasesForTarget(databases, targetDatabase)) {
     const count = docs.filter((doc) => {
       const attachments = (
         doc as { _attachments?: Record<string, object> } | null
@@ -201,12 +219,7 @@ export async function restoreBackup(
   let restoredCount = 0
   const errors: string[] = []
 
-  for (const dbBackup of backup.databases) {
-    // Skip if targeting a specific database and this isn't it
-    if (targetDatabase && dbBackup.name !== targetDatabase) {
-      continue
-    }
-
+  for (const dbBackup of databasesForTarget(backup.databases, targetDatabase)) {
     const dbName = dbBackup.name
     logDebug(
       `Restoring database: ${dbName} (${dbBackup.docs.length} documents)`,

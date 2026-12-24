@@ -1,7 +1,7 @@
 import { generateKeyPairSync } from 'crypto'
 import { spawn, type SpawnOptions } from 'child_process'
 import { existsSync, openSync, closeSync } from 'fs'
-import { mkdir, writeFile, readFile, unlink, stat } from 'fs/promises'
+import { mkdir, writeFile, readFile, rm, unlink, stat } from 'fs/promises'
 import { join } from 'path'
 import { BaseEngine } from '../base-engine'
 import { paths } from '../../config/paths'
@@ -29,8 +29,9 @@ import {
   detectBackupFormat as detectBackupFormatImpl,
   recoverInterruptedRestore,
   restoreBackup,
+  buildSqliteFile,
 } from './restore'
-import { createBackup } from './backup'
+import { createBackup, createSqlBackup } from './backup'
 import { createJwt } from './jwt'
 import { buildSqldArgs } from './sqld-args'
 import { libsqlQuery, hranaValueToJs, libsqlApiRequest } from './api-client'
@@ -590,45 +591,33 @@ export class LibSQLEngine extends BaseEngine {
     connectionString: string,
     outputPath: string,
   ): Promise<DumpResult> {
-    // Parse the connection string to get host:port
     let url: URL
-    let normalized = connectionString.trim()
-    if (
-      !normalized.startsWith('http://') &&
-      !normalized.startsWith('https://')
-    ) {
-      normalized = `http://${normalized}`
-    }
     try {
-      url = new URL(normalized)
+      url = new URL(connectionString.trim().replace(/^libsql:/, 'https:'))
     } catch {
       throw new Error(
-        `Invalid libSQL connection string: ${connectionString}\n` +
-          'Expected format: http://host:port',
+        'Invalid libSQL connection string.\n' +
+          'Expected format: http://host:port, https://host or libsql://host, with ?authToken=TOKEN if it needs one',
       )
     }
 
-    const port = parseInt(url.port || '8080', 10)
-
-    // Create a temporary container config for the backup
-    const tmpContainer: ContainerConfig = {
-      name: '__remote_dump__',
-      engine: 'libsql' as ContainerConfig['engine'],
-      version: '0',
-      port,
-      database: 'main',
-      created: new Date().toISOString(),
-      status: 'running',
+    // Only a SQLite file can replace the data of a libSQL container.
+    const sqlPath = `${outputPath}.sql`
+    try {
+      await createSqlBackup(
+        { name: '__remote_dump__', port: Number(url.port) },
+        sqlPath,
+        {
+          baseUrl: url.origin,
+          authToken: url.searchParams.get('authToken') ?? undefined,
+        },
+      )
+      await buildSqliteFile(sqlPath, outputPath)
+    } finally {
+      await rm(sqlPath, { force: true })
     }
 
-    const result = await createBackup(tmpContainer, outputPath, {
-      database: 'main',
-      format: 'sql',
-    })
-
-    return {
-      filePath: result.path,
-    }
+    return { filePath: outputPath }
   }
 
   /**

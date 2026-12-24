@@ -1037,7 +1037,11 @@ export class TypeDBEngine extends BaseEngine {
     // Parse connection string
     let url: URL
     try {
-      url = new URL(connectionString)
+      url = new URL(
+        connectionString.includes('://')
+          ? connectionString
+          : `typedb://${connectionString}`,
+      )
     } catch {
       const sanitized = connectionString.replace(
         /\/\/([^:]+):([^@]+)@/,

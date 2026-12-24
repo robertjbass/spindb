@@ -28,7 +28,7 @@ import {
   detectBackupFormat as detectBackupFormatImpl,
   restoreBackup,
 } from './restore'
-import { createBackup } from './backup'
+import { createBackup, dumpTables } from './backup'
 import { influxdbApiRequest } from './api-client'
 import {
   type Platform,
@@ -97,7 +97,10 @@ function parseInfluxDBConnectionString(connectionString: string): {
 
   // Extract token if provided
   const token = url.searchParams.get('token')
-  const database = url.searchParams.get('db') || undefined
+  const database =
+    url.searchParams.get('db') ||
+    decodeURIComponent(url.pathname.replace(/^\/|\/$/g, '')) ||
+    undefined
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -939,30 +942,23 @@ export class InfluxDBEngine extends BaseEngine {
   ): Promise<void> {
     const { name, port } = container
 
-    // InfluxDB 3.x creates databases implicitly when data is written
-    // Verify server is accessible and write a test record to create the database
     const response = await this.requestLocal(
       name,
       port,
       'POST',
-      `/api/v3/write_lp?db=${encodeURIComponent(database)}`,
-      undefined,
+      '/api/v3/configure/database',
+      { db: database },
     )
-
-    // A 204 or 200 means success, but we might also get a 2xx with empty body
-    // which is fine - database will be created on first write
-    if (response.status >= 400) {
-      logDebug(
-        `Database creation note: ${JSON.stringify(response.data)}. Database will be created on first write.`,
+    // 409: it exists already.
+    if (response.status >= 400 && response.status !== 409) {
+      throw new Error(
+        `Failed to create InfluxDB database "${database}": ${JSON.stringify(response.data)}`,
       )
     }
-
-    logDebug(`InfluxDB database "${database}" ready (created on first write)`)
   }
 
   /**
-   * Drop a database
-   * InfluxDB 3.x doesn't have a direct DROP DATABASE command via REST
+   * Drop a database. The query API ignores DROP statements.
    */
   async dropDatabase(
     container: ContainerConfig,
@@ -970,42 +966,17 @@ export class InfluxDBEngine extends BaseEngine {
   ): Promise<void> {
     const { name, port } = container
 
-    // Try to delete tables in the database
-    const tablesResponse = await this.requestLocal(
+    const response = await this.requestLocal(
       name,
       port,
-      'POST',
-      '/api/v3/query_sql',
-      {
-        db: database,
-        q: 'SHOW TABLES',
-        format: 'json',
-      },
+      'DELETE',
+      `/api/v3/configure/database?db=${encodeURIComponent(database)}`,
     )
-
-    if (tablesResponse.status === 200) {
-      const tables = tablesResponse.data as Array<Record<string, unknown>>
-      if (Array.isArray(tables)) {
-        for (const row of tables) {
-          // Only drop user tables (iox schema), skip system/information_schema
-          const schema = row.table_schema as string | undefined
-          if (schema && schema !== 'iox') continue
-          const tableName =
-            (row.table_name as string) ||
-            (row.name as string) ||
-            (Object.values(row)[0] as string)
-          if (tableName) {
-            await this.requestLocal(name, port, 'POST', '/api/v3/query_sql', {
-              db: database,
-              q: `DROP TABLE "${tableName}"`,
-              format: 'json',
-            })
-          }
-        }
-      }
+    if (response.status >= 400 && response.status !== 404) {
+      throw new Error(
+        `Failed to drop InfluxDB database "${database}": ${JSON.stringify(response.data)}`,
+      )
     }
-
-    logDebug(`Dropped tables in InfluxDB database: ${database}`)
   }
 
   /**
@@ -1043,114 +1014,25 @@ export class InfluxDBEngine extends BaseEngine {
       )
     }
 
-    const db = database || 'mydb'
-    const warnings: string[] = []
-
-    // Get list of tables
-    const tablesResponse = await remoteInfluxDBRequest(
-      baseUrl,
-      'POST',
-      '/api/v3/query_sql',
-      headers,
-      { db, q: 'SHOW TABLES', format: 'json' },
-    )
-
-    const tablesData = tablesResponse.data as Array<Record<string, unknown>>
-    const tables: string[] = []
-    if (Array.isArray(tablesData)) {
-      for (const row of tablesData) {
-        const schema = row.table_schema as string | undefined
-        if (schema && schema !== 'iox') continue
-        const tableName =
-          (row.table_name as string) ||
-          (row.name as string) ||
-          (Object.values(row)[0] as string)
-        if (tableName) tables.push(tableName)
-      }
-    }
-
-    logDebug(`Found ${tables.length} tables on remote server`)
-
-    if (tables.length === 0) {
-      warnings.push(
-        `Remote InfluxDB instance has no tables in database "${db}"`,
+    if (!database) {
+      throw new Error(
+        `Name the database to copy: ${baseUrl}/<database> or ${baseUrl}?db=<database>`,
       )
     }
-
-    // Build SQL dump (same format as local backup)
-    let sqlContent = `-- InfluxDB SQL Backup\n`
-    sqlContent += `-- Database: ${db}\n`
-    sqlContent += `-- Source: ${baseUrl}\n`
-    sqlContent += `-- Created: ${new Date().toISOString()}\n\n`
-
-    for (const table of tables) {
-      // Query column metadata for tag identification
-      const tagColumns: string[] = []
-      try {
-        const colResponse = await remoteInfluxDBRequest(
-          baseUrl,
-          'POST',
-          '/api/v3/query_sql',
-          headers,
-          {
-            db,
-            q: `SELECT column_name, data_type FROM information_schema.columns WHERE table_name = '${table.replace(/'/g, "''")}'`,
-            format: 'json',
-          },
-        )
-        if (colResponse.status === 200 && Array.isArray(colResponse.data)) {
-          for (const col of colResponse.data as Array<
-            Record<string, unknown>
-          >) {
-            if (String(col.data_type || '').includes('Dictionary')) {
-              tagColumns.push(String(col.column_name))
-            }
-          }
-        }
-      } catch {
-        logDebug(`Warning: Could not query column metadata for ${table}`)
-      }
-
-      // Query all data from the table
-      const dataResponse = await remoteInfluxDBRequest(
-        baseUrl,
-        'POST',
-        '/api/v3/query_sql',
-        headers,
-        {
-          db,
-          q: `SELECT * FROM "${table.replace(/"/g, '""')}"`,
+    const sqlContent = await dumpTables({
+      database,
+      source: baseUrl,
+      query: (q) =>
+        remoteInfluxDBRequest(baseUrl, 'POST', '/api/v3/query_sql', headers, {
+          db: database,
+          q,
           format: 'json',
-        },
+        }),
+    })
+    if (!sqlContent.includes('\nINSERT INTO ')) {
+      throw new Error(
+        `"${database}" has no data on ${baseUrl}. Check its name.`,
       )
-
-      if (dataResponse.status !== 200) {
-        const msg = `Failed to export table ${table}: ${JSON.stringify(dataResponse.data)}`
-        logDebug(`Warning: ${msg}`)
-        warnings.push(msg)
-        continue
-      }
-
-      const rows = dataResponse.data as Array<Record<string, unknown>>
-      if (Array.isArray(rows) && rows.length > 0) {
-        sqlContent += `-- Table: ${table}\n`
-        if (tagColumns.length > 0) {
-          sqlContent += `-- Tags: ${tagColumns.join(', ')}\n`
-        }
-
-        for (const row of rows) {
-          const columns = Object.keys(row)
-          const values = columns.map((col) => {
-            const val = row[col]
-            if (val === null || val === undefined) return 'NULL'
-            if (typeof val === 'number') return String(val)
-            if (typeof val === 'boolean') return val ? 'true' : 'false'
-            return `'${String(val).replace(/'/g, "''")}'`
-          })
-          sqlContent += `INSERT INTO "${table.replace(/"/g, '""')}" (${columns.map((c) => `"${c.replace(/"/g, '""')}"`).join(', ')}) VALUES (${values.join(', ')});\n`
-        }
-        sqlContent += '\n'
-      }
     }
 
     // Write SQL content to file
@@ -1158,7 +1040,6 @@ export class InfluxDBEngine extends BaseEngine {
 
     return {
       filePath: outputPath,
-      warnings,
     }
   }
 

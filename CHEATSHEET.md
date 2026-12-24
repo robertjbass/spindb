@@ -319,19 +319,19 @@ spindb restore mydb ./backup.dump --with-privileges  # Replay the dump's GRANT/R
                                         # --pre-sql to create those roles first. Reported as
                                         # privilegesRestored: true in --json.
 
-# Restore from remote database (all engines supported)
+# Restore from remote database (not Meilisearch, Weaviate or TigerBeetle: they cannot send a copy)
 spindb restore mydb --from-url "postgresql://user:pass@host:5432/db"
 spindb restore mydb --from-url "mysql://root:pass@host:3306/db"
 spindb restore mydb --from-url "mongodb://user:pass@host:27017/db"
 spindb restore mydb --from-url "redis://:password@host:6379/0"
 spindb restore mydb --from-url "clickhouse://default:pass@host:8123/db"
 spindb restore mydb --from-url "http://host:6333?api_key=KEY"  # Qdrant
-spindb restore mydb --from-url "http://host:7700?api_key=KEY"  # Meilisearch
 spindb restore mydb --from-url "http://user:pass@host:5984/db" # CouchDB
 spindb restore mydb --from-url "postgresql://root@host:26257/db?sslmode=disable"  # CockroachDB
 spindb restore mydb --from-url "ws://root:root@host:8000/ns/db"  # SurrealDB
 spindb restore mydb --from-url "postgresql://admin:quest@host:8812/qdb"  # QuestDB
-spindb restore mydb --from-url "http://host:8086"                      # InfluxDB
+spindb restore mydb --from-url "http://host:8086/db?token=TOKEN"       # InfluxDB
+spindb restore mydb --from-url "libsql://host?authToken=TOKEN"         # libSQL
 ```
 
 The tool that takes a remote dump follows the SOURCE server, not the container

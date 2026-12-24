@@ -3,8 +3,10 @@
  * Supports SQL dumps, copies of sqld's data directory and plain SQLite files
  */
 
+import { spawn } from 'child_process'
+import { once } from 'events'
 import { existsSync } from 'fs'
-import { cp, readFile, rm, stat } from 'fs/promises'
+import { cp, open, readFile, rm, stat } from 'fs/promises'
 import { join, resolve } from 'path'
 import { configManager } from '../../core/config-manager'
 import {
@@ -213,6 +215,43 @@ export async function restoreBackup(
   return restoreBinaryBackup(backupPath, options)
 }
 
+async function requireSqlite3(): Promise<string> {
+  const sqlite3 =
+    (await configManager.getBinaryPath('sqlite3')) ??
+    (await platformService.findToolPath('sqlite3'))
+  if (!sqlite3) {
+    throw new Error(
+      'Restoring a SQLite file needs the sqlite3 tool. Run: spindb engines download sqlite',
+    )
+  }
+  return sqlite3
+}
+
+/** Load a SQL dump into a new SQLite file. */
+export async function buildSqliteFile(
+  sqlPath: string,
+  outputPath: string,
+): Promise<void> {
+  const sqlite3 = await requireSqlite3()
+  const input = await open(sqlPath, 'r')
+  try {
+    // The dump comes from another server: -safe keeps it from running commands.
+    const child = spawn(sqlite3, ['-safe', '-bail', outputPath], {
+      stdio: [input.fd, 'ignore', 'pipe'],
+    })
+    let stderr = ''
+    child.stderr?.on('data', (chunk: Buffer) => (stderr += chunk.toString()))
+    const [code] = (await once(child, 'close')) as [number | null]
+    if (code !== 0) {
+      throw new Error(
+        `Could not build a SQLite file from the remote database: ${stderr.trim()}`,
+      )
+    }
+  } finally {
+    await input.close()
+  }
+}
+
 /**
  * Replace the whole database with a binary backup: either a copy of sqld's
  * data.db directory (what `spindb backup` writes) or an ordinary SQLite file.
@@ -246,14 +285,7 @@ async function restoreBinaryBackup(
       }
       await cp(source, staged, { recursive: true })
     } else {
-      const sqlite3 =
-        (await configManager.getBinaryPath('sqlite3')) ??
-        (await platformService.findToolPath('sqlite3'))
-      if (!sqlite3) {
-        throw new Error(
-          'Restoring a SQLite file needs the sqlite3 tool. Run: spindb engines download sqlite',
-        )
-      }
+      const sqlite3 = await requireSqlite3()
       staged = await stageSqliteFile({
         source,
         workDir,

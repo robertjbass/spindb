@@ -10,10 +10,58 @@ import { assert, assertEqual } from '../utils/assertions'
 import {
   detectBackupFormat,
   encodeFieldValue,
+  readInserts,
+  toLineProtocol,
   parseConnectionString,
 } from '../../engines/influxdb/restore'
+import { dumpTables } from '../../engines/influxdb/backup'
 
 describe('InfluxDB Restore Module', () => {
+  it('keeps every value of a row', async () => {
+    const types = {
+      city: 'Dictionary(Int32, Utf8)',
+      n: 'Int64',
+      f: 'Float64',
+      s: 'Utf8',
+      time: 'Timestamp(Nanosecond, None)',
+    }
+    const answer = (q: string) => {
+      if (q.startsWith('SHOW')) {
+        return [{ table_schema: 'iox', table_name: 'my table' }]
+      }
+      if (q.includes('information_schema')) {
+        return Object.entries(types).map(([column_name, data_type]) => ({
+          column_name,
+          data_type,
+        }))
+      }
+      return [
+        {
+          city: 'New York',
+          n: '9007199254740993',
+          f: 7,
+          s: "007', (\n);",
+          time: '2026-12-24T08:45:50.062103004',
+        },
+      ]
+    }
+    const sql = await dumpTables({
+      database: 'db',
+      query: async (q) => ({ status: 200, data: answer(q) }),
+    })
+    const [row] = [...readInserts(sql)]
+    assertEqual(
+      toLineProtocol(row, types),
+      'my\\ table,city=New\\ York n=9007199254740993i,f=7,s="007\', (\n);" 1798101950062103004',
+      'Line protocol',
+    )
+    assertEqual(
+      toLineProtocol({ ...row, columns: ['s'], values: [row.values[3]] }, {}),
+      'my\\ table s="007\', (\n);"',
+      'Older backups keep text as text',
+    )
+  })
+
   const testDir = join(tmpdir(), 'influxdb-test-' + Date.now())
 
   after(async () => {
