@@ -139,6 +139,8 @@ export async function putCopyBack(
       database,
       createDatabase: false,
       withPrivileges: true,
+      // It has no database to drop, so its tables are replaced instead.
+      ...(config.engine === Engine.QuestDB ? { clean: true } : {}),
     })
     const outcome = classifyRestoreOutcome(result)
     if (outcome.failed) throw new Error(restoreFailureMessage(result))

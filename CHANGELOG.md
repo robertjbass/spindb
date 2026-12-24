@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.84.1] - 2026-12-24
+
+### Fixed
+
+- **CouchDB backups were missing the content of attachments, without an error.** A forced restore of such a backup lost them. Backups now include it, and a backup without it is refused before anything changes. **If your CouchDB documents have attachments, take new backups.**
+- A CouchDB restore now fails if the server refuses some of the documents. It used to report success.
+- **QuestDB backups changed or lost some values, without an error.** Text with a line break or a `|` broke its row, text such as `007` came back as a number, and empty text came back as NULL. **If you have QuestDB backups made by SpinDB, take new ones.** A table with values in a `BINARY` column cannot be written as SQL, so its backup now fails and says so.
+- `spindb restore --force` on QuestDB added the backup's rows to the ones already there. It now replaces the tables in the backup, and a failed restore puts them back. Restoring into a QuestDB container under a new database name also asks for `--force`, because every name opens the same tables.
+- Creating a MariaDB container sometimes failed on macOS with `Unknown table 'mysql.tmp_...'` while another MariaDB was starting.
+
 ## [0.84.0] - 2026-12-23
 
 ### Added

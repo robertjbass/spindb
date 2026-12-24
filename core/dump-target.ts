@@ -6,6 +6,7 @@
  * statement. Restoring one would change a database nobody asked to change.
  */
 
+import { assertBackupIncludesAttachments } from '../engines/couchdb/restore'
 import { createReadStream } from 'fs'
 import { StringDecoder } from 'string_decoder'
 import { createGunzip } from 'zlib'
@@ -291,6 +292,10 @@ export async function assertDumpFitsDatabase(
   options: { database: string; engine: Engine; format: string },
 ): Promise<void> {
   const { database, engine, format } = options
+  if (engine === Engine.CouchDB) {
+    await assertBackupIncludesAttachments(file, database)
+    return
+  }
   if (!DIALECTS[engine]) return
   if (format === 'unknown' && engine === Engine.PostgreSQL) {
     throw new SpinDBError(
