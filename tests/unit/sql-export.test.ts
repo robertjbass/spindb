@@ -4,7 +4,10 @@ import {
   parseCsvRows,
   withoutDatabaseName as cockroachStatement,
 } from '../../engines/cockroachdb/backup'
-import { withoutDatabaseName as clickhouseStatement } from '../../engines/clickhouse/backup'
+import {
+  orderByDependency,
+  withoutDatabaseName as clickhouseStatement,
+} from '../../engines/clickhouse/backup'
 
 describe('CockroachDB and ClickHouse SQL export', () => {
   it('reads CSV values that hold line breaks, commas and quotes', () => {
@@ -29,6 +32,38 @@ describe('CockroachDB and ClickHouse SQL export', () => {
         'shop',
       ),
       "CREATE VIEW v AS SELECT 'it\\'s shop.n', a.shop FROM `n`, workshop.w",
+    )
+  })
+
+  it('writes a ClickHouse view after the ones it reads', () => {
+    const order = (...definitions: Array<[string, string]>) =>
+      orderByDependency(
+        definitions.map(([name, statement]) => ({ name, statement })),
+      ).map(({ name }) => name)
+
+    assert.deepEqual(
+      order(
+        ['c', 'CREATE VIEW c AS SELECT x FROM `my b`'],
+        ['my b', 'CREATE VIEW `my b` AS SELECT x FROM a'],
+        ['other', 'CREATE VIEW other AS SELECT 1'],
+        ['a', 'CREATE VIEW a AS SELECT x FROM t'],
+      ),
+      ['a', 'my b', 'c', 'other'],
+    )
+    assert.deepEqual(
+      order(
+        ['v', "CREATE VIEW v AS SELECT dictGet('shop.d', 'p', id) FROM t"],
+        ['d', 'CREATE DICTIONARY d (id UInt64) PRIMARY KEY id'],
+      ),
+      ['d', 'v'],
+    )
+    // Each names the other: nothing is lost.
+    assert.deepEqual(
+      order(
+        ['a', 'CREATE VIEW a AS SELECT b FROM t'],
+        ['b', 'CREATE VIEW b AS SELECT a FROM t'],
+      ).sort(),
+      ['a', 'b'],
     )
   })
 })

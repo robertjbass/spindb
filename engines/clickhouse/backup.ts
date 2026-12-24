@@ -213,6 +213,39 @@ export function withoutDatabaseName(
   )
 }
 
+type Definition = { name: string; statement: string }
+
+/**
+ * Put each definition after the ones its statement names. The rest keep their
+ * order, and so do definitions that name each other. A name can also be inside
+ * a string, as in `dictGet('prices', ...)`.
+ */
+export function orderByDependency<T extends Definition>(definitions: T[]): T[] {
+  const byName = new Map(definitions.map((item) => [item.name, item]))
+  const ordered = new Set<T>()
+  const visited = new Set<T>()
+
+  function visit(item: T): void {
+    if (visited.has(item)) return
+    visited.add(item)
+    const tokens = item.statement.matchAll(
+      /`((?:[^`\\]|\\.|``)*)`|'((?:[^'\\]|\\.|'')*)'|\w+/gs,
+    )
+    for (const [text, quoted, literal] of tokens) {
+      const name =
+        quoted?.replace(/\\(.)|``/gs, (_, char?: string) => char ?? '`') ??
+        literal?.split('.').pop() ??
+        text
+      const needed = byName.get(name)
+      if (needed) visit(needed)
+    }
+    ordered.add(item)
+  }
+
+  for (const item of definitions) visit(item)
+  return [...ordered]
+}
+
 /**
  * Create a SQL backup (DDL + INSERT statements). Views and dictionaries come
  * after the tables and rows they read. Anything that cannot be read fails the
@@ -233,13 +266,11 @@ async function createSqlBackup(
     return execClickHouseQuery(clickhousePath, port, database, sql, auth)
   }
 
-  // A materialized view without a TO table keeps its rows in a hidden
-  // `.inner` table, which is created along with the view.
-  const tables = (
+  const found = (
     await query(
-      `SELECT name, engine, create_table_query FROM system.tables
-       WHERE database = '${database.replace(/'/g, "''")}'
-         AND NOT is_temporary AND NOT startsWith(name, '.inner')
+      `SELECT name, engine, create_table_query, toString(uuid) AS uuid
+       FROM system.tables
+       WHERE database = '${database.replace(/'/g, "''")}' AND NOT is_temporary
        ORDER BY metadata_modification_time, name FORMAT JSONEachRow`,
     )
   )
@@ -251,8 +282,21 @@ async function createSqlBackup(
           name: string
           engine: string
           create_table_query: string
+          uuid: string
         },
     )
+  // A materialized view without a TO table keeps its rows in a hidden
+  // `.inner` table, which is created along with the view.
+  const isInner = (name: string) => name.startsWith('.inner')
+  const innerTables = new Set(
+    found.map(({ name }) => name).filter((name) => isInner(name)),
+  )
+  const tables = found
+    .filter(({ name }) => !isInner(name))
+    .map((table) => ({
+      ...table,
+      statement: withoutDatabaseName(table.create_table_query, database),
+    }))
   logDebug(`Found ${tables.length} tables to backup`)
 
   // A Buffer table holds its newest rows in memory. Write them to the table it
@@ -282,13 +326,13 @@ async function createSqlBackup(
   const isLate = (engine: string) => /View$|^Dictionary$/.test(engine)
   for (const table of [
     ...tables.filter(({ engine }) => !isLate(engine)),
-    ...tables.filter(({ engine }) => isLate(engine)),
+    ...orderByDependency(tables.filter(({ engine }) => isLate(engine))),
   ]) {
-    const statement = withoutDatabaseName(table.create_table_query, database)
-    lines.push(`-- Table: ${table.name}`, '', `${statement};`, '')
+    lines.push(`-- Table: ${table.name}`, '', `${table.statement};`, '')
     const keepsOwnRows =
       table.engine === 'MaterializedView' &&
-      !/^CREATE MATERIALIZED VIEW \S+ (?:REFRESH .*?)?TO /.test(statement)
+      (innerTables.has(`.inner_id.${table.uuid}`) ||
+        innerTables.has(`.inner.${table.name}`))
     if (STORES_ROWS.test(table.engine) || keepsOwnRows) {
       const rows = (await rowsOf(table.name)).trim()
       if (rows && rows !== ';') lines.push(rows, '')

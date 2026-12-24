@@ -14,7 +14,6 @@ import { logDebug, logWarning } from '../../core/error-handler'
 import {
   requireClickHousePath,
   validateClickHouseIdentifier,
-  escapeClickHouseIdentifier,
 } from './cli-utils'
 import { Engine, type BackupFormat, type RestoreResult } from '../../types'
 
@@ -240,43 +239,9 @@ async function executeQuery(
 }
 
 /**
- * Get list of tables in a database
- */
-async function getTablesInDatabase(
-  clickhousePath: string,
-  port: number,
-  database: string,
-  auth?: ClickHouseLocalAuth,
-): Promise<string[]> {
-  try {
-    // Validate database name
-    validateClickHouseIdentifier(database, 'database')
-    const escapedDb = database.replace(/'/g, "''")
-
-    const result = await executeQuery(
-      clickhousePath,
-      port,
-      database,
-      `SELECT name FROM system.tables WHERE database = '${escapedDb}'`,
-      auth,
-    )
-
-    if (!result) {
-      return []
-    }
-
-    return result
-      .split('\n')
-      .map((line) => line.trim())
-      .filter(Boolean)
-  } catch (error) {
-    logDebug(`Failed to get tables: ${error}`)
-    return []
-  }
-}
-
-/**
- * Drop all tables in a database (for clean restore)
+ * Drop everything in a database (for clean restore). Views go first, so none
+ * copies rows while the backup is loaded. The hidden `.inner` table of a
+ * materialized view goes with its view.
  */
 async function dropAllTables(
   clickhousePath: string,
@@ -284,35 +249,49 @@ async function dropAllTables(
   database: string,
   auth?: ClickHouseLocalAuth,
 ): Promise<void> {
-  const tables = await getTablesInDatabase(clickhousePath, port, database, auth)
-
-  if (tables.length === 0) {
-    logDebug('No existing tables to drop')
-    return
-  }
-
-  logDebug(
-    `Dropping ${tables.length} existing table(s) in database "${database}"`,
+  validateClickHouseIdentifier(database, 'database')
+  const result = await executeQuery(
+    clickhousePath,
+    port,
+    database,
+    `SELECT name, engine FROM system.tables
+     WHERE database = '${database}' AND NOT is_temporary
+       AND NOT startsWith(name, '.inner')
+     ORDER BY endsWith(engine, 'View') DESC FORMAT JSONEachRow`,
+    auth,
   )
+  let remaining = result
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as { name: string; engine: string })
 
-  for (const table of tables) {
-    try {
-      // Validate table name
-      validateClickHouseIdentifier(table, 'table')
-      const escapedTable = escapeClickHouseIdentifier(table)
-
-      await executeQuery(
-        clickhousePath,
-        port,
-        database,
-        `DROP TABLE IF EXISTS ${escapedTable}`,
-        auth,
-      )
-      logDebug(`Dropped table: ${table}`)
-    } catch (error) {
-      // Log warning but continue with other tables
-      logWarning(`Failed to drop table "${table}": ${error}`)
+  // ClickHouse refuses to drop what something else still needs, so go round
+  // again for as long as that removes anything.
+  while (remaining.length > 0) {
+    const failed: Array<(typeof remaining)[number] & { error: unknown }> = []
+    for (const { name, engine } of remaining) {
+      const kind = engine === 'Dictionary' ? 'DICTIONARY' : 'TABLE'
+      const quoted = `\`${name.replace(/[\\`]/g, '\\$&')}\``
+      try {
+        await executeQuery(
+          clickhousePath,
+          port,
+          database,
+          `DROP ${kind} IF EXISTS ${quoted}`,
+          auth,
+        )
+        logDebug(`Dropped ${name}`)
+      } catch (error) {
+        failed.push({ name, engine, error })
+      }
     }
+    if (failed.length === remaining.length) {
+      for (const { name, error } of failed) {
+        logWarning(`Failed to drop "${name}": ${error}`)
+      }
+      return
+    }
+    remaining = failed
   }
 }
 
