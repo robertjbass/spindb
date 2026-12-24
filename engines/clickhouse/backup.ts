@@ -197,7 +197,8 @@ const STORES_ROWS = /MergeTree$|Log$|^(?:Memory|Join|EmbeddedRocksDB|File)$/
 
 /**
  * ClickHouse writes the database's own name into views and dictionaries. Leave
- * it out, so the backup can be restored under another name.
+ * it out, so the backup can be restored under another name. That includes the
+ * dictionary in `dictGet('shop.d', ...)`: ClickHouse adds the new name there.
  */
 export function withoutDatabaseName(
   statement: string,
@@ -209,7 +210,13 @@ export function withoutDatabaseName(
       `'(?:[^'\\\\]|\\\\.|'')*'|(?<![\\w\`.])(?:${name}|\`${name}\`)\\.(?=[\\w\`])`,
       'gs',
     ),
-    (match) => (match.startsWith("'") ? match : ''),
+    (match, offset: number) => {
+      if (!match.startsWith("'")) return ''
+      const isDictionary = /\bdict\w*\(\s*$/i.test(statement.slice(0, offset))
+      return isDictionary && match.startsWith(`'${database}.`)
+        ? `'${match.slice(database.length + 2)}`
+        : match
+    },
   )
 }
 

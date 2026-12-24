@@ -34,6 +34,13 @@ describe('CockroachDB and ClickHouse SQL export', () => {
       ),
       "CREATE VIEW v AS SELECT 'it\\'s shop.n', a.shop FROM `n`, workshop.w",
     )
+    assert.equal(
+      clickhouseStatement(
+        "CREATE TABLE shop.t (`x` UInt64, `y` Int32 DEFAULT dictGet('shop.d', 'shop.y', x), `z` String DEFAULT 'shop.d')",
+        'shop',
+      ),
+      "CREATE TABLE t (`x` UInt64, `y` Int32 DEFAULT dictGet('d', 'shop.y', x), `z` String DEFAULT 'shop.d')",
+    )
   })
 
   it('finds what a ClickHouse view reads in its own database', () => {
