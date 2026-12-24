@@ -16,7 +16,9 @@
 import { execFile } from 'child_process'
 import { promisify } from 'util'
 import { platform as osPlatform } from 'os'
-import { join } from 'path'
+import { existsSync } from 'fs'
+import { mkdir, rm, symlink } from 'fs/promises'
+import { dirname, join } from 'path'
 
 /**
  * Returns env vars that point the dynamic linker at {binPath}/lib.
@@ -100,10 +102,30 @@ export function getWindowsDllEnv(
 const LINUX_LIBRARY_FIXES: Record<string, string> = {
   'libaio.so.1':
     'sudo apt-get install libaio1\n' +
-    'On Ubuntu 24.04 or Debian 13 and newer: sudo apt-get install libaio1t64 && ' +
-    'sudo ln -s libaio.so.1t64 /usr/lib/$(uname -m)-linux-gnu/libaio.so.1',
+    'On Ubuntu 24.04 or Debian 13 and newer: sudo apt-get install libaio1t64',
   'libncurses.so.6': 'sudo apt-get install libncurses6',
   'libnuma.so.1': 'sudo apt-get install libnuma1',
+}
+
+/**
+ * Ubuntu 24.04 and Debian 13 renamed libaio.so.1 to libaio.so.1t64. On 64-bit
+ * systems it is the same library, so link the old name to it in the engine's
+ * own lib/private folder, where MySQL's programs look first.
+ */
+async function linkRenamedLibaio(program: string): Promise<boolean> {
+  const triplet = { x64: 'x86_64', arm64: 'aarch64' }[process.arch as string]
+  const library = `/usr/lib/${triplet}-linux-gnu/libaio.so.1t64`
+  if (!triplet || !existsSync(library)) return false
+  try {
+    const libDir = join(dirname(program), '..', 'lib', 'private')
+    const link = join(libDir, 'libaio.so.1')
+    await mkdir(libDir, { recursive: true })
+    await rm(link, { force: true })
+    await symlink(library, link)
+    return true
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -116,14 +138,21 @@ export async function assertLibrariesPresent(
   engineName: string,
 ): Promise<void> {
   if (osPlatform() !== 'linux') return
-  for (const program of programs) {
+  async function libraryError(program: string): Promise<string> {
     try {
       await promisify(execFile)(program, ['--version'], { timeout: 15000 })
+      return ''
     } catch (error) {
-      const { stderr } = error as { stderr?: string }
-      const message = detectLibraryError(stderr ?? '', engineName)
-      if (message) throw new Error(message)
+      return (error as { stderr?: string }).stderr ?? ''
     }
+  }
+  for (const program of programs) {
+    let output = await libraryError(program)
+    if (output.includes('libaio.so.1:') && (await linkRenamedLibaio(program))) {
+      output = await libraryError(program)
+    }
+    const message = detectLibraryError(output, engineName)
+    if (message) throw new Error(message)
   }
 }
 

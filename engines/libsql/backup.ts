@@ -99,6 +99,14 @@ async function createBinaryBackup(
   }
 }
 
+/** The module of a virtual table (such as fts5), or null for other tables. */
+function virtualTableModule(createSql: string): string | null {
+  const match = createSql.match(
+    /^CREATE\s+VIRTUAL\s+TABLE\s+(?:"(?:[^"]|"")*"|'(?:[^']|'')*'|`[^`]*`|\[[^\]]*\]|[^\s"'`[]+)\s+USING\s+["'`[]?(\w+)/i,
+  )
+  return match ? match[1].toLowerCase() : null
+}
+
 /**
  * Create a SQL dump backup via the HTTP API
  */
@@ -153,13 +161,52 @@ export async function createSqlBackup(
     '',
   ]
 
-  for (const row of tablesResult.rows) {
-    const tableName = String(row[0]?.type === 'text' ? row[0].value : row[0])
-    const createSql = String(row[1]?.type === 'text' ? row[1].value : row[1])
+  const tables = tablesResult.rows.map((row) => ({
+    name: String(row[0]?.type === 'text' ? row[0].value : row[0]),
+    sql: String(row[1]?.type === 'text' ? row[1].value : row[1]),
+  }))
+
+  // A virtual table keeps its data in shadow tables, which creating it makes
+  // again. A full-text index finds its rows by rowid, so rowids must not change.
+  // A primary key without an index is the rowid, and is copied as a column.
+  const shadowTables = new Set<string>()
+  const rowidTables = new Set<string>()
+  if (tables.some(({ sql }) => virtualTableModule(sql))) {
+    const list = await libsqlQuery(
+      port,
+      `SELECT l.name, l.type FROM pragma_table_list l
+       WHERE l.schema = 'main' AND (l.type = 'shadow' OR (l.type = 'table' AND l.wr = 0
+         AND NOT EXISTS (SELECT 1 FROM pragma_table_xinfo(l.name) c WHERE lower(c.name) = 'rowid')
+         AND (EXISTS (SELECT 1 FROM pragma_index_list(l.name) i WHERE i.origin = 'pk')
+           OR NOT EXISTS (SELECT 1 FROM pragma_table_xinfo(l.name) c WHERE c.pk > 0))))`,
+      access,
+    )
+    for (const [name, type] of list.rows) {
+      if (name?.type !== 'text' || type?.type !== 'text') continue
+      if (type.value === 'shadow') shadowTables.add(name.value)
+      else rowidTables.add(name.value)
+    }
+  }
+
+  for (const { name: tableName, sql: createSql } of tables) {
+    if (shadowTables.has(tableName)) continue
+    const module = virtualTableModule(createSql)
+    const isFullText = module !== null && /^fts[345]$/.test(module)
+    if (isFullText && /\bcontent\s*=\s*(''|"")/i.test(createSql)) {
+      throw new Error(
+        `The full-text table "${tableName}" does not keep its text (content=''), so it cannot be written as SQL. ` +
+          (remote
+            ? 'Drop it on the source, copy the database, then create and fill it again.'
+            : 'Use a binary backup instead: spindb backup --format binary'),
+      )
+    }
     const escapedName = tableName.replace(/"/g, '""')
 
     lines.push(`${createSql};`)
     lines.push('')
+
+    // These only show what a full-text index holds.
+    if (module === 'fts5vocab' || module === 'fts4aux') continue
 
     // Dump all rows
     // Generated columns are left out: they cannot be inserted.
@@ -169,9 +216,17 @@ export async function createSqlBackup(
       access,
     )
     const columnList = columnResult.rows[0]?.[0]
+    const rowid =
+      isFullText || rowidTables.has(tableName) ? 'rowid AS "rowid", ' : ''
+    // An index on another table (content='...') lists every row of that table,
+    // also those it does not hold. The docsize table knows which it holds.
+    const indexedOnly =
+      isFullText && shadowTables.has(`${tableName}_docsize`)
+        ? ` WHERE rowid IN (SELECT ${module === 'fts5' ? 'id' : 'docid'} FROM "${escapedName}_docsize")`
+        : ''
     const dataResult = await libsqlQuery(
       port,
-      `SELECT ${columnList?.type === 'text' ? columnList.value : '*'} FROM "${escapedName}"`,
+      `SELECT ${rowid}${columnList?.type === 'text' ? columnList.value : '*'} FROM "${escapedName}"${indexedOnly}`,
       access,
     )
 
