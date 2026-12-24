@@ -6,6 +6,7 @@ import {
 } from '../../engines/cockroachdb/backup'
 import {
   orderByDependency,
+  referencedNames,
   withoutDatabaseName as clickhouseStatement,
 } from '../../engines/clickhouse/backup'
 
@@ -32,6 +33,18 @@ describe('CockroachDB and ClickHouse SQL export', () => {
         'shop',
       ),
       "CREATE VIEW v AS SELECT 'it\\'s shop.n', a.shop FROM `n`, workshop.w",
+    )
+  })
+
+  it('finds what a ClickHouse view reads in its own database', () => {
+    assert.deepEqual(
+      [
+        ...referencedNames(
+          "CREATE MATERIALIZED VIEW shop.v TO shop.`my t` AS SELECT o.x AS events, 'orders' FROM shop.orders AS o INNER JOIN archive.items ON 1 WHERE dictGet('shop.d', 'p', x)",
+          'shop',
+        ),
+      ],
+      ['v', 'my t', 'orders', 'd'],
     )
   })
 

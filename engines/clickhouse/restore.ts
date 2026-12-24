@@ -16,6 +16,7 @@ import {
   requireClickHousePath,
   validateClickHouseIdentifier,
 } from './cli-utils'
+import { BACKUP_HEADER, referencedNames } from './backup'
 import { Engine, type BackupFormat, type RestoreResult } from '../../types'
 
 /**
@@ -242,30 +243,35 @@ async function executeQuery(
   })
 }
 
-const CREATES =
-  /^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:MATERIALIZED\s+|LIVE\s+|WINDOW\s+)?VIEW|TABLE|DICTIONARY)\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:(?:`(?:[^`\\]|\\.|``)*`|"[^"]*"|\w+)\.)?(?:`((?:[^`\\]|\\.|``)*)`|"([^"]*)"|(\w+))/i
-
-/** The names of the tables, views and dictionaries a backup creates. */
+/**
+ * The names of what a SpinDB backup creates, from the `-- Table:` line it
+ * writes above each statement. Empty for any other SQL file: guessing from its
+ * statements could drop something the file does not create again.
+ */
 export async function namesInBackup(
   lines: AsyncIterable<string> | Iterable<string>,
 ): Promise<Set<string>> {
   const names = new Set<string>()
+  let isFirst = true
+  let announced: string | null = null
   for await (const line of lines) {
-    const [, quoted, doubleQuoted, plain] = CREATES.exec(line) ?? []
-    const name =
-      quoted?.replace(/\\(.)|``/g, (_, char?: string) => char ?? '`') ??
-      doubleQuoted ??
-      plain
-    if (name) names.add(name)
+    if (isFirst && line !== BACKUP_HEADER) return names
+    isFirst = false
+    if (line.startsWith('-- Table: ')) {
+      announced = line.slice('-- Table: '.length)
+    } else if (announced !== null && line !== '') {
+      if (line.startsWith('CREATE ')) names.add(announced)
+      announced = null
+    }
   }
   return names
 }
 
 /**
  * Make room for a clean restore. Drops what the backup creates again and keeps
- * the rest. A materialized view that is kept would copy the restored rows a
- * second time, so it is detached until the rows are in. Returns those views,
- * already quoted.
+ * the rest. A materialized view that is kept, and reads a restored table, would
+ * copy the rows a second time, so it is detached until they are in. Returns
+ * those views, already quoted.
  */
 async function clearForRestore(
   run: (sql: string) => Promise<string>,
@@ -273,13 +279,14 @@ async function clearForRestore(
   backupPath: string,
 ): Promise<string[]> {
   validateClickHouseIdentifier(database, 'database')
-  const restored = await namesInBackup(
-    createInterface({ input: createReadStream(backupPath) }),
-  )
+  const input = createReadStream(backupPath)
+  const restored = await namesInBackup(createInterface({ input }))
+  input.destroy()
+
   // The hidden `.inner` table of a materialized view goes with its view.
   const found = (
     await run(
-      `SELECT name, engine FROM system.tables
+      `SELECT name, engine, create_table_query FROM system.tables
        WHERE database = '${database}' AND NOT is_temporary
          AND NOT startsWith(name, '.inner')
        ORDER BY endsWith(engine, 'View') DESC FORMAT JSONEachRow`,
@@ -287,40 +294,57 @@ async function clearForRestore(
   )
     .split('\n')
     .filter(Boolean)
-    .map((line) => JSON.parse(line) as { name: string; engine: string })
+    .map(
+      (line) =>
+        JSON.parse(line) as {
+          name: string
+          engine: string
+          create_table_query: string
+        },
+    )
 
   const detached: string[] = []
   try {
-    for (const { name, engine } of found) {
+    for (const { name, engine, create_table_query } of found) {
       const quoted = `\`${name.replace(/[\\`]/g, '\\$&')}\``
       if (restored.has(name)) {
         const kind = engine === 'Dictionary' ? 'DICTIONARY' : 'TABLE'
         await run(`DROP ${kind} IF EXISTS ${quoted}`)
-      } else if (engine === 'MaterializedView') {
+      } else if (
+        engine === 'MaterializedView' &&
+        [...referencedNames(create_table_query, database)].some((source) =>
+          restored.has(source),
+        )
+      ) {
         await run(`DETACH TABLE ${quoted}`)
         detached.push(quoted)
       }
     }
   } catch (error) {
-    await attachViews(run, detached)
+    const problem = await attachViews(run, detached)
+    if (problem) logWarning(problem)
     throw error
   }
   return detached
 }
 
+/** Returns what to tell the user if a view could not be started again. */
 async function attachViews(
   run: (sql: string) => Promise<string>,
   views: string[],
-): Promise<void> {
+): Promise<string | null> {
+  const failed: string[] = []
+  let reason: unknown
   for (const view of views) {
     try {
       await run(`ATTACH TABLE ${view}`)
     } catch (error) {
-      logWarning(
-        `The view ${view} was paused for the restore and could not be started again. Run: ATTACH TABLE ${view}. ${error}`,
-      )
+      failed.push(view)
+      reason = error
     }
   }
+  if (failed.length === 0) return null
+  return `These views were paused for the restore and could not be started again: ${failed.join(', ')}. Run ATTACH TABLE for each of them. ${reason}`
 }
 
 /**
@@ -341,11 +365,23 @@ async function restoreSqlBackup(
   const run = (sql: string) =>
     executeQuery(clickhousePath, port, database, sql, auth)
   const detached = clean ? await clearForRestore(run, database, backupPath) : []
+  let result: RestoreResult
   try {
-    return await loadSqlBackup(clickhousePath, port, database, backupPath, auth)
-  } finally {
-    await attachViews(run, detached)
+    result = await loadSqlBackup(
+      clickhousePath,
+      port,
+      database,
+      backupPath,
+      auth,
+    )
+  } catch (error) {
+    const problem = await attachViews(run, detached)
+    if (problem) logWarning(problem)
+    throw error
   }
+  const problem = await attachViews(run, detached)
+  if (problem) throw new Error(`The backup was restored. ${problem}`)
+  return result
 }
 
 function loadSqlBackup(
