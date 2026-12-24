@@ -5,7 +5,8 @@
  * QuestDB is compatible with psql for executing SQL statements.
  */
 
-import { open, readFile } from 'fs/promises'
+import { createReadStream } from 'fs'
+import { open } from 'fs/promises'
 import { spawn, spawnSync } from 'child_process'
 import { configManager } from '../../core/config-manager'
 import { logDebug } from '../../core/error-handler'
@@ -105,6 +106,70 @@ export function parseConnectionString(connectionString: string): {
   }
 }
 
+/**
+ * The tables a dump creates without dropping them first. Reads it in pieces: a
+ * dump can be larger than the longest string Node can hold.
+ */
+export async function tablesInDump(
+  chunks: AsyncIterable<string> | Iterable<string>,
+): Promise<string[]> {
+  // Each table's name, or null when the dump drops it before creating it.
+  const tables = new Map<string, string | null>()
+  // The start of the current statement, without comments.
+  let head = ''
+  // The quote or comment being read: ' " - *
+  let inside = ''
+  let previous = ''
+
+  function endStatement(): void {
+    const match = head.match(
+      /^\s*(CREATE|DROP)\s+TABLE\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?(?:"([^"]+)"|'([^']+)'|([^\s("';,]+))/i,
+    )
+    head = ''
+    if (!match) return
+    const name = match[2] ?? match[3] ?? match[4]
+    // QuestDB table names ignore case.
+    const key = name.toLowerCase()
+    if (tables.has(key)) return
+    tables.set(key, match[1].toUpperCase() === 'DROP' ? null : name)
+  }
+
+  for await (const chunk of chunks) {
+    for (const char of chunk) {
+      const pair = previous + char
+      previous = char
+      if (inside === '-') {
+        if (char === '\n') inside = ''
+        continue
+      }
+      if (inside === '*') {
+        if (pair === '*/') {
+          inside = ''
+          previous = ''
+        }
+        continue
+      }
+      if (!inside && (pair === '--' || pair === '/*')) {
+        inside = pair[1]
+        previous = ''
+        head = `${head.slice(0, -1)} `
+        continue
+      }
+      if (inside) {
+        if (char === inside) inside = ''
+      } else if (char === "'" || char === '"') {
+        inside = char
+      } else if (char === ';') {
+        endStatement()
+        continue
+      }
+      if (head.length < 1000 && (head || char.trim())) head += char
+    }
+  }
+  endStatement()
+  return [...tables.values()].filter((name) => name !== null)
+}
+
 export type RestoreOptions = {
   containerName: string
   port: number
@@ -161,20 +226,9 @@ export async function restoreBackup(
   if (clean) {
     logDebug('Clean restore requested - extracting table names from backup')
 
-    // Read the SQL file and extract table names from CREATE TABLE statements
-    const sqlContent = await readFile(backupPath, 'utf-8')
-    // Match CREATE TABLE [IF NOT EXISTS] "table_name" or CREATE TABLE [IF NOT EXISTS] table_name
-    const tableRegex =
-      /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"([^"]+)"|(\w+))/gi
-    const tables: string[] = []
-    let match
-
-    while ((match = tableRegex.exec(sqlContent)) !== null) {
-      const tableName = match[1] || match[2]
-      if (tableName && !tables.includes(tableName)) {
-        tables.push(tableName)
-      }
-    }
+    const tables = await tablesInDump(
+      createReadStream(backupPath, { encoding: 'utf8' }),
+    )
 
     if (tables.length > 0) {
       logDebug(`Found ${tables.length} tables to drop: ${tables.join(', ')}`)
@@ -203,13 +257,9 @@ export async function restoreBackup(
           },
         )
 
-        if (dropResult.error) {
-          logDebug(
-            `Warning: Failed to drop table ${table}: ${dropResult.error.message}`,
-          )
-        } else if (dropResult.status !== 0) {
-          logDebug(
-            `Warning: DROP TABLE ${table} exited with code ${dropResult.status}`,
+        if (dropResult.error || dropResult.status !== 0) {
+          throw new Error(
+            `Could not replace table "${table}": ${dropResult.error?.message ?? dropResult.stderr.toString().trim()}`,
           )
         }
       }

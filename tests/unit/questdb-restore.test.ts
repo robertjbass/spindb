@@ -3,6 +3,8 @@
  */
 
 import { describe, it, after } from 'node:test'
+import nodeAssert from 'node:assert/strict'
+import { parseRows, sqlLiteral } from '../../engines/questdb/backup'
 import { join } from 'path'
 import { writeFile, rm, mkdir } from 'fs/promises'
 import { tmpdir } from 'os'
@@ -10,6 +12,7 @@ import { assert, assertEqual } from '../utils/assertions'
 import {
   detectBackupFormat,
   parseConnectionString,
+  tablesInDump,
 } from '../../engines/questdb/restore'
 
 describe('QuestDB Restore Module', () => {
@@ -21,6 +24,44 @@ describe('QuestDB Restore Module', () => {
     } catch {
       // Ignore errors (e.g., ENOENT if already cleaned up)
     }
+  })
+
+  it('replaces only the tables a dump creates', async () => {
+    const dump = `/* CREATE TABLE old (x INT); */ -- CREATE TABLE note (x INT);
+CREATE TABLE "a b" (v STRING);
+INSERT INTO "a b" VALUES ('it''s; CREATE TABLE kept (x INT); -- no');
+DROP TABLE Own; CREATE TABLE own (x INT);
+CREATE TABLE twice (x INT); DROP TABLE twice; CREATE TABLE twice (x INT);
+create table if not exists 'c' (x INT);
+CREATE TABLE trades東京 (x INT)`
+    const tables = ['a b', 'twice', 'c', 'trades東京']
+    nodeAssert.deepEqual(await tablesInDump([dump]), tables)
+    // The same in pieces of one character, as a file can be split anywhere.
+    nodeAssert.deepEqual(await tablesInDump([...dump]), tables)
+  })
+
+  it('writes each value the way QuestDB reads it back', () => {
+    const marks = { field: '<f>', row: '<r>', null: '<n>' }
+    nodeAssert.deepEqual(parseRows('', marks), [])
+    const [row, empty] = parseRows(
+      "007<f>x|y\nit's<f><n><f><f>end<r><f>end\n",
+      marks,
+    )
+    nodeAssert.deepEqual(row, ['007', "x|y\nit's", null, '', 'end'])
+    nodeAssert.deepEqual(empty, ['', 'end'])
+    nodeAssert.deepEqual(
+      row.slice(0, 4).map((value) => sqlLiteral(value, 'VARCHAR')),
+      ["'007'", "'x|y\nit''s'", 'NULL', "''"],
+    )
+    nodeAssert.equal(sqlLiteral('1.0E-7', 'DOUBLE'), '1.0E-7')
+    nodeAssert.equal(sqlLiteral('Infinity', 'DOUBLE'), "'Infinity'")
+    nodeAssert.equal(sqlLiteral('t', 'BOOLEAN'), 'true')
+    nodeAssert.equal(sqlLiteral('01011', 'GEOHASH(5b)'), '##01011')
+    nodeAssert.equal(
+      sqlLiteral('{{1,2},{3,4}}', 'DOUBLE[][]'),
+      'ARRAY[[1,2],[3,4]]',
+    )
+    nodeAssert.throws(() => sqlLiteral('x', 'BINARY'), /BINARY/)
   })
 
   describe('detectBackupFormat', () => {

@@ -93,6 +93,46 @@ export type RestoreOptions = {
   flush?: boolean
 }
 
+/** Refuse a backup that has the names of attachments but not their content. */
+export function assertAttachmentsIncluded(
+  databases: CouchDBBackup['databases'],
+  targetDatabase?: string,
+): void {
+  for (const { name, docs } of databases) {
+    if (targetDatabase && name !== targetDatabase) continue
+    const count = docs.filter((doc) => {
+      const attachments = (
+        doc as { _attachments?: Record<string, object> } | null
+      )?._attachments
+      return Object.values(attachments ?? {}).some(
+        (attachment) => !('data' in attachment),
+      )
+    }).length
+    if (count > 0) {
+      throw new Error(
+        `This backup does not have the content of the attachments of ${count} document(s) in "${name}". SpinDB 0.84.0 and older left it out. Make a new backup from the original database.`,
+      )
+    }
+  }
+}
+
+/** The same check for a file, before a restore removes anything. */
+export async function assertBackupIncludesAttachments(
+  file: string,
+  database: string,
+): Promise<void> {
+  let backup: CouchDBBackup
+  try {
+    backup = JSON.parse(await readFile(file, 'utf-8')) as CouchDBBackup
+  } catch (error) {
+    throw new Error(`Invalid backup file: failed to parse JSON - ${error}`)
+  }
+  if (!Array.isArray(backup.databases)) {
+    throw new Error('Invalid backup file: missing databases array')
+  }
+  assertAttachmentsIncluded(backup.databases, database)
+}
+
 /**
  * Restore from JSON backup
  *
@@ -145,6 +185,8 @@ export async function restoreBackup(
   if (!backup.databases || !Array.isArray(backup.databases)) {
     throw new Error('Invalid backup file: missing databases array')
   }
+
+  assertAttachmentsIncluded(backup.databases, targetDatabase)
 
   logDebug(`Restoring ${backup.databases.length} database(s) from backup`)
 
@@ -240,22 +282,41 @@ export async function restoreBackup(
       continue
     }
 
-    // Bulk insert documents
-    const bulkResponse = await couchdbApiRequest(
-      port,
-      'POST',
-      `/${encodeURIComponent(dbName)}/_bulk_docs`,
-      { docs: docsToInsert },
-      RESTORE_TIMEOUT_MS,
-      auth,
-    )
-
-    if (bulkResponse.status !== 201) {
-      errors.push(
-        `Failed to restore documents to ${dbName}: ${JSON.stringify(bulkResponse.data)}`,
+    // Design documents go in a second request: their validation rules must not
+    // run on the documents beside them.
+    const isDesign = (doc: Record<string, unknown>) =>
+      String(doc._id).startsWith('_design/')
+    let failed = false
+    for (const docs of [
+      docsToInsert.filter((doc) => !isDesign(doc)),
+      docsToInsert.filter(isDesign),
+    ]) {
+      if (docs.length === 0) continue
+      const bulkResponse = await couchdbApiRequest(
+        port,
+        'POST',
+        `/${encodeURIComponent(dbName)}/_bulk_docs`,
+        { docs },
+        RESTORE_TIMEOUT_MS,
+        auth,
       )
-      continue
+      // CouchDB answers 201 even when it refused some of the documents.
+      const refused =
+        bulkResponse.status === 201
+          ? (bulkResponse.data as Array<{ id: string; error?: string }>).filter(
+              (result) => result.error,
+            )
+          : null
+      if (refused?.length === 0) continue
+      errors.push(
+        refused
+          ? `${refused.length} document(s) were refused in ${dbName}: ${JSON.stringify(refused.slice(0, 5))}`
+          : `Failed to restore documents to ${dbName}: ${JSON.stringify(bulkResponse.data)}`,
+      )
+      failed = true
+      break
     }
+    if (failed) continue
 
     restoredCount++
     logDebug(`Restored ${docsToInsert.length} documents to ${dbName}`)

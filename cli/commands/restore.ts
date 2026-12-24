@@ -741,8 +741,11 @@ export const restoreCommand = new Command('restore')
         }
 
         // Check if database already exists
+        // Every QuestDB database name opens the same tables.
+        const isQuestdb = engineName === Engine.QuestDB
         const databaseExists =
-          config.databases && config.databases.includes(databaseName)
+          isQuestdb ||
+          (config.databases && config.databases.includes(databaseName))
 
         // A whole-instance restore replaces any saved data in the container,
         // whichever database was named.
@@ -1026,8 +1029,9 @@ export const restoreCommand = new Command('restore')
             database: databaseName,
             createDatabase: false,
             // Object-level clean so an in-place restore is a faithful REPLACE
-            // (not a merge into the existing contents).
-            ...(options.intoExisting ? { clean: true } : {}),
+            // (not a merge into the existing contents). QuestDB has no
+            // database to drop, so its tables are replaced here instead.
+            ...(options.intoExisting || isQuestdb ? { clean: true } : {}),
             ...(options.withPrivileges ? { withPrivileges: true } : {}),
           })
 
