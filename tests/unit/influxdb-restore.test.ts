@@ -26,6 +26,7 @@ describe('InfluxDB Restore Module', () => {
       time: 'Timestamp(Nanosecond, None)',
     }
     const answer = (q: string) => {
+      if (q.includes('system.tables')) return []
       if (q.startsWith('SHOW')) {
         return [{ table_schema: 'iox', table_name: 'my table' }]
       }

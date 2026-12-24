@@ -734,7 +734,7 @@ export async function handleRestore(): Promise<void> {
         dropSpinner.start()
 
         try {
-          await engine.dropDatabase(config, databaseName)
+          await engine.clearDatabase(config, databaseName)
           dropSpinner.succeed(`Dropped database "${databaseName}"`)
         } catch (error) {
           dropSpinner.fail(`Failed to drop database "${databaseName}"`)
@@ -840,7 +840,7 @@ export async function handleRestore(): Promise<void> {
 
         console.log(chalk.yellow('Cleaning up failed database...'))
         try {
-          await engine.dropDatabase(config, databaseName)
+          await engine.clearDatabase(config, databaseName)
           console.log(chalk.gray(`✓ Removed database "${databaseName}"`))
         } catch {
           console.log(

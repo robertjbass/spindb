@@ -50,29 +50,62 @@ async function loadInfluxAuthToken(
   return savedCreds?.apiKey
 }
 
+type Query = (
+  sql: string,
+  database: string,
+) => Promise<{ status: number; data: unknown }>
+
+async function readRows(
+  query: Query,
+  database: string,
+  sql: string,
+  what: string,
+): Promise<Array<Record<string, unknown>>> {
+  const { status, data } = await query(sql, database)
+  if (status !== 200 || !Array.isArray(data)) {
+    throw new Error(`Could not read ${what}: ${JSON.stringify(data)}`)
+  }
+  return data as Array<Record<string, unknown>>
+}
+
+/** User tables have the 'iox' schema; the rest belong to the system. */
+export async function listTables(
+  query: Query,
+  database: string,
+): Promise<string[]> {
+  const rows = await readRows(
+    query,
+    database,
+    'SHOW TABLES',
+    `the tables of "${database}"`,
+  )
+  const tables = rows
+    .filter((row) => !row.table_schema || row.table_schema === 'iox')
+    .map((row) => String(row.table_name ?? row.name ?? Object.values(row)[0]))
+  if (tables.length === 0) return tables
+
+  // For three days InfluxDB still lists a deleted table, under a new name. A
+  // limited token may not read this, and then they stay in the list.
+  const { status, data } = await query(
+    `SELECT table_name FROM system.tables WHERE deleted AND database_name = '${database.replace(/'/g, "''")}'`,
+    '_internal',
+  )
+  if (status !== 200 || !Array.isArray(data)) return tables
+  const deleted = new Set(
+    (data as Array<Record<string, unknown>>).map((row) => row.table_name),
+  )
+  return tables.filter((table) => !deleted.has(table))
+}
+
 /** Every table of a database as INSERT statements. Fails if one can't be read. */
 export async function dumpTables(options: {
   database: string
   source?: string
-  query: (sql: string) => Promise<{ status: number; data: unknown }>
+  query: Query
 }): Promise<string> {
   const { database, source, query } = options
 
-  async function readRows(
-    sql: string,
-    what: string,
-  ): Promise<Array<Record<string, unknown>>> {
-    const { status, data } = await query(sql)
-    if (status !== 200 || !Array.isArray(data)) {
-      throw new Error(`Could not read ${what}: ${JSON.stringify(data)}`)
-    }
-    return data as Array<Record<string, unknown>>
-  }
-
-  // User tables have the 'iox' schema; the rest belong to the system.
-  const tables = (await readRows('SHOW TABLES', `the tables of "${database}"`))
-    .filter((row) => !row.table_schema || row.table_schema === 'iox')
-    .map((row) => String(row.table_name ?? row.name ?? Object.values(row)[0]))
+  const tables = await listTables(query, database)
   logDebug(`Found ${tables.length} tables: ${tables.join(', ')}`)
 
   const quoteName = (name: string) => `"${name.replace(/"/g, '""')}"`
@@ -85,6 +118,8 @@ export async function dumpTables(options: {
   for (const table of tables) {
     const types: Record<string, string> = {}
     for (const row of await readRows(
+      query,
+      database,
       `SELECT column_name, data_type FROM information_schema.columns WHERE table_name = ${quoteText(table)}`,
       `the columns of table "${table}"`,
     )) {
@@ -99,6 +134,8 @@ export async function dumpTables(options: {
         : quoteName(column),
     )
     const rows = await readRows(
+      query,
+      database,
       `SELECT ${columns.join(', ')} FROM ${quoteName(table)}`,
       `table "${table}"`,
     )
@@ -153,12 +190,12 @@ export async function createBackup(
 
   const sqlContent = await dumpTables({
     database,
-    query: (q) =>
+    query: (q, db) =>
       influxdbApiRequest(
         port,
         'POST',
         '/api/v3/query_sql',
-        { db: database, q, format: 'json' },
+        { db, q, format: 'json' },
         30000,
         token,
       ),

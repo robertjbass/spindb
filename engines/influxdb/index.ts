@@ -28,7 +28,7 @@ import {
   detectBackupFormat as detectBackupFormatImpl,
   restoreBackup,
 } from './restore'
-import { createBackup, dumpTables } from './backup'
+import { createBackup, dumpTables, listTables } from './backup'
 import { influxdbApiRequest } from './api-client'
 import {
   type Platform,
@@ -979,6 +979,36 @@ export class InfluxDBEngine extends BaseEngine {
     }
   }
 
+  /** Dropping the database itself would lose its retention period. */
+  override async clearDatabase(
+    container: ContainerConfig,
+    database: string,
+  ): Promise<void> {
+    const { name, port } = container
+    const tables = await listTables(
+      (q, db) =>
+        this.requestLocal(name, port, 'POST', '/api/v3/query_sql', {
+          db,
+          q,
+          format: 'json',
+        }),
+      database,
+    )
+    for (const table of tables) {
+      const response = await this.requestLocal(
+        name,
+        port,
+        'DELETE',
+        `/api/v3/configure/table?db=${encodeURIComponent(database)}&table=${encodeURIComponent(table)}`,
+      )
+      if (response.status >= 400 && response.status !== 404) {
+        throw new Error(
+          `Failed to remove InfluxDB table "${table}": ${JSON.stringify(response.data)}`,
+        )
+      }
+    }
+  }
+
   /**
    * Get the storage size of the InfluxDB instance
    */
@@ -1022,9 +1052,9 @@ export class InfluxDBEngine extends BaseEngine {
     const sqlContent = await dumpTables({
       database,
       source: baseUrl,
-      query: (q) =>
+      query: (q, db) =>
         remoteInfluxDBRequest(baseUrl, 'POST', '/api/v3/query_sql', headers, {
-          db: database,
+          db,
           q,
           format: 'json',
         }),

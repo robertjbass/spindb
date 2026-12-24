@@ -824,7 +824,7 @@ export const restoreCommand = new Command('restore')
 
             try {
               await engine.prepareRestore(config)
-              await engine.dropDatabase(config, databaseName)
+              await engine.clearDatabase(config, databaseName)
               // Don't remove from tracking - the database name stays the same
               // and addDatabase() is idempotent, so tracking remains valid
               dropSpinner.succeed(`Dropped database "${databaseName}"`)
@@ -920,7 +920,7 @@ export const restoreCommand = new Command('restore')
                   description: `Drop database "${databaseName}"`,
                   execute: async () => {
                     try {
-                      await engine.dropDatabase(config, databaseName)
+                      await engine.clearDatabase(config, databaseName)
                       logDebug(
                         `Rolled back: dropped database "${databaseName}"`,
                       )

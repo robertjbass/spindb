@@ -6,7 +6,7 @@
 import { spawn } from 'child_process'
 import { once } from 'events'
 import { existsSync } from 'fs'
-import { cp, open, readFile, rm, stat } from 'fs/promises'
+import { cp, open, readFile, rm, stat, writeFile } from 'fs/promises'
 import { join, resolve } from 'path'
 import { configManager } from '../../core/config-manager'
 import {
@@ -233,6 +233,7 @@ export async function buildSqliteFile(
   outputPath: string,
 ): Promise<void> {
   const sqlite3 = await requireSqlite3()
+  await writeFile(outputPath, '', { mode: 0o600 })
   const input = await open(sqlPath, 'r')
   try {
     // The dump comes from another server: -safe keeps it from running commands.

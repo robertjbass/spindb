@@ -124,7 +124,7 @@ export async function createSqlBackup(
   // Get all table names
   const tablesResult = await libsqlQuery(
     port,
-    "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_litestream_%' ORDER BY name",
+    "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE '\\_litestream\\_%' ESCAPE '\\' ORDER BY name",
     access,
   )
 
@@ -146,9 +146,16 @@ export async function createSqlBackup(
     lines.push('')
 
     // Dump all rows
+    // Generated columns are left out: they cannot be inserted.
+    const columnResult = await libsqlQuery(
+      port,
+      `SELECT group_concat('"' || replace(name, '"', '""') || '"', ', ') FROM pragma_table_xinfo('${tableName.replace(/'/g, "''")}') WHERE hidden = 0`,
+      access,
+    )
+    const columnList = columnResult.rows[0]?.[0]
     const dataResult = await libsqlQuery(
       port,
-      `SELECT * FROM "${escapedName}"`,
+      `SELECT ${columnList?.type === 'text' ? columnList.value : '*'} FROM "${escapedName}"`,
       access,
     )
 
@@ -213,7 +220,7 @@ export async function createSqlBackup(
   lines.push('')
 
   const content = lines.join('\n')
-  await writeFile(outputPath, content, 'utf-8')
+  await writeFile(outputPath, content, { mode: 0o600 })
 
   const stats = await stat(outputPath)
   return {

@@ -249,6 +249,14 @@ export abstract class BaseEngine {
     database: string,
   ): Promise<void>
 
+  /** Remove the data of a database that a restore is about to replace. */
+  async clearDatabase(
+    container: ContainerConfig,
+    database: string,
+  ): Promise<void> {
+    await this.dropDatabase(container, database)
+  }
+
   /**
    * Rename a database within the container.
    * Only engines with native rename support should override this (PostgreSQL, ClickHouse, CockroachDB, Meilisearch).
