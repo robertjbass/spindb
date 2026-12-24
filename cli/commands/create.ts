@@ -38,7 +38,7 @@ import {
   restoreFailureMessage,
 } from '../../core/restore-outcome'
 import { resolve } from 'path'
-import { Engine, Platform, ALL_ENGINES } from '../../types'
+import { Engine, Platform, ALL_ENGINES, type RestoreResult } from '../../types'
 import { canCreateDatabase } from '../../core/database-capabilities'
 import { getReleaseType as getHostdbReleaseType } from 'hostdb'
 import {
@@ -1298,11 +1298,18 @@ export const createCommand = new Command('create')
           const restoreSpinner = createSpinner('Restoring backup...')
           restoreSpinner.start()
 
-          const result = await dbEngine.restore(config, backupPath, {
-            database,
-            createDatabase: false,
-            ...(options.withPrivileges ? { withPrivileges: true } : {}),
-          })
+          let result: RestoreResult
+          try {
+            result = await dbEngine.restore(config, backupPath, {
+              database,
+              createDatabase: false,
+              ...(options.withPrivileges ? { withPrivileges: true } : {}),
+            })
+          } catch (error) {
+            restoreSpinner.fail('Restore failed')
+            await tx.rollback()
+            throw error
+          }
 
           // Same classifier the `restore` command uses: an import that could
           // not create half its objects must not read as a clean create.

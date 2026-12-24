@@ -74,6 +74,12 @@ export abstract class BaseEngine {
   // Detect the format of a backup file
   abstract detectBackupFormat(filePath: string): Promise<BackupFormat>
 
+  /**
+   * Throw if a backup of this format cannot be restored here. Called before a
+   * restore removes anything.
+   */
+  assertCompatibleBackup(_format: BackupFormat): void {}
+
   // Restore a backup to the database
   async prepareRestore(_container: ContainerConfig): Promise<void> {}
 

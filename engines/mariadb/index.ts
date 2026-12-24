@@ -32,6 +32,7 @@ import { getBinaryUrl } from './binary-urls'
 import { fetchAvailableVersions, getLatestVersion } from './hostdb-releases'
 import { SUPPORTED_MAJOR_VERSIONS, normalizeVersion } from './version-maps'
 import {
+  assertCompatibleFormat,
   detectBackupFormat as detectBackupFormatImpl,
   restoreBackup,
   parseConnectionString,
@@ -805,6 +806,10 @@ export class MariaDBEngine extends BaseEngine {
 
   async detectBackupFormat(filePath: string): Promise<BackupFormat> {
     return detectBackupFormatImpl(filePath)
+  }
+
+  assertCompatibleBackup(format: BackupFormat): void {
+    assertCompatibleFormat(format)
   }
 
   async restore(

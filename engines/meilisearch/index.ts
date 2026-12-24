@@ -17,12 +17,14 @@ import {
   loadCredentials,
 } from '../../core/credential-manager'
 import { processManager } from '../../core/process-manager'
+import { recoverInterruptedDataFolder } from '../../core/instance-swap'
 import { portManager } from '../../core/port-manager'
 import { meilisearchBinaryManager } from './binary-manager'
 import { getBinaryUrl } from './binary-urls'
 import { normalizeVersion, SUPPORTED_MAJOR_VERSIONS } from './version-maps'
 import { fetchAvailableVersions as fetchHostdbVersions } from './hostdb-releases'
 import {
+  assertCompatibleFormat,
   detectBackupFormat as detectBackupFormatImpl,
   restoreBackup,
 } from './restore'
@@ -376,6 +378,8 @@ export class MeilisearchEngine extends BaseEngine {
         connectionString: this.getConnectionString(container),
       }
     }
+
+    await recoverInterruptedDataFolder(name, ENGINE, 'pending-snapshot-import')
 
     // Use stored binary path if available (from container creation)
     let meilisearchServer: string | null = null
@@ -857,6 +861,10 @@ export class MeilisearchEngine extends BaseEngine {
     return detectBackupFormatImpl(filePath)
   }
 
+  assertCompatibleBackup(format: BackupFormat): void {
+    assertCompatibleFormat(format)
+  }
+
   /**
    * Restore a backup
    * IMPORTANT: Meilisearch must be stopped before restore
@@ -867,21 +875,16 @@ export class MeilisearchEngine extends BaseEngine {
     _options: { database?: string; flush?: boolean } = {},
   ): Promise<RestoreResult> {
     const { name } = container
-
-    // Check if container is running - Meilisearch must be stopped for snapshot restore
-    const statusResult = await this.status(container)
-    if (statusResult.running) {
-      throw new Error(
-        `Meilisearch container "${name}" must be stopped before restore. ` +
-          `Run: spindb stop ${name}`,
-      )
-    }
-
-    const dataDir = paths.getContainerDataPath(name, { engine: ENGINE })
-
     return restoreBackup(backupPath, {
       containerName: name,
-      dataDir,
+      port: container.port,
+      server: {
+        isRunning: () => processManager.isRunning(name, { engine: ENGINE }),
+        stop: () => this.stop(container),
+        start: async () => {
+          await this.start(container)
+        },
+      },
     })
   }
 

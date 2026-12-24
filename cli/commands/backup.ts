@@ -14,7 +14,7 @@ import {
 import { createSpinner } from '../ui/spinner'
 import { uiSuccess, uiError, uiWarning, formatBytes } from '../ui/theme'
 import { getMissingDependencies } from '../../core/dependency-manager'
-import { isFileBasedEngine, isRemoteContainer } from '../../types'
+import { Engine, isFileBasedEngine, isRemoteContainer } from '../../types'
 import {
   getBackupExtension,
   getBackupSpinnerLabel,
@@ -174,8 +174,12 @@ export const backupCommand = new Command('backup')
           process.exit(1)
         }
 
-        // File-based engines don't need running check
-        if (!isFileBasedEngine(engineName)) {
+        // File-based engines don't need running check. TigerBeetle's data file
+        // can only be copied while it is stopped, and its backup checks that.
+        if (
+          !isFileBasedEngine(engineName) &&
+          engineName !== Engine.TigerBeetle
+        ) {
           const running = await processManager.isRunning(containerName, {
             engine: engineName,
           })

@@ -2,18 +2,25 @@
  * Weaviate restore module
  * Supports snapshot-based restore using Weaviate's filesystem backup API.
  *
- * Restore flow:
- * 1. Copy backup directory into target container's BACKUP_FILESYSTEM_PATH/<id>/
- * 2. Start Weaviate (handled by caller)
- * 3. Trigger restore via POST /v1/backups/filesystem/<id>/restore
+ * Weaviate only restores through its API, into a server that does not have the
+ * classes yet, so the backup is loaded into a new data folder.
  */
 
-import { cp, copyFile, open, mkdir, readFile } from 'fs/promises'
+import { cp, open, readdir, readFile } from 'fs/promises'
 import { existsSync, statSync } from 'fs'
-import { join, basename } from 'path'
+import { join } from 'path'
 import { paths } from '../../config/paths'
+import {
+  getDefaultUsername,
+  loadCredentials,
+} from '../../core/credential-manager'
 import { logDebug } from '../../core/error-handler'
-import type { BackupFormat, RestoreResult } from '../../types'
+import {
+  replaceDataFolder,
+  type InstanceServer,
+} from '../../core/instance-swap'
+import { Engine, type BackupFormat, type RestoreResult } from '../../types'
+import { weaviateApiRequest } from './api-client'
 
 /**
  * Detect backup format from file or directory.
@@ -100,86 +107,166 @@ export async function detectBackupFormat(
 // Restore options for Weaviate
 export type RestoreOptions = {
   containerName: string
-  dataDir?: string
+  port: number
+  server: InstanceServer
+  /** Start so that the cluster state is saved right after the backup loads. */
+  startForLoad: () => Promise<void>
+}
+
+/** Throw if this file cannot be restored here. */
+export function assertCompatibleFormat(format: BackupFormat): void {
+  if (format.format === 'snapshot') return
+  throw new Error(
+    `Invalid backup format: ${format.description}. Use a Weaviate backup directory for restore.`,
+  )
+}
+
+/** The backup's ID, which its folder must be named after, and its nodes. */
+async function readBackupConfig(
+  backupPath: string,
+): Promise<{ id: string; nodes: string[] }> {
+  const configPath = join(backupPath, 'backup_config.json')
+  if (!existsSync(configPath)) {
+    throw new Error(
+      `"${backupPath}" is not a Weaviate backup: it has no backup_config.json. Use a folder made by "spindb backup".`,
+    )
+  }
+  const config = JSON.parse(await readFile(configPath, 'utf-8')) as {
+    id?: string
+    nodes?: Record<string, unknown>
+  }
+  // It becomes a folder name and part of a URL.
+  if (!config.id || !/^[a-z0-9_-]+$/.test(config.id)) {
+    throw new Error(`"${configPath}" has no valid backup ID.`)
+  }
+  return { id: config.id, nodes: Object.keys(config.nodes ?? {}) }
+}
+
+const RESTORE_TIMEOUT_MS = 30 * 60 * 1000
+
+/** Ask a running, empty server to load the backup, and wait until it has. */
+async function loadBackup(options: {
+  containerName: string
+  port: number
+  backup: { id: string; nodes: string[] }
+}): Promise<void> {
+  const { containerName, port, backup } = options
+  const credentials = await loadCredentials(
+    containerName,
+    Engine.Weaviate,
+    getDefaultUsername(Engine.Weaviate),
+  )
+  async function request(
+    method: string,
+    path: string,
+    body?: Record<string, unknown>,
+  ): Promise<unknown> {
+    const response = await weaviateApiRequest(
+      port,
+      method,
+      path,
+      body,
+      undefined,
+      credentials?.apiKey,
+    )
+    if (response.status !== 200) {
+      throw new Error(
+        `Weaviate refused the backup: ${JSON.stringify(response.data)}`,
+      )
+    }
+    return response.data
+  }
+
+  // A backup names the node it came from, which has another name here.
+  const { nodes } = (await request('GET', '/v1/nodes')) as {
+    nodes?: Array<{ name: string }>
+  }
+  const [source] = backup.nodes
+  const target = nodes?.[0]?.name
+  const restorePath = `/v1/backups/filesystem/${backup.id}/restore`
+  await request('POST', restorePath, {
+    ...(source && target && source !== target
+      ? { node_mapping: { [source]: target } }
+      : {}),
+  })
+
+  const deadline = Date.now() + RESTORE_TIMEOUT_MS
+  while (Date.now() < deadline) {
+    const { status, error } = (await request('GET', restorePath)) as {
+      status?: string
+      error?: string
+    }
+    if (status === 'SUCCESS') {
+      // The cluster state is only saved after a change, and it may have been
+      // saved just before the restored classes were added. Make one more.
+      const name = `SpindbRestoreCheck${Date.now()}`
+      const loadedAt = Date.now()
+      await request('POST', '/v1/schema', { class: name, vectorizer: 'none' })
+      await request('DELETE', `/v1/schema/${name}`)
+      await waitForSavedClusterState(containerName, loadedAt)
+      return
+    }
+    if (status === 'FAILED' || status === 'CANCELED') {
+      throw new Error(
+        `Weaviate could not load the backup: ${error ?? status.toLowerCase()}`,
+      )
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500))
+  }
+  throw new Error('Weaviate did not finish loading the backup in 30 minutes.')
 }
 
 /**
- * Restore from snapshot backup.
- *
- * Copies the backup directory into the target container's backups path.
- * The caller must then start Weaviate and trigger the restore via API.
+ * Wait until the restored classes are in a saved snapshot of the cluster state.
+ * Until then they are only log entries, and Weaviate loses those when it later
+ * starts on another port (see RAFT_ENABLE_ONE_NODE_RECOVERY in index.ts).
+ */
+async function waitForSavedClusterState(
+  containerName: string,
+  loadedAt: number,
+): Promise<void> {
+  const folder = join(
+    paths.getContainerDataPath(containerName, { engine: Engine.Weaviate }),
+    'raft',
+    'snapshots',
+  )
+  while (Date.now() - loadedAt < 30_000) {
+    // Named <term>-<index>-<milliseconds>, with .tmp while being written.
+    const saved = await readdir(folder).catch(() => [])
+    if (saved.some((name) => Number(name.split('-')[2]) > loadedAt)) return
+    await new Promise((resolve) => setTimeout(resolve, 250))
+  }
+  throw new Error('Weaviate did not save the restored classes in 30 seconds.')
+}
+
+/**
+ * Restore from a backup directory. It replaces everything in the instance, and
+ * a backup Weaviate rejects changes nothing.
  */
 export async function restoreBackup(
   backupPath: string,
   options: RestoreOptions,
 ): Promise<RestoreResult> {
-  const { containerName, dataDir } = options
-
-  if (!existsSync(backupPath)) {
-    throw new Error(`Backup not found: ${backupPath}`)
-  }
-
-  // Detect backup format
-  const format = await detectBackupFormat(backupPath)
-  logDebug(`Detected backup format: ${format.format}`)
-
-  if (format.format !== 'snapshot') {
-    throw new Error(
-      `Invalid backup format: ${format.format}. Use a Weaviate backup directory for restore.`,
-    )
-  }
-
-  const targetDir =
-    dataDir || paths.getContainerDataPath(containerName, { engine: 'weaviate' })
-  const backupsDir = join(targetDir, 'backups')
-
-  // Read the real backup ID from backup_config.json inside the backup directory.
-  // Weaviate validates that the directory name matches the internal backup ID.
-  let backupId = basename(backupPath)
-  const stats = statSync(backupPath)
-  if (stats.isDirectory()) {
-    const configPath = join(backupPath, 'backup_config.json')
-    if (existsSync(configPath)) {
-      try {
-        const configData = JSON.parse(await readFile(configPath, 'utf-8')) as {
-          id?: string
-        }
-        if (configData.id) {
-          backupId = configData.id
-          logDebug(`Read backup ID from config: ${backupId}`)
-        }
-      } catch (error) {
-        logDebug(`Failed to read backup_config.json: ${error}`)
-      }
-    }
-  }
-
-  const targetPath = join(backupsDir, backupId)
-
-  logDebug(`Restoring backup to: ${targetPath}`)
-
-  // Ensure backups directory exists
-  if (!existsSync(backupsDir)) {
-    await mkdir(backupsDir, { recursive: true })
-  }
-
-  if (stats.isDirectory()) {
-    // Copy entire backup directory
-    await cp(backupPath, targetPath, { recursive: true })
-  } else {
-    // Single file - create directory and copy file into it
-    if (!existsSync(targetPath)) {
-      await mkdir(targetPath, { recursive: true })
-    }
-    await copyFile(backupPath, join(targetPath, basename(backupPath)))
-  }
-
+  const { containerName, port, server, startForLoad } = options
+  assertCompatibleFormat(await detectBackupFormat(backupPath))
+  const backup = await readBackupConfig(backupPath)
+  const previousDataPath = await replaceDataFolder({
+    containerName,
+    engine: Engine.Weaviate,
+    ports: [port, port + 1],
+    server,
+    stage: ({ dataDir }) =>
+      cp(backupPath, join(dataDir, 'backups', backup.id), { recursive: true }),
+    load: async () => {
+      await startForLoad()
+      await loadBackup({ containerName, port, backup })
+    },
+  })
   return {
     format: 'snapshot',
-    stdout:
-      `Restored backup to ${targetPath}.\n` +
-      `After starting Weaviate, restore via: POST /v1/backups/filesystem/${backupId}/restore`,
+    stdout: 'Restored the backup.',
     code: 0,
+    ...(previousDataPath ? { previousDataPath } : {}),
   }
 }
 

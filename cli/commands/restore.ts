@@ -20,14 +20,21 @@ import { getMissingDependencies } from '../../core/dependency-manager'
 import { getDumpToolName } from '../../config/engines-registry'
 import { platformService } from '../../core/platform-service'
 import { TransactionManager } from '../../core/transaction-manager'
+import { assertDumpFitsDatabase } from '../../core/dump-target'
+import {
+  finishCopy,
+  putCopyBack,
+  saveCopyBeforeRestore,
+} from '../../core/restore-safety'
 import {
   Engine,
   isFileBasedEngine,
   isRemoteContainer,
   restoreCreatesDatabase,
+  WHOLE_INSTANCE_RESTORE_ENGINES,
   type RemoteDumpSourceInfo,
 } from '../../types'
-import { logDebug, describeThrown } from '../../core/error-handler'
+import { logDebug, describeThrown, SpinDBError } from '../../core/error-handler'
 import { registerTempDump, releaseTempDump } from '../../core/temp-dump-cleanup'
 import {
   classifyRestoreOutcome,
@@ -62,6 +69,10 @@ export const restoreCommand = new Command('restore')
   )
   .option('-f, --force', 'Overwrite existing database without confirmation')
   .option(
+    '--no-backup',
+    'Do not keep a copy of the database being replaced. A restore that fails then leaves no data.',
+  )
+  .option(
     '--into-existing',
     'Restore INTO an existing database without dropping/recreating it (non-destructive to the database object; replaces its contents). The database must already exist. Safe to run against a live database with open connections (e.g. behind a connection pooler).',
   )
@@ -82,6 +93,7 @@ export const restoreCommand = new Command('restore')
         database?: string
         fromUrl?: string
         force?: boolean
+        backup: boolean // Commander inverts --no-backup to backup: false
         intoExisting?: boolean
         preSql?: string
         withPrivileges?: boolean
@@ -97,6 +109,9 @@ export const restoreCommand = new Command('restore')
       // reported in --json.
       let preSqlApplied = false
       let outcome: RestoreOutcome | undefined
+      // Where the replaced data is kept, and what a failed restore did with it.
+      let previousDataPath: string | undefined
+      let previousDataRestored: boolean | undefined
 
       try {
         let containerName = name
@@ -233,39 +248,23 @@ export const restoreCommand = new Command('restore')
         // - libSQL files replace the whole instance, running or stopped (a SQL
         //   dump needs it running, checked after format detection)
         // - Redis/Valkey RDB restore requires container to be STOPPED (text format needs running)
-        // - Qdrant snapshot restore requires container to be STOPPED
+        // - Qdrant, Meilisearch, Weaviate and TigerBeetle backups replace the whole
+        //   instance, running or stopped
         // - All other engines require container to be running
         // We defer the running check until after format detection for Redis/Valkey
         const isRedisLike = engineName === 'redis' || engineName === 'valkey'
-        const isQdrant = engineName === 'qdrant'
+        const isWholeInstance = WHOLE_INSTANCE_RESTORE_ENGINES.has(engineName)
         const isLibsql = engineName === 'libsql'
         let isRdbRestore = false
         // The restore replaces everything the container holds, so there is no
         // database to drop or create first.
-        let replacesInstance = false
-        let previousDataPath: string | undefined
+        let replacesInstance = isWholeInstance
 
-        if (isQdrant) {
-          // Qdrant snapshot restore requires the container to be stopped
-          const running = await processManager.isRunning(containerName, {
-            engine: engineName,
-          })
-          if (running) {
-            const errorMsg =
-              `Container "${containerName}" must be stopped for Qdrant snapshot restore.\n` +
-              `Run: spindb stop ${containerName}\n\n` +
-              `Note: Restoring a Qdrant snapshot will replace all existing collections.`
-            if (options.json) {
-              console.log(JSON.stringify({ error: errorMsg }))
-            } else {
-              console.error(uiError(errorMsg))
-            }
-            process.exit(1)
-          }
-        } else if (
+        if (
           !isFileBasedEngine(engineName) &&
           !isRedisLike &&
-          !isLibsql
+          !isLibsql &&
+          !isWholeInstance
         ) {
           const running = await processManager.isRunning(containerName, {
             engine: engineName,
@@ -657,7 +656,7 @@ export const restoreCommand = new Command('restore')
           // The file IS the database, so use the container name
           if (isFileBasedEngine(engineName)) {
             databaseName = containerName
-          } else if (isLibsql) {
+          } else if (isLibsql || isWholeInstance) {
             databaseName = config.database
           } else {
             databaseName = await promptDatabaseName(containerName, engineName)
@@ -679,6 +678,19 @@ export const restoreCommand = new Command('restore')
 
         const format = await engine.detectBackupFormat(backupPath)
         detectSpinner.succeed(`Detected: ${format.description}`)
+
+        // Everything that can be refused is refused here, before the restore
+        // removes anything.
+        engine.assertCompatibleBackup(format)
+        // --into-existing never drops, and a remote dump was just made for this
+        // database.
+        if (!options.intoExisting && !options.fromUrl) {
+          await assertDumpFitsDatabase(backupPath, {
+            database: databaseName,
+            engine: engineName,
+            format: format.format,
+          })
+        }
 
         // For Redis/Valkey, check running state based on format
         // - Text format (.redis/.valkey) requires container to be RUNNING
@@ -739,13 +751,15 @@ export const restoreCommand = new Command('restore')
           existsSync(
             join(
               paths.getContainerDataPath(containerName, { engine: engineName }),
-              isRdbRestore ? 'dump.rdb' : 'data.db',
+              isWholeInstance ? '' : isRdbRestore ? 'dump.rdb' : 'data.db',
             ),
           )
         const overwriteWarning =
           replacesSavedData && isRdbRestore
             ? `"${containerName}" already holds data, and an RDB snapshot replaces every database in it (0-15).`
-            : `Database "${databaseName}" already exists.`
+            : isWholeInstance
+              ? `A ${engineName} backup replaces everything in "${containerName}".`
+              : `Database "${databaseName}" already exists.`
 
         // --into-existing requires the database to already exist - it never
         // creates one (that is the destructive path's job) and it never drops
@@ -797,6 +811,28 @@ export const restoreCommand = new Command('restore')
             }
           }
 
+          if (!replacesInstance && options.backup) {
+            const copySpinner = createSpinner(
+              `Saving a copy of "${databaseName}"...`,
+            )
+            copySpinner.start()
+            try {
+              previousDataPath = await saveCopyBeforeRestore({
+                engine,
+                config,
+                database: databaseName,
+              })
+              copySpinner.succeed(
+                previousDataPath
+                  ? `Saved a copy to ${previousDataPath}`
+                  : 'No data to save a copy of',
+              )
+            } catch (error) {
+              copySpinner.fail('Could not save a copy')
+              throw error
+            }
+          }
+
           // A whole-instance restore swaps the data files in one step, so there is
           // nothing to clear first and the swap already replaces everything.
           if (!replacesInstance) {
@@ -843,6 +879,16 @@ export const restoreCommand = new Command('restore')
               process.exit(1)
             }
           }
+        }
+
+        // SQLite and DuckDB are tracked by file, so they never reach the block
+        // above: the restore writes to the file itself.
+        if (isFileBasedEngine(engineName) && options.backup) {
+          previousDataPath = await saveCopyBeforeRestore({
+            engine,
+            config,
+            database: databaseName,
+          })
         }
 
         // Use TransactionManager to ensure database is cleaned up on restore failure
@@ -989,7 +1035,7 @@ export const restoreCommand = new Command('restore')
           // on a literal FATAL in stderr, so a pg_restore that could not create
           // a single table (missing extension -> failed defaults -> skipped
           // COPY) reported success and exited 0.
-          previousDataPath = result.previousDataPath
+          previousDataPath = result.previousDataPath ?? previousDataPath
           outcome = classifyRestoreOutcome(result)
 
           if (outcome.failed) {
@@ -1027,11 +1073,33 @@ export const restoreCommand = new Command('restore')
 
           // Restore succeeded - commit transaction (clear rollback actions)
           tx.commit()
+
+          // Only a complete restore retires the copies before this one.
+          if (
+            previousDataPath &&
+            !replacesInstance &&
+            !outcome.hadObjectErrors
+          ) {
+            previousDataPath = await finishCopy(previousDataPath)
+          }
         } catch (restoreErr) {
           // Restore failed - execute rollbacks to clean up created database
           if (databaseCreated) {
-            console.log(chalk.yellow('\n  Cleaning up after failed restore...'))
+            if (!options.json) {
+              console.log(
+                chalk.yellow('\n  Cleaning up after failed restore...'),
+              )
+            }
             await tx.rollback()
+          }
+          if (previousDataPath && !replacesInstance) {
+            previousDataRestored = await putCopyBack(
+              { engine, config, database: databaseName },
+              previousDataPath,
+            )
+            if (previousDataRestored && !isFileBasedEngine(engineName)) {
+              await containerManager.addDatabase(containerName, databaseName)
+            }
           }
           throw restoreErr
         }
@@ -1075,12 +1143,10 @@ export const restoreCommand = new Command('restore')
             )
           }
           if (previousDataPath) {
-            for (const line of previousDataLines(
-              containerName,
-              previousDataPath,
-            )) {
-              console.log(chalk.gray(`  ${line}`))
-            }
+            const lines = replacesInstance
+              ? previousDataLines(containerName, previousDataPath)
+              : [`Previous data kept at: ${previousDataPath}`]
+            for (const line of lines) console.log(chalk.gray(`  ${line}`))
           }
           console.log()
           console.log(chalk.gray('  Connection string:'))
@@ -1145,10 +1211,34 @@ export const restoreCommand = new Command('restore')
               ...(outcome?.hadObjectErrors
                 ? restoreDiagnosticsJson(outcome)
                 : {}),
+              ...(previousDataPath ? { previousDataPath } : {}),
+              ...(previousDataRestored === undefined
+                ? {}
+                : { previousDataRestored }),
+              ...(error instanceof SpinDBError && error.suggestion
+                ? { suggestion: error.suggestion }
+                : {}),
             }),
           )
         } else {
           console.error(uiError(thrown.message))
+          if (error instanceof SpinDBError && error.suggestion) {
+            console.error(chalk.yellow(`  ${error.suggestion}`))
+          }
+          if (previousDataPath) {
+            if (previousDataRestored !== undefined) {
+              console.error(
+                previousDataRestored
+                  ? chalk.green('  Your previous data was put back.')
+                  : chalk.yellow(
+                      '  Your previous data could not be put back completely.',
+                    ),
+              )
+            }
+            console.error(
+              chalk.gray(`  A copy of it is at: ${previousDataPath}`),
+            )
+          }
         }
         process.exit(1)
       } finally {

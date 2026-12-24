@@ -28,6 +28,7 @@ import { platformService, isWindows } from '../../core/platform-service'
 import { configManager } from '../../core/config-manager'
 import { logDebug, logWarning } from '../../core/error-handler'
 import { processManager } from '../../core/process-manager'
+import { recoverInterruptedDataFolder } from '../../core/instance-swap'
 import { portManager } from '../../core/port-manager'
 import { spawnAsync } from '../../core/spawn-utils'
 import { tigerbeetleBinaryManager } from './binary-manager'
@@ -39,6 +40,7 @@ import {
 } from './version-maps'
 import { fetchAvailableVersions as fetchHostdbVersions } from './hostdb-releases'
 import {
+  assertCompatibleFormat,
   detectBackupFormat as detectBackupFormatImpl,
   restoreBackup,
 } from './restore'
@@ -316,6 +318,8 @@ export class TigerBeetleEngine extends BaseEngine {
         connectionString: this.getConnectionString(container),
       }
     }
+
+    await recoverInterruptedDataFolder(name, ENGINE)
 
     // Get TigerBeetle binary path
     let tigerbeetleBinary: string | null = null
@@ -722,6 +726,10 @@ export class TigerBeetleEngine extends BaseEngine {
     return detectBackupFormatImpl(filePath)
   }
 
+  assertCompatibleBackup(format: BackupFormat): void {
+    assertCompatibleFormat(format)
+  }
+
   /**
    * Restore a backup.
    * TigerBeetle must be stopped before restore.
@@ -732,21 +740,16 @@ export class TigerBeetleEngine extends BaseEngine {
     _options: { database?: string; flush?: boolean } = {},
   ): Promise<RestoreResult> {
     const { name } = container
-
-    // Check if container is running
-    const statusResult = await this.status(container)
-    if (statusResult.running) {
-      throw new Error(
-        `TigerBeetle container "${name}" must be stopped before restore. ` +
-          `Run: spindb stop ${name}`,
-      )
-    }
-
-    const dataDir = paths.getContainerDataPath(name, { engine: ENGINE })
-
     return restoreBackup(backupPath, {
       containerName: name,
-      dataDir,
+      port: container.port,
+      server: {
+        isRunning: () => processManager.isRunning(name, { engine: ENGINE }),
+        stop: () => this.stop(container),
+        start: async () => {
+          await this.start(container)
+        },
+      },
     })
   }
 

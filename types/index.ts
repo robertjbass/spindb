@@ -163,6 +163,17 @@ export function restoreCreatesDatabase(engine: Engine): boolean {
 }
 
 /**
+ * Engines whose backup holds the whole instance. A restore replaces all of it,
+ * running or stopped, so there is no database to drop or create first.
+ */
+export const WHOLE_INSTANCE_RESTORE_ENGINES = new Set<Engine>([
+  Engine.Qdrant,
+  Engine.Meilisearch,
+  Engine.Weaviate,
+  Engine.TigerBeetle,
+])
+
+/**
  * Type helper for exhaustive switch statements
  * Use in the default case to ensure all enum values are handled
  *

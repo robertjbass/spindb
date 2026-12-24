@@ -3,12 +3,16 @@
  * Supports snapshot-based restore using Meilisearch's snapshot files
  */
 
-import { copyFile, open, mkdir, rm, writeFile } from 'fs/promises'
+import { copyFile, open, rm, writeFile } from 'fs/promises'
 import { existsSync, statSync } from 'fs'
-import { join, basename } from 'path'
+import { join } from 'path'
 import { paths } from '../../config/paths'
 import { logDebug } from '../../core/error-handler'
-import type { BackupFormat, RestoreResult } from '../../types'
+import {
+  replaceDataFolder,
+  type InstanceServer,
+} from '../../core/instance-swap'
+import { Engine, type BackupFormat, type RestoreResult } from '../../types'
 
 /**
  * Detect backup format from file
@@ -74,96 +78,56 @@ export async function detectBackupFormat(
 // Restore options for Meilisearch
 export type RestoreOptions = {
   containerName: string
-  dataDir?: string
+  port: number
+  server: InstanceServer
+}
+
+/** Throw if this file cannot be restored here. */
+export function assertCompatibleFormat(format: BackupFormat): void {
+  if (format.format === 'snapshot') return
+  throw new Error(
+    `Invalid backup format: ${format.description}. Use a .snapshot file for restore.`,
+  )
 }
 
 /**
- * Restore from snapshot backup
- *
- * IMPORTANT: Meilisearch should be stopped before snapshot restore.
- * The snapshot file is copied to the snapshots directory, and a marker file
- * is created so that the next start() call will use --import-snapshot flag.
- */
-async function restoreSnapshotBackup(
-  backupPath: string,
-  containerName: string,
-  dataDir?: string,
-): Promise<RestoreResult> {
-  const targetDir =
-    dataDir ||
-    paths.getContainerDataPath(containerName, { engine: 'meilisearch' })
-  // Snapshots directory must be sibling of data, not inside it
-  // IMPORTANT: Meilisearch fails if --snapshot-dir is inside --db-path
-  const containerDir = paths.getContainerPath(containerName, {
-    engine: 'meilisearch',
-  })
-  const snapshotsDir = join(containerDir, 'snapshots')
-  const snapshotName = basename(backupPath)
-  const targetPath = join(snapshotsDir, snapshotName)
-
-  logDebug(`Restoring snapshot to: ${targetPath}`)
-
-  // Ensure snapshots directory exists
-  if (!existsSync(snapshotsDir)) {
-    await mkdir(snapshotsDir, { recursive: true })
-  }
-
-  // Copy backup to snapshots directory FIRST to ensure it succeeds
-  // before removing any existing data (prevents data loss if copy fails)
-  await copyFile(backupPath, targetPath)
-
-  // Remove existing indexes after successful copy for clean restore
-  const indexesDir = join(targetDir, 'indexes')
-  if (existsSync(indexesDir)) {
-    logDebug('Removing existing indexes for clean restore')
-    await rm(indexesDir, { recursive: true, force: true })
-  }
-
-  // Also remove tasks database
-  const tasksDir = join(targetDir, 'tasks')
-  if (existsSync(tasksDir)) {
-    logDebug('Removing existing tasks for clean restore')
-    await rm(tasksDir, { recursive: true, force: true })
-  }
-
-  // Write marker file so start() knows to use --import-snapshot
-  // The marker contains the path to the snapshot to import
-  const markerPath = join(containerDir, 'pending-snapshot-import')
-  await writeFile(markerPath, targetPath, 'utf-8')
-  logDebug(`Created pending import marker: ${markerPath}`)
-
-  return {
-    format: 'snapshot',
-    stdout: `Restored snapshot to ${targetPath}. Next start will auto-import the snapshot.`,
-    code: 0,
-  }
-}
-
-/**
- * Restore from backup
- * Supports snapshot format only
+ * Restore from a snapshot. It replaces everything in the instance. The server
+ * loads it before this returns, so a snapshot it rejects changes nothing.
  */
 export async function restoreBackup(
   backupPath: string,
   options: RestoreOptions,
 ): Promise<RestoreResult> {
-  const { containerName, dataDir } = options
+  const { containerName, port, server } = options
+  assertCompatibleFormat(await detectBackupFormat(backupPath))
 
-  if (!existsSync(backupPath)) {
-    throw new Error(`Backup file not found: ${backupPath}`)
+  const containerDir = paths.getContainerPath(containerName, {
+    engine: Engine.Meilisearch,
+  })
+  // start() reads the snapshot's path from this file.
+  const marker = join(containerDir, 'pending-snapshot-import')
+  const previousDataPath = await replaceDataFolder({
+    containerName,
+    engine: Engine.Meilisearch,
+    ports: [port],
+    server,
+    stage: ({ workDir }) =>
+      copyFile(backupPath, join(workDir, 'restore.snapshot')),
+    load: async ({ workDir }) => {
+      try {
+        await writeFile(marker, join(workDir, 'restore.snapshot'), 'utf-8')
+        await server.start()
+      } finally {
+        await rm(marker, { force: true })
+      }
+    },
+  })
+  return {
+    format: 'snapshot',
+    stdout: 'Restored the snapshot.',
+    code: 0,
+    ...(previousDataPath ? { previousDataPath } : {}),
   }
-
-  // Detect backup format
-  const format = await detectBackupFormat(backupPath)
-  logDebug(`Detected backup format: ${format.format}`)
-
-  if (format.format === 'snapshot') {
-    return restoreSnapshotBackup(backupPath, containerName, dataDir)
-  }
-
-  throw new Error(
-    `Invalid backup format: ${format.format}. Use .snapshot file for restore.`,
-  )
 }
 
 /**

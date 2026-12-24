@@ -136,15 +136,14 @@ export async function createBackup(
         ?.map((row) => row.doc)
         .filter((doc): doc is unknown => doc !== undefined) || []
 
-    // Filter out design documents for cleaner backup (they start with _design/)
-    const userDocs = docs.filter((doc) => {
-      const d = doc as { _id?: string }
-      return d._id && !d._id.startsWith('_design/')
-    })
+    // Design documents hold the views. They go last, so that on a restore their
+    // validation rules do not run on the documents before them.
+    const isDesign = (doc: unknown) =>
+      String((doc as { _id?: string })._id).startsWith('_design/')
 
     backup.databases.push({
       name: dbName,
-      docs: userDocs,
+      docs: [...docs.filter((doc) => !isDesign(doc)), ...docs.filter(isDesign)],
     })
   }
 

@@ -16,6 +16,7 @@ import assert from 'node:assert/strict'
 import { containerManager } from '../../core/container-manager'
 import { postgresqlEngine } from '../../engines/postgresql'
 import { performRestore } from '../../core/backup-restore'
+import { classifyRestoreOutcome } from '../../core/restore-outcome'
 import { Engine, type ContainerConfig, type RestoreResult } from '../../types'
 
 const CONFIG: ContainerConfig = {
@@ -113,5 +114,23 @@ describe('performRestore verdict', () => {
 
     assert.equal(result.success, true, 'a clean restore succeeds')
     assert.equal(result.warnings, undefined, 'and says nothing went wrong')
+  })
+})
+
+describe('classifyRestoreOutcome', () => {
+  it('fails when pg_restore gave up, not when it skipped objects', () => {
+    const error = 'pg_restore: error: could not read from input file'
+    const result = { format: 'custom', stdout: '', code: 1 }
+    assert.equal(
+      classifyRestoreOutcome({ ...result, stderr: error }).failed,
+      true,
+    )
+    assert.equal(
+      classifyRestoreOutcome({
+        ...result,
+        stderr: `${error}\npg_restore: warning: errors ignored on restore: 1`,
+      }).failed,
+      false,
+    )
   })
 })

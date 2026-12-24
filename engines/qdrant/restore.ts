@@ -3,12 +3,16 @@
  * Supports snapshot-based restore using Qdrant's snapshot files
  */
 
-import { copyFile, open, mkdir, rm, writeFile } from 'fs/promises'
+import { copyFile, open, rm, writeFile } from 'fs/promises'
 import { existsSync, statSync } from 'fs'
-import { join, basename } from 'path'
+import { join } from 'path'
 import { paths } from '../../config/paths'
 import { logDebug } from '../../core/error-handler'
-import type { BackupFormat, RestoreResult } from '../../types'
+import {
+  replaceDataFolder,
+  type InstanceServer,
+} from '../../core/instance-swap'
+import { Engine, type BackupFormat, type RestoreResult } from '../../types'
 
 /**
  * Detect backup format from file
@@ -73,83 +77,56 @@ export async function detectBackupFormat(
 // Restore options for Qdrant
 export type RestoreOptions = {
   containerName: string
-  dataDir?: string
+  port: number
+  server: InstanceServer
+}
+
+/** Throw if this file cannot be restored here. */
+export function assertCompatibleFormat(format: BackupFormat): void {
+  if (format.format === 'snapshot') return
+  throw new Error(
+    `Invalid backup format: ${format.description}. Use a .snapshot file for restore.`,
+  )
 }
 
 /**
- * Restore from snapshot backup
- *
- * IMPORTANT: Qdrant should be stopped before snapshot restore.
- * The snapshot file is copied to the snapshots directory, then Qdrant should be restarted.
- * On startup, Qdrant will automatically restore from the snapshot.
- */
-async function restoreSnapshotBackup(
-  backupPath: string,
-  containerName: string,
-  dataDir?: string,
-): Promise<RestoreResult> {
-  const containerDir = paths.getContainerPath(containerName, {
-    engine: 'qdrant',
-  })
-  const targetDir =
-    dataDir || paths.getContainerDataPath(containerName, { engine: 'qdrant' })
-  const snapshotsDir = join(targetDir, 'snapshots')
-  const snapshotName = basename(backupPath)
-  const targetPath = join(snapshotsDir, snapshotName)
-  const pendingSnapshotMarker = join(containerDir, 'pending-storage-snapshot')
-
-  logDebug(`Restoring snapshot to: ${targetPath}`)
-
-  // Ensure snapshots directory exists
-  if (!existsSync(snapshotsDir)) {
-    await mkdir(snapshotsDir, { recursive: true })
-  }
-
-  // Copy backup to snapshots directory FIRST to ensure it succeeds
-  // before removing any existing data (prevents data loss if copy fails)
-  await copyFile(backupPath, targetPath)
-
-  // Remove existing collections after successful copy for clean restore
-  const collectionsDir = join(targetDir, 'collections')
-  if (existsSync(collectionsDir)) {
-    logDebug('Removing existing collections for clean restore')
-    await rm(collectionsDir, { recursive: true, force: true })
-  }
-
-  await writeFile(pendingSnapshotMarker, targetPath, 'utf-8')
-
-  return {
-    format: 'snapshot',
-    stdout: `Restored snapshot to ${targetPath}. Next start will load the storage snapshot automatically.`,
-    code: 0,
-  }
-}
-
-/**
- * Restore from backup
- * Supports snapshot format only
+ * Restore from a snapshot. It replaces everything in the instance. The server
+ * loads it before this returns, so a snapshot it rejects changes nothing.
  */
 export async function restoreBackup(
   backupPath: string,
   options: RestoreOptions,
 ): Promise<RestoreResult> {
-  const { containerName, dataDir } = options
+  const { containerName, port, server } = options
+  assertCompatibleFormat(await detectBackupFormat(backupPath))
 
-  if (!existsSync(backupPath)) {
-    throw new Error(`Backup file not found: ${backupPath}`)
+  const containerDir = paths.getContainerPath(containerName, {
+    engine: Engine.Qdrant,
+  })
+  // start() reads the snapshot's path from this file.
+  const marker = join(containerDir, 'pending-storage-snapshot')
+  const previousDataPath = await replaceDataFolder({
+    containerName,
+    engine: Engine.Qdrant,
+    ports: [port, port + 1],
+    server,
+    stage: ({ workDir }) =>
+      copyFile(backupPath, join(workDir, 'restore.snapshot')),
+    load: async ({ workDir }) => {
+      try {
+        await writeFile(marker, join(workDir, 'restore.snapshot'), 'utf-8')
+        await server.start()
+      } finally {
+        await rm(marker, { force: true })
+      }
+    },
+  })
+  return {
+    format: 'snapshot',
+    stdout: 'Restored the snapshot.',
+    code: 0,
+    ...(previousDataPath ? { previousDataPath } : {}),
   }
-
-  // Detect backup format
-  const format = await detectBackupFormat(backupPath)
-  logDebug(`Detected backup format: ${format.format}`)
-
-  if (format.format === 'snapshot') {
-    return restoreSnapshotBackup(backupPath, containerName, dataDir)
-  }
-
-  throw new Error(
-    `Invalid backup format: ${format.format}. Use .snapshot file for restore.`,
-  )
 }
 
 /**
