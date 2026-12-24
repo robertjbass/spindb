@@ -46,9 +46,7 @@ export async function recoverInterruptedSwap(options: {
       )
       if (existsSync(live)) {
         // Its server can have finished on its own and taken new writes.
-        const aside = `${live}.interrupted-restore`
-        await rm(aside, { recursive: true, force: true })
-        await rename(live, aside)
+        await rename(live, `${live}.interrupted-restore-${Date.now()}`)
       }
       await rename(kept, live)
     }

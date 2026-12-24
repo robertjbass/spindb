@@ -566,7 +566,8 @@ Qdrant, Meilisearch, Weaviate and TigerBeetle backups replace the whole
 container, running or stopped. The old data stays beside the new as
 `data.before-restore` (Qdrant: `storage.before-restore`). If SpinDB is killed
 during such a restore, the next start goes back to the old data and sets the new
-data aside as `data.interrupted-restore`.
+data aside as `data.interrupted-restore-<time>`. Delete that
+folder once you do not need it.
 
 The usual fix for a partial restore is to create the missing pieces first:
 

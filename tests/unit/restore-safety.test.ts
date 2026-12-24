@@ -126,7 +126,11 @@ describe('swapInstanceData', () => {
     await writeFile(loading, '999999999')
     await recoverInterruptedSwap(swapPaths)
     assert.equal(await read('live'), 'live')
-    assert.equal(await read('live.interrupted-restore'), 'work/staged')
+    const aside = (await readdir(folder)).find((name) =>
+      name.startsWith('live.interrupted-restore-'),
+    )
+    assert.ok(aside)
+    assert.equal(await read(aside), 'work/staged')
     assert.equal(existsSync(loading), false)
   })
 })

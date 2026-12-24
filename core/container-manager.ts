@@ -641,8 +641,10 @@ export class ContainerManager {
       for (const kept of [
         join(targetPath, 'before-restore'),
         `${targetData}.before-restore`,
-        `${targetData}.interrupted-restore`,
         `${targetData}.restoring`,
+        ...(await readdir(targetPath))
+          .filter((name) => name.includes('.interrupted-restore-'))
+          .map((name) => join(targetPath, name)),
       ]) {
         await rm(kept, { recursive: true, force: true })
       }
