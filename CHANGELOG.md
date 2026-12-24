@@ -8,9 +8,9 @@
 
 ### Fixed
 
-- **Restoring a ClickHouse backup could store rows twice, without an error.** It happened with a materialized view that has a space in its name and writes `TO` another table. **If you have such a view, take a new backup, and check that table if you restored one made with 0.84.0 to 0.84.4.**
+- **Restoring a ClickHouse backup could store rows twice, without an error.** It happened with a materialized view that has a space in its name and writes `TO` another table. **If you have such a view, take a new backup, and check that table if you restored one made with 0.84.0 to 0.84.3.**
 - **A ClickHouse backup could not be restored after a view was replaced** while a materialized view read from it. Views are now written after the ones they read. Take a new backup.
-- **`spindb restore --into-existing` on ClickHouse removed tables that are not in the backup.** Tables and views added after the backup are now kept, as documented, and a materialized view among them does not copy the restored rows again.
+- **`spindb restore --into-existing` on ClickHouse deleted tables that are not in the backup.** In 0.84.3 and older, a table you added after taking the backup was lost. Tables and views added later are now kept, as documented, and a materialized view among them does not copy the restored rows again.
 - `spindb restore --into-existing` on ClickHouse failed or stored rows twice if the backup held a view with a space in its name, or a dictionary.
 - `spindb backup` for SQLite and DuckDB works without `-n`. The default name held the full path of the file, so the backup failed.
 - Restoring a SQL dump over a libSQL database is refused at once, with what to do instead. It used to save a copy, fail, and say that data may be missing, although nothing had changed.
