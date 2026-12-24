@@ -39,7 +39,12 @@ const SET_DATABASE = new RegExp(
   `^SET\\s+(?:SESSION\\s+)?DATABASE\\s*(?:=|TO)\\s*(?:'([^']+)'|${NAME})`,
   'i',
 )
-const PSQL_CONNECT = /^\s*\\c(?:onnect)?\s+(?:-\S+\s+)*(?:"([^"]+)"|(\S+))/
+const PSQL_CONNECT = /^\\c(?:onnect)?\s+(?:-\S+\s+)*(?:"([^"]+)"|(\S+))/
+
+// psql commands that send the statement typed so far, as `;` does.
+const PSQL_SEND =
+  /^\\(?:;|(?:g|gx|gset|gexec|gdesc|crosstabview|watch)(?![A-Za-z_]))/
+const PSQL_RESET = /^\\r(?:eset)?(?=\s|\\|$)/
 
 // Everything between the verb and the object a statement changes.
 const CHANGES =
@@ -72,8 +77,8 @@ const STATEMENT_PATTERNS: Record<Dialect, RegExp[]> = {
 // and comments. MySQL runs the inside of `/*! */` (MariaDB also `/*M! */`), so
 // those are not listed.
 const OPENERS: Record<Dialect, string> = {
-  postgresql: `[eE]?'|"|\\$(?:[A-Za-z_]\\w*)?\\$|--|/\\*`,
-  cockroachdb: `[eE]?'|"|\\$(?:[A-Za-z_]\\w*)?\\$|--|/\\*`,
+  postgresql: `\\\\|[eE]?'|"|\\$(?:[A-Za-z_]\\w*)?\\$|--|/\\*`,
+  cockroachdb: `\\\\|[eE]?'|"|\\$(?:[A-Za-z_]\\w*)?\\$|--|/\\*`,
   mysql: `'|"|\`|--(?=\\s|$)|#|/\\*(?!M?!)`,
   clickhouse: `'|"|\`|--|/\\*`,
 }
@@ -176,28 +181,15 @@ export async function scanDump(
       inCopyRows = line !== '\\.'
       continue
     }
-    if (!hidden) {
-      if (isPostgres && line.trimStart().startsWith('\\')) {
-        const name = firstGroup(PSQL_CONNECT.exec(line))?.replace(
-          /^dbname='(.*)'$/,
-          '$1',
-        )
-        // `\connect -` keeps the current database.
-        if (name && name !== '-' && name !== options.database) {
-          return { otherDatabase: name, isComplete: true }
-        }
+    if (!hidden && dialect === 'mysql') {
+      // mariadb-dump's first line. It is not SQL and has no delimiter.
+      if (/^\/\*M!999999\\-.*\*\/\s*;?\s*$/.test(line)) continue
+      const changed = /^\s*DELIMITER\s+(\S+)\s*$/i.exec(line)
+      if (changed) {
+        delimiter = changed[1]
+        tokens = tokenPattern(dialect, delimiter)
+        head = ''
         continue
-      }
-      if (dialect === 'mysql') {
-        // mariadb-dump's first line. It is not SQL and has no delimiter.
-        if (/^\/\*M!999999\\-.*\*\/\s*;?\s*$/.test(line)) continue
-        const changed = /^\s*DELIMITER\s+(\S+)\s*$/i.exec(line)
-        if (changed) {
-          delimiter = changed[1]
-          tokens = tokenPattern(dialect, delimiter)
-          head = ''
-          continue
-        }
       }
     }
 
@@ -219,7 +211,26 @@ export async function scanDump(
       }
       if (!token || token[0] === '--' || token[0] === '#') break
       at = tokens.lastIndex
-      if (token[0] === delimiter) {
+      // Outside a string, a backslash starts a psql command.
+      const command = token[0] === '\\' ? line.slice(token.index) : null
+      if (command) {
+        const name = firstGroup(PSQL_CONNECT.exec(command))?.replace(
+          /^dbname='(.*)'$/,
+          '$1',
+        )
+        // `\connect -` keeps the current database.
+        if (name && name !== '-' && name !== options.database) {
+          return { otherDatabase: name, isComplete: true }
+        }
+        // `\r` throws the statement away, but not inside a skipped `\if`, so
+        // look at it first.
+        if (PSQL_RESET.test(command)) {
+          const other = otherIn(head)
+          if (other) return { otherDatabase: other, isComplete: true }
+          head = ''
+        }
+      }
+      if (token[0] === delimiter || (command && PSQL_SEND.test(command))) {
         const other = otherIn(head)
         if (other) return { otherDatabase: other, isComplete: true }
         if (isPostgres && /^\s*COPY\s[^]*\sFROM\s+stdin/i.test(head)) {
@@ -227,6 +238,12 @@ export async function scanDump(
         }
         head = ''
         if (inCopyRows) break
+        if (!command) continue
+      }
+      if (command) {
+        // The rest of the line belongs to the command, except after `\;`.
+        if (!command.startsWith('\\;')) break
+        at++
         continue
       }
       hidden = hiddenAfter(token[0], isPostgres)

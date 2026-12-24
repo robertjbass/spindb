@@ -4,7 +4,11 @@ import {
   parseCsvRows,
   withoutDatabaseName as cockroachStatement,
 } from '../../engines/cockroachdb/backup'
-import { withoutDatabaseName as clickhouseStatement } from '../../engines/clickhouse/backup'
+import {
+  orderByDependency,
+  referencedNames,
+  withoutDatabaseName as clickhouseStatement,
+} from '../../engines/clickhouse/backup'
 
 describe('CockroachDB and ClickHouse SQL export', () => {
   it('reads CSV values that hold line breaks, commas and quotes', () => {
@@ -29,6 +33,60 @@ describe('CockroachDB and ClickHouse SQL export', () => {
         'shop',
       ),
       "CREATE VIEW v AS SELECT 'it\\'s shop.n', a.shop FROM `n`, workshop.w",
+    )
+  })
+
+  it('finds what a ClickHouse view reads in its own database', () => {
+    assert.deepEqual(
+      [
+        ...referencedNames(
+          "CREATE MATERIALIZED VIEW shop.v TO shop.`my t` AS SELECT o.x AS events, 'orders' FROM shop.orders AS o INNER JOIN archive.items ON 1 WHERE dictGet('shop.d', 'p', x)",
+          'shop',
+        ),
+      ],
+      ['v', 'my t', 'orders', 'd'],
+    )
+  })
+
+  it('writes a ClickHouse view after the ones it reads', () => {
+    const order = (...definitions: Array<[string, string]>) =>
+      orderByDependency(
+        definitions.map(([name, create_table_query]) => ({
+          name,
+          create_table_query,
+        })),
+        'shop',
+      ).map(({ name }) => name)
+
+    assert.deepEqual(
+      order(
+        ['c', 'CREATE VIEW shop.c AS SELECT x FROM shop.`my b`'],
+        ['my b', 'CREATE VIEW shop.`my b` AS SELECT x FROM shop.a'],
+        ['other', 'CREATE VIEW shop.other AS SELECT 1'],
+        ['a', 'CREATE VIEW shop.a AS SELECT x FROM shop.t'],
+      ),
+      ['a', 'my b', 'c', 'other'],
+    )
+    assert.deepEqual(
+      order(
+        [
+          'v',
+          "CREATE VIEW shop.v AS SELECT dictGet('shop.d', 'p', x) FROM shop.t",
+        ],
+        ['d', 'CREATE DICTIONARY shop.d (`x` UInt64) PRIMARY KEY x'],
+      ),
+      ['d', 'v'],
+    )
+    // A column or a text with the name of a view is not that view.
+    assert.deepEqual(
+      order(
+        [
+          'a',
+          "CREATE VIEW shop.a AS SELECT x AS b, 'shop.b' AS y, t.b FROM shop.t",
+        ],
+        ['b', 'CREATE MATERIALIZED VIEW shop.b AS SELECT x FROM shop.a'],
+      ),
+      ['a', 'b'],
     )
   })
 })

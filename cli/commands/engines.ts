@@ -30,7 +30,7 @@ import type { BinaryTool } from '../../types'
 import { promptConfirm } from '../ui/prompts'
 import { createSpinner } from '../ui/spinner'
 import { uiError, uiWarning, uiInfo, formatBytes } from '../ui/theme'
-import { getEngineIcon } from '../constants'
+import { getEngineIcon, getEngineTestingLabel } from '../constants'
 import {
   getInstalledEngines,
   getInstalledPostgresEngines,
@@ -486,7 +486,7 @@ async function listEngines(options: { json?: boolean }): Promise<void> {
     console.log(
       chalk.gray(
         `  ${displayName}: ${group.length} version(s), ${formatBytes(totalSize)}`,
-      ),
+      ) + getEngineTestingLabel(engineName),
     )
   }
   console.log()
@@ -2002,11 +2002,11 @@ enginesCommand
                 ? chalk.blue
                 : chalk.gray
           console.log(
-            `${config.icon} ${name} ${statusColor(`(${config.status})`)}`,
+            `${config.icon} ${name} ${statusColor(`(${config.status})`)}${getEngineTestingLabel(name)}`,
           )
         } else {
           // Just engine name with icon
-          console.log(`${config.icon} ${name}`)
+          console.log(`${config.icon} ${name}${getEngineTestingLabel(name)}`)
         }
       }
     } catch (error) {

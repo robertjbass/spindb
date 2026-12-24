@@ -40,7 +40,7 @@ pnpm lint          # TypeScript + ESLint
 pnpm test:unit     # Unit tests
 ```
 
-If modifying an engine, also run `pnpm test:engine <engine>`.
+If modifying an engine, also run `pnpm test:engine <engine>`. CockroachDB and SurrealDB are not in release CI: run the `Manual Engine Tests` workflow before merging any change to either. [TESTING_STRATEGY.md#engines-tested-only-by-hand](TESTING_STRATEGY.md#engines-tested-only-by-hand)
 
 ### After adding any feature
 

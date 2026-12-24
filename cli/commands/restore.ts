@@ -755,6 +755,18 @@ export const restoreCommand = new Command('restore')
           process.exit(1)
         }
 
+        // A dump only adds to what libSQL holds, and libSQL cannot drop its one
+        // database first. Refuse before a copy is saved.
+        if (isLibsql && databaseExists && !replacesInstance) {
+          const msg = `A SQL dump cannot replace a libSQL database, so nothing was changed. Turn it into a SQLite file first: sqlite3 restored.db < "${backupPath}". Then restore restored.db.`
+          if (options.json) {
+            console.log(JSON.stringify({ error: msg }))
+          } else {
+            console.error(uiError(msg))
+          }
+          process.exit(1)
+        }
+
         // The drop+recreate path is destructive; --into-existing skips it
         // entirely and restores into the live database in place.
         if ((databaseExists || replacesSavedData) && !options.intoExisting) {

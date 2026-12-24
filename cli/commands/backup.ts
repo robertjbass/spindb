@@ -3,6 +3,7 @@ import { join } from 'path'
 import chalk from 'chalk'
 import { containerManager } from '../../core/container-manager'
 import { processManager } from '../../core/process-manager'
+import { defaultBackupFilename } from '../../core/backup-filename'
 import { getEngine } from '../../engines'
 import {
   promptContainerSelect,
@@ -70,14 +71,6 @@ export async function checkBackupTarget(options: {
     database,
     availableDatabases,
   }
-}
-
-function generateDefaultFilename(
-  containerName: string,
-  database: string,
-): string {
-  const timestamp = generateTimestamp()
-  return `${containerName}-${database}-backup-${timestamp}`
 }
 
 export const backupCommand = new Command('backup')
@@ -284,10 +277,12 @@ export const backupCommand = new Command('backup')
           }
         }
 
-        const defaultFilename = generateDefaultFilename(
+        const defaultFilename = defaultBackupFilename({
           containerName,
-          databaseName,
-        )
+          engine: engineName,
+          database: databaseName,
+          timestamp: generateTimestamp(),
+        })
         let filename = options.name || defaultFilename
 
         if (!containerArg && !options.name) {

@@ -69,6 +69,11 @@ permissions:
 # caught a real data-correctness bug the day before this split (C-142), which
 # is precisely what the blocking Windows lane is for. Do not widen the split.
 #
+# Not run here at all: CockroachDB and SurrealDB. Both still work in SpinDB but
+# are no longer actively tested; their jobs are in
+# .github/workflows/manual-engine-tests.yml, started by hand. The Docker jobs
+# below skip them too (MANUAL_ENGINES in tests/docker/run-e2e.sh).
+#
 # Unit tests: 3 runners (ubuntu-24.04, macos-15, windows-latest)
 #
 # This workflow runs the full matrix on PRs to main; trigger it manually on any
@@ -1179,186 +1184,6 @@ jobs:
           echo ""
           echo "=== CouchDB log files ==="
           find ~/.spindb/containers/couchdb -name "*.log" -exec echo "--- {} ---" \; -exec cat {} \; 2>/dev/null || echo "No log files found"
-
-  # ============================================
-  # CockroachDB Integration Tests
-  # Uses SpinDB to download and manage CockroachDB binaries from hostdb
-  # CockroachDB uses PostgreSQL wire protocol for client connections
-  # Windows: delete tests skipped (RocksDB file handle locking)
-  # ============================================
-  # macos-15-intel (darwin-x64) is intentionally omitted here: CockroachDB is the
-  # most expensive macOS-Intel engine leg (~5min) and Intel is GitHub's scarcest,
-  # queue-forming runner. The darwin-x64 binary is still validated by the other
-  # macOS-Intel engine jobs; macOS ARM64 + Linux + Windows cover CockroachDB.
-  test-cockroachdb:
-    name: CockroachDB ${{ matrix.icon }} ${{ matrix.label }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-22.04
-            icon: 🐧
-            label: Linux x64 22.04
-          - os: ubuntu-24.04
-            icon: 🐧
-            label: Linux x64 24.04
-          - os: macos-15
-            icon: 🍏
-            label: macOS ARM64
-          - os: windows-latest
-            icon: 🪟
-            label: Win x64
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v6
-        with:
-          node-version: '22'
-          cache: 'pnpm'
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      # Cache CockroachDB binaries - these are downloaded from hostdb
-      - name: Cache CockroachDB binaries
-        uses: actions/cache@v5
-        id: cockroachdb-cache
-        with:
-          path: ~/.spindb/bin
-          key: spindb-cockroachdb-25-${{ runner.os }}-${{ runner.arch }}
-
-      # Use SpinDB to download CockroachDB binaries
-      - name: Install CockroachDB via SpinDB
-        run: pnpm start engines download cockroachdb 25
-
-      - name: Show installed engines
-        run: pnpm start engines list
-
-      - name: Run CockroachDB integration tests
-        run: pnpm test:engine cockroachdb
-        timeout-minutes: 15
-
-      - name: Show CockroachDB logs on failure (Unix)
-        if: failure() && runner.os != 'Windows'
-        run: |
-          echo "=== CockroachDB container directories ==="
-          ls -la ~/.spindb/containers/cockroachdb/ 2>/dev/null || echo "No CockroachDB containers directory"
-          echo ""
-          echo "=== CockroachDB binary directory ==="
-          ls -la ~/.spindb/bin/ 2>/dev/null | grep -i cockroach || echo "No CockroachDB binaries found"
-          echo ""
-          echo "=== CockroachDB log files ==="
-          find ~/.spindb/containers/cockroachdb -maxdepth 2 -name "cockroach*.log" -exec echo "--- {} ---" \; -exec tail -n 60 {} \; 2>/dev/null || echo "No log files found"
-
-      - name: Show CockroachDB logs on failure (Windows)
-        if: failure() && runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          Write-Host "=== CockroachDB container directories ==="
-          Get-ChildItem -Path "$env:USERPROFILE\.spindb\containers\cockroachdb" -ErrorAction SilentlyContinue | Format-Table -AutoSize
-          Write-Host ""
-          Write-Host "=== CockroachDB binary directory ==="
-          Get-ChildItem -Path "$env:USERPROFILE\.spindb\bin" -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'cockroach' } | Format-Table -AutoSize
-          Write-Host ""
-          Write-Host "=== CockroachDB log files ==="
-          Get-ChildItem -Path "$env:USERPROFILE\.spindb\containers\cockroachdb" -Filter "cockroach*.log" -File -Depth 1 -ErrorAction SilentlyContinue | ForEach-Object {
-            Write-Host "--- $($_.FullName) ---"
-            Get-Content $_.FullName -Tail 60 -ErrorAction SilentlyContinue
-          }
-
-  # ============================================
-  # SurrealDB Integration Tests
-  # Uses SpinDB to download and manage SurrealDB binaries from hostdb
-  # SurrealDB is a multi-model database with SQL-like query language (SurrealQL)
-  # Windows: delete tests skipped (SurrealKV file handle locking)
-  # ============================================
-  test-surrealdb:
-    name: SurrealDB ${{ matrix.icon }} ${{ matrix.label }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-22.04
-            icon: 🐧
-            label: Linux x64 22.04
-          - os: ubuntu-24.04
-            icon: 🐧
-            label: Linux x64 24.04
-          - os: macos-15
-            icon: 🍏
-            label: macOS ARM64
-          - os: windows-latest
-            icon: 🪟
-            label: Win x64
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v6
-        with:
-          node-version: '22'
-          cache: 'pnpm'
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      # Cache SurrealDB binaries - these are downloaded from hostdb
-      - name: Cache SurrealDB binaries
-        uses: actions/cache@v5
-        id: surrealdb-cache
-        with:
-          path: ~/.spindb/bin
-          key: spindb-surrealdb-2-${{ runner.os }}-${{ runner.arch }}
-
-      # Use SpinDB to download SurrealDB binaries
-      - name: Install SurrealDB via SpinDB
-        run: pnpm start engines download surrealdb 2
-
-      - name: Show installed engines
-        run: pnpm start engines list
-
-      - name: Run SurrealDB integration tests
-        run: pnpm test:engine surrealdb
-        timeout-minutes: 15
-
-      - name: Show SurrealDB logs on failure (Unix)
-        if: failure() && runner.os != 'Windows'
-        run: |
-          echo "=== SurrealDB container directories ==="
-          ls -la ~/.spindb/containers/surrealdb/ 2>/dev/null || echo "No SurrealDB containers directory"
-          echo ""
-          echo "=== SurrealDB binary directory ==="
-          ls -la ~/.spindb/bin/ 2>/dev/null | grep -i surreal || echo "No SurrealDB binaries found"
-          echo ""
-          echo "=== SurrealDB log files ==="
-          find ~/.spindb/containers/surrealdb -name "*.log" -exec echo "--- {} ---" \; -exec cat {} \; 2>/dev/null || echo "No log files found"
-
-      - name: Show SurrealDB logs on failure (Windows)
-        if: failure() && runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          Write-Host "=== SurrealDB container directories ==="
-          Get-ChildItem -Path "$env:USERPROFILE\.spindb\containers\surrealdb" -ErrorAction SilentlyContinue | Format-Table -AutoSize
-          Write-Host ""
-          Write-Host "=== SurrealDB binary directory ==="
-          Get-ChildItem -Path "$env:USERPROFILE\.spindb\bin" -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'surreal' } | Format-Table -AutoSize
-          Write-Host ""
-          Write-Host "=== SurrealDB log files ==="
-          Get-ChildItem -Path "$env:USERPROFILE\.spindb\containers\surrealdb" -Filter "*.log" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
-            Write-Host "--- $($_.FullName) ---"
-            Get-Content $_.FullName -ErrorAction SilentlyContinue
-          }
 
   # ============================================
   # QuestDB Integration Tests
@@ -2874,8 +2699,6 @@ jobs:
         test-qdrant,
         test-meilisearch,
         test-couchdb,
-        test-cockroachdb,
-        test-surrealdb,
         test-questdb,
         test-typedb,
         test-influxdb,
@@ -2902,8 +2725,8 @@ jobs:
             "test-sqlite" "test-duckdb" "test-mongodb"
             "test-ferretdb" "test-ferretdb-v1" "test-redis"
             "test-valkey" "test-clickhouse" "test-qdrant"
-            "test-meilisearch" "test-couchdb" "test-cockroachdb"
-            "test-surrealdb" "test-questdb" "test-typedb"
+            "test-meilisearch" "test-couchdb"
+            "test-questdb" "test-typedb"
             "test-influxdb" "test-weaviate" "test-tigerbeetle" "test-libsql" "test-cli-e2e" "test-rename-clone"
             "test-clickhouse-rename" "test-fresh-install" "test-upgrade"
             "test-self-update" "test-docker-linux" "test-docker-linux-arm64"
@@ -2927,8 +2750,6 @@ jobs:
             "${{ needs.test-qdrant.result }}"
             "${{ needs.test-meilisearch.result }}"
             "${{ needs.test-couchdb.result }}"
-            "${{ needs.test-cockroachdb.result }}"
-            "${{ needs.test-surrealdb.result }}"
             "${{ needs.test-questdb.result }}"
             "${{ needs.test-typedb.result }}"
             "${{ needs.test-influxdb.result }}"

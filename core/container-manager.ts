@@ -638,13 +638,23 @@ export class ContainerManager {
 
       // Copies a restore kept belong to the source, not to its copy.
       const targetData = paths.getContainerDataPath(targetName, { engine })
+      const isRestoreWorkDir = (name: string) => name.startsWith('.restore-')
+      const dataEntries = existsSync(targetData)
+        ? await readdir(targetData)
+        : []
       for (const kept of [
         join(targetPath, 'before-restore'),
         `${targetData}.before-restore`,
         `${targetData}.restoring`,
         ...(await readdir(targetPath))
-          .filter((name) => name.includes('.interrupted-restore-'))
+          .filter(
+            (name) =>
+              name.includes('.interrupted-restore-') || isRestoreWorkDir(name),
+          )
           .map((name) => join(targetPath, name)),
+        ...dataEntries
+          .filter(isRestoreWorkDir)
+          .map((name) => join(targetData, name)),
       ]) {
         await rm(kept, { recursive: true, force: true })
       }

@@ -5,6 +5,7 @@
 
 import { spawn } from 'child_process'
 import { open } from 'fs/promises'
+import { createInterface } from 'readline'
 import { existsSync, statSync, createReadStream } from 'fs'
 import {
   getDefaultUsername,
@@ -14,8 +15,8 @@ import { logDebug, logWarning } from '../../core/error-handler'
 import {
   requireClickHousePath,
   validateClickHouseIdentifier,
-  escapeClickHouseIdentifier,
 } from './cli-utils'
+import { BACKUP_HEADER, referencedNames } from './backup'
 import { Engine, type BackupFormat, type RestoreResult } from '../../types'
 
 /**
@@ -207,6 +208,9 @@ async function executeQuery(
       String(port),
       '--database',
       database,
+      // What the restore drops, it creates again.
+      '--check_table_dependencies',
+      '0',
       '--query',
       query,
     ]
@@ -240,80 +244,107 @@ async function executeQuery(
 }
 
 /**
- * Get list of tables in a database
+ * The names of what a SpinDB backup creates, from the `-- Table:` line it
+ * writes above each statement. Empty for any other SQL file: guessing from its
+ * statements could drop something the file does not create again.
  */
-async function getTablesInDatabase(
-  clickhousePath: string,
-  port: number,
-  database: string,
-  auth?: ClickHouseLocalAuth,
-): Promise<string[]> {
-  try {
-    // Validate database name
-    validateClickHouseIdentifier(database, 'database')
-    const escapedDb = database.replace(/'/g, "''")
-
-    const result = await executeQuery(
-      clickhousePath,
-      port,
-      database,
-      `SELECT name FROM system.tables WHERE database = '${escapedDb}'`,
-      auth,
-    )
-
-    if (!result) {
-      return []
+export async function namesInBackup(
+  lines: AsyncIterable<string> | Iterable<string>,
+): Promise<Set<string>> {
+  const names = new Set<string>()
+  let isFirst = true
+  let announced: string | null = null
+  for await (const line of lines) {
+    if (isFirst && line !== BACKUP_HEADER) return names
+    isFirst = false
+    if (line.startsWith('-- Table: ')) {
+      announced = line.slice('-- Table: '.length)
+    } else if (announced !== null && line !== '') {
+      if (line.startsWith('CREATE ')) names.add(announced)
+      announced = null
     }
-
-    return result
-      .split('\n')
-      .map((line) => line.trim())
-      .filter(Boolean)
-  } catch (error) {
-    logDebug(`Failed to get tables: ${error}`)
-    return []
   }
+  return names
 }
 
 /**
- * Drop all tables in a database (for clean restore)
+ * Make room for a clean restore. Drops what the backup creates again and keeps
+ * the rest. A materialized view that is kept, and reads a restored table, would
+ * copy the rows a second time, so it is detached until they are in. Returns
+ * those views, already quoted.
  */
-async function dropAllTables(
-  clickhousePath: string,
-  port: number,
+async function clearForRestore(
+  run: (sql: string) => Promise<string>,
   database: string,
-  auth?: ClickHouseLocalAuth,
-): Promise<void> {
-  const tables = await getTablesInDatabase(clickhousePath, port, database, auth)
+  backupPath: string,
+): Promise<string[]> {
+  validateClickHouseIdentifier(database, 'database')
+  const input = createReadStream(backupPath)
+  const restored = await namesInBackup(createInterface({ input }))
+  input.destroy()
 
-  if (tables.length === 0) {
-    logDebug('No existing tables to drop')
-    return
-  }
-
-  logDebug(
-    `Dropping ${tables.length} existing table(s) in database "${database}"`,
+  // The hidden `.inner` table of a materialized view goes with its view.
+  const found = (
+    await run(
+      `SELECT name, engine, create_table_query FROM system.tables
+       WHERE database = '${database}' AND NOT is_temporary
+         AND NOT startsWith(name, '.inner')
+       ORDER BY endsWith(engine, 'View') DESC FORMAT JSONEachRow`,
+    )
   )
+    .split('\n')
+    .filter(Boolean)
+    .map(
+      (line) =>
+        JSON.parse(line) as {
+          name: string
+          engine: string
+          create_table_query: string
+        },
+    )
 
-  for (const table of tables) {
+  const detached: string[] = []
+  try {
+    for (const { name, engine, create_table_query } of found) {
+      const quoted = `\`${name.replace(/[\\`]/g, '\\$&')}\``
+      if (restored.has(name)) {
+        const kind = engine === 'Dictionary' ? 'DICTIONARY' : 'TABLE'
+        await run(`DROP ${kind} IF EXISTS ${quoted}`)
+      } else if (
+        engine === 'MaterializedView' &&
+        [...referencedNames(create_table_query, database)].some((source) =>
+          restored.has(source),
+        )
+      ) {
+        await run(`DETACH TABLE ${quoted}`)
+        detached.push(quoted)
+      }
+    }
+  } catch (error) {
+    const problem = await attachViews(run, detached)
+    if (problem) logWarning(problem)
+    throw error
+  }
+  return detached
+}
+
+/** Returns what to tell the user if a view could not be started again. */
+async function attachViews(
+  run: (sql: string) => Promise<string>,
+  views: string[],
+): Promise<string | null> {
+  const failed: string[] = []
+  let reason: unknown
+  for (const view of views) {
     try {
-      // Validate table name
-      validateClickHouseIdentifier(table, 'table')
-      const escapedTable = escapeClickHouseIdentifier(table)
-
-      await executeQuery(
-        clickhousePath,
-        port,
-        database,
-        `DROP TABLE IF EXISTS ${escapedTable}`,
-        auth,
-      )
-      logDebug(`Dropped table: ${table}`)
+      await run(`ATTACH TABLE ${view}`)
     } catch (error) {
-      // Log warning but continue with other tables
-      logWarning(`Failed to drop table "${table}": ${error}`)
+      failed.push(view)
+      reason = error
     }
   }
+  if (failed.length === 0) return null
+  return `These views were paused for the restore and could not be started again: ${failed.join(', ')}. Run ATTACH TABLE for each of them. ${reason}`
 }
 
 /**
@@ -331,12 +362,35 @@ async function restoreSqlBackup(
   const clickhousePath = await requireClickHousePath(version)
   const auth = await loadLocalClickHouseAuth(containerName)
 
-  // If clean mode, drop existing tables first
-  if (clean) {
-    logDebug('Clean mode: dropping existing tables before restore')
-    await dropAllTables(clickhousePath, port, database, auth)
+  const run = (sql: string) =>
+    executeQuery(clickhousePath, port, database, sql, auth)
+  const detached = clean ? await clearForRestore(run, database, backupPath) : []
+  let result: RestoreResult
+  try {
+    result = await loadSqlBackup(
+      clickhousePath,
+      port,
+      database,
+      backupPath,
+      auth,
+    )
+  } catch (error) {
+    const problem = await attachViews(run, detached)
+    if (problem) logWarning(problem)
+    throw error
   }
+  const problem = await attachViews(run, detached)
+  if (problem) throw new Error(`The backup was restored. ${problem}`)
+  return result
+}
 
+function loadSqlBackup(
+  clickhousePath: string,
+  port: number,
+  database: string,
+  backupPath: string,
+  auth?: ClickHouseLocalAuth,
+): Promise<RestoreResult> {
   return new Promise<RestoreResult>((resolve, reject) => {
     const args = [
       'client',
