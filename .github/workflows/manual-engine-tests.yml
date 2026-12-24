@@ -13,6 +13,8 @@ name: Manual Engine Tests
 # check. Locally: pnpm test:engine cockroachdb / pnpm test:engine surrealdb.
 
 on:
+  push:
+    branches: [chore/untested-local-engines]
   workflow_dispatch:
     inputs:
       engine:
@@ -41,7 +43,7 @@ jobs:
   # queue-forming runner. The darwin-x64 binary is still validated by the other
   # macOS-Intel engine jobs; macOS ARM64 + Linux + Windows cover CockroachDB.
   test-cockroachdb:
-    if: inputs.engine == 'both' || inputs.engine == 'cockroachdb'
+    if: github.event_name == 'push' || inputs.engine == 'cockroachdb'
     name: CockroachDB ${{ matrix.icon }} ${{ matrix.label }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -130,7 +132,7 @@ jobs:
   # Windows: delete tests skipped (SurrealKV file handle locking)
   # ============================================
   test-surrealdb:
-    if: inputs.engine == 'both' || inputs.engine == 'surrealdb'
+    if: github.event_name == 'push' || inputs.engine == 'surrealdb'
     name: SurrealDB ${{ matrix.icon }} ${{ matrix.label }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -236,11 +238,11 @@ jobs:
         timeout-minutes: 30
 
       - name: Run CockroachDB Docker E2E test
-        if: inputs.engine == 'both' || inputs.engine == 'cockroachdb'
+        if: github.event_name == 'push' || inputs.engine == 'cockroachdb'
         run: docker run --rm spindb-e2e cockroachdb
         timeout-minutes: 15
 
       - name: Run SurrealDB Docker E2E test
-        if: ${{ !cancelled() && (inputs.engine == 'both' || inputs.engine == 'surrealdb') }}
+        if: ${{ !cancelled() && (github.event_name == 'push' || inputs.engine == 'surrealdb') }}
         run: docker run --rm spindb-e2e surrealdb
         timeout-minutes: 15
