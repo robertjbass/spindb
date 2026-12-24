@@ -209,10 +209,10 @@ describe('library-env', () => {
         'redis-server: error while loading shared libraries: libssl.so.3: cannot open shared object file: No such file or directory'
       const result = detectLibraryError(output, 'Redis')
       assert(result !== null, 'Should detect shared library error')
-      assert(
-        result!.includes('OpenSSL') || result!.includes('libssl'),
-        'Should reference SSL in message',
-      )
+      // The plain openssl packages are OpenSSL 4 on Arch and Fedora 45.
+      for (const fix of ['pacman -S openssl-3', 'dnf install openssl3-libs']) {
+        assert(result!.includes(fix), `Should suggest: ${fix}`)
+      }
     })
 
     it('should detect generic shared library errors', () => {

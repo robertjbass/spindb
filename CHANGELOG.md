@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.84.6] - 2026-12-24
+
+### Fixed
+
+- **A ClickHouse table whose column default reads a dictionary could not be restored.** The backup wrote the table before the dictionary. Take a new backup, or move the `CREATE DICTIONARY` statement above the table in an old one.
+- **PostgreSQL names the package to install when OpenSSL 3 is missing**, as on Arch and Fedora 45, which moved to OpenSSL 4. It used to show only a loader error. For the engines that did name a package, the one for Fedora was wrong.
+
 ## [0.84.5] - 2026-12-24
 
 ### Changed
