@@ -13,7 +13,7 @@
 ### Fixed
 
 - **`spindb restore --from-url` works for every engine that can send a copy.** It accepted only PostgreSQL, MySQL and Redis addresses.
-- **InfluxDB restores moved every timestamp by your computer's time zone** and dropped everything past a millisecond. Backups you already have hold the right times, so they restore correctly with this version.
+- **InfluxDB restores moved every timestamp by your computer's time zone** and dropped everything past a millisecond. Backups made before such a restore hold the right times and restore correctly with this version; backups made after it can hold the moved ones.
 - InfluxDB backups lost rows with a line break in their text, rounded very large whole numbers, and turned some decimals and texts such as `007` into whole numbers. **Take new backups of InfluxDB databases with values like these.**
 - **`spindb restore --force` and `spindb databases drop` on InfluxDB left the old data in place.** They now remove it, and a restore keeps the retention period.
 - **Restoring a CouchDB backup into a database with another name emptied that database and reported success.** A backup of one database now goes into the database you name; a backup of several is refused before anything changes if none has that name.
