@@ -82,6 +82,26 @@ Because scheduled workflows run only from the default branch, the weekly run
 tests `main`, not `dev`. A failure shows red in the Actions tab; there is no
 alerting wiring.
 
+### Engines tested only by hand
+
+CockroachDB and SurrealDB are no longer actively tested. Their integration jobs
+live in `.github/workflows/manual-engine-tests.yml`, which has no schedule and is
+not part of `CI Success`. The Docker jobs skip both unless they are named
+(`MANUAL_ENGINES` in `tests/docker/run-e2e.sh`). Unit tests and
+`hostdb-sync.test.ts` still cover them on every run.
+
+**Run the manual workflow before merging any change to `engines/cockroachdb/` or
+`engines/surrealdb/`:**
+
+```bash
+gh workflow run manual-engine-tests.yml --ref <branch> -f engine=cockroachdb  # or surrealdb, both
+pnpm test:engine cockroachdb                 # locally
+pnpm test:docker -- surrealdb                # Docker smoke test
+```
+
+Their versions are frozen: hostdb plans no new CockroachDB or SurrealDB versions.
+Every published version stays available.
+
 **Unit tests** run on 3 runners in ci.yml (ubuntu-24.04, macos-14, windows-latest).
 
 ## Test Types

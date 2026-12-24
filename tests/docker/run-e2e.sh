@@ -15,9 +15,9 @@
 #     - Useful for comprehensive local testing
 #
 # Usage:
-#   ./run-e2e.sh                         # Smoke test all engines
+#   ./run-e2e.sh                         # Smoke test all engines except MANUAL_ENGINES
 #   ./run-e2e.sh postgresql              # Smoke test PostgreSQL only
-#   SMOKE_TEST=false ./run-e2e.sh        # Full test all engines
+#   SMOKE_TEST=false ./run-e2e.sh        # Full test all engines except MANUAL_ENGINES
 #   SMOKE_TEST=false ./run-e2e.sh postgresql  # Full test PostgreSQL only
 
 set -e
@@ -39,10 +39,14 @@ SMOKE_TEST="${SMOKE_TEST:-true}"
 # Useful for QEMU where large Rust/Java binaries may hang during verification
 SKIP_ENGINES="${SKIP_ENGINES:-}"
 
+# Engines that are no longer actively tested. They run only when named
+# (./run-e2e.sh cockroachdb), never in the default run or a --group run.
+MANUAL_ENGINES="cockroachdb surrealdb"
+
 # Engine groups for parallel CI execution
 # Usage: ./run-e2e.sh --group sql
-GROUP_SQL="postgresql mysql mariadb cockroachdb clickhouse questdb"
-GROUP_NOSQL="mongodb redis valkey surrealdb typedb"
+GROUP_SQL="postgresql mysql mariadb clickhouse questdb"
+GROUP_NOSQL="mongodb redis valkey typedb"
 # "other" = REST API engines + file-based engines, grouped for CI load balancing
 GROUP_OTHER="qdrant meilisearch couchdb sqlite duckdb influxdb weaviate tigerbeetle libsql"
 
@@ -2074,6 +2078,8 @@ should_run_test() {
   # If a specific engine filter is set, only run that engine
   [ -n "$ENGINE_FILTER" ] && [ "$ENGINE_FILTER" = "$engine" ] && return 0
   [ -n "$ENGINE_FILTER" ] && [ "$ENGINE_FILTER" != "$engine" ] && return 1
+  # Not actively tested: only runs when named above
+  echo "$MANUAL_ENGINES" | grep -qw "$engine" && return 1
   # If a group filter is set, check membership
   if [ -n "$ENGINE_GROUP" ]; then
     case $ENGINE_GROUP in

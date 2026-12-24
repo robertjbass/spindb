@@ -14,6 +14,7 @@ import {
 } from '../ui/prompts'
 import { createSpinner } from '../ui/spinner'
 import { header, connectionBox } from '../ui/theme'
+import { getEngineTestingLabel } from '../constants'
 import {
   getMissingDependencies,
   clientToolCheckRequired,
@@ -746,6 +747,11 @@ export const createCommand = new Command('create')
           )
         }
         version = resolvedVersion
+
+        const testingLabel = getEngineTestingLabel(dbEngine.name)
+        if (testingLabel && !options.json) {
+          console.log(`  ${dbEngine.displayName}${testingLabel}`)
+        }
 
         // Warn (non-blocking) when the user opts into a prerelease. Omitted in
         // --json mode so machine-readable output stays clean; JSON consumers can

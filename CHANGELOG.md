@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.84.4] - 2026-12-24
+
+### Changed
+
+- **CockroachDB and SurrealDB are no longer actively tested.** Both still work, and every published version stays available, but new releases are not tested against them and no new versions are planned. `spindb create`, `spindb engines` and the interactive menu show a short label. JSON output is unchanged.
+
 ## [0.84.3] - 2026-12-24
 
 ### Fixed

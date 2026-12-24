@@ -6,6 +6,23 @@ like.
 
 ---
 
+## CockroachDB and SurrealDB are no longer actively tested
+
+**Limitation.** Both engines still create, start, connect, back up, restore and
+delete, but their integration and Docker tests no longer run on releases, and
+their versions are frozen (CockroachDB 25.4.2, SurrealDB 2.3.2). Fast unit tests
+and the hostdb version sync test still cover them.
+
+**Impact.** A change to shared code could break either engine without CI
+noticing. `spindb create`, `spindb engines` and the interactive menu label them
+"no longer actively tested"; `--json` output is unchanged.
+
+**Before changing either engine's code**, run its tests: the `Manual Engine
+Tests` workflow, or `pnpm test:engine cockroachdb` / `pnpm test:engine
+surrealdb` locally. See [TESTING_STRATEGY.md](TESTING_STRATEGY.md#engines-tested-only-by-hand).
+
+---
+
 ## Remote dump/restore works only for the Postgres and MySQL wire protocols
 
 **Limitation.** `spindb restore <name> --from-url <connection-string>` (and the
