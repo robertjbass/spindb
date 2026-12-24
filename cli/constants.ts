@@ -194,6 +194,24 @@ const NARROW_EMOJIS: Partial<Record<Terminal, Set<string>>> = {
 // Detect current terminal for emoji width adjustments
 const currentTerminal = process.env.TERM_PROGRAM as Terminal | undefined
 
+// Engines that still work but are no longer covered by the release test runs.
+// Their tests are started by hand (.github/workflows/manual-engine-tests.yml).
+const NOT_ACTIVELY_TESTED_ENGINES: ReadonlySet<string> = new Set([
+  Engine.CockroachDB,
+  Engine.SurrealDB,
+])
+
+/**
+ * Returns a dimmed suffix (with a leading space) for engines that are no longer
+ * actively tested, or an empty string. For human-readable output only: never
+ * add it to --json output.
+ */
+export function getEngineTestingLabel(engine: string): string {
+  return NOT_ACTIVELY_TESTED_ENGINES.has(engine)
+    ? chalk.gray(' (no longer actively tested)')
+    : ''
+}
+
 /**
  * Returns engine icon with trailing space for consistent alignment.
  *

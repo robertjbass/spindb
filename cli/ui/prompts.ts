@@ -19,7 +19,7 @@ import { defaults, getEngineDefaults } from '../../config/defaults'
 import { portManager } from '../../core/port-manager'
 import { containerManager } from '../../core/container-manager'
 import { getEngineDependencies } from '../../config/os-dependencies'
-import { getEngineIcon, getPageSize } from '../constants'
+import { getEngineIcon, getEngineTestingLabel, getPageSize } from '../constants'
 import {
   getMajorVersionMarkers,
   resolveDefaultMajorVersion,
@@ -510,7 +510,7 @@ export async function promptEngine(options?: {
     const displayVersions =
       nonDeprecatedMajors.get(e.name) ?? e.supportedVersions
     return {
-      name: `${getEngineIcon(e.name)} ${e.displayName} ${chalk.gray(`(versions: ${displayVersions.join(', ')})`)}`,
+      name: `${getEngineIcon(e.name)} ${e.displayName} ${chalk.gray(`(versions: ${displayVersions.join(', ')})`)}${getEngineTestingLabel(e.name)}`,
       value: e.name,
       short: e.displayName,
     }

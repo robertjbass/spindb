@@ -2,7 +2,7 @@
 # Wrapper script for running SpinDB Docker E2E tests
 #
 # Usage:
-#   ./run-docker-test.sh           # Run all tests
+#   ./run-docker-test.sh           # Run all tests (except cockroachdb and surrealdb)
 #   ./run-docker-test.sh clickhouse # Run only ClickHouse tests
 #   ./run-docker-test.sh postgresql # Run only PostgreSQL tests
 #

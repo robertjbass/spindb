@@ -2,7 +2,7 @@
 
 This comprehensive document provides both the specification for adding a new database engine to SpinDB and a step-by-step checklist to track implementation progress.
 
-**Reference Implementation:** Use [engines/cockroachdb/](engines/cockroachdb/) as a modern example.
+**Reference Implementation:** Use [engines/valkey/](engines/valkey/) as a modern example. Do not start from CockroachDB or SurrealDB: they are no longer actively tested ([details](TESTING_STRATEGY.md#engines-tested-only-by-hand)).
 
 > **Before evaluating a new engine, read `~/dev/hostdb/PROSPECTS.md` first.** It is the
 > authoritative record of which engines we plan to add and which we have already
@@ -2036,7 +2036,7 @@ Search for `test-linux-arm64` in `ci.yml` to find this section. Even though it's
 **CRITICAL:** Update the Docker E2E test environment to include your engine. Run `pnpm test:docker` to verify.
 
 ```bash
-pnpm test:docker              # Run all engine tests
+pnpm test:docker              # Run all engine tests (cockroachdb and surrealdb only when named)
 pnpm test:docker -- {engine}  # Run single engine test (faster for debugging)
 ```
 
@@ -2952,7 +2952,7 @@ Use these implementations as references:
 
 | Engine | Type | Binary Source | Key Features |
 |--------|------|---------------|--------------|
-| **CockroachDB** | Server | hostdb (all platforms) | Newest implementation, PostgreSQL-compatible |
+| **CockroachDB** | Server | hostdb (all platforms) | PostgreSQL-compatible; no longer actively tested |
 | **Valkey** | Server | hostdb (all platforms) | Redis fork, full example |
 | **Redis** | Server | hostdb (all platforms) | Key-value, numbered DBs, text + RDB backup |
 | **MongoDB** | Server | hostdb (all platforms) | Document DB, JavaScript queries, BSON backup |
@@ -2964,7 +2964,7 @@ Use these implementations as references:
 | **DuckDB** | File-based | hostdb (all platforms) | Embedded OLAP, flat archive handling example |
 | **FerretDB** | Composite | hostdb (all platforms) | Two binaries (ferretdb + postgresql-documentdb), dual ports |
 
-**Recommended starting point:** Copy CockroachDB or Valkey implementation and modify for your engine, as they're the most recent and complete examples. For composite engines, see [plans/FERRETDB.md](plans/FERRETDB.md).
+**Recommended starting point:** Copy the Valkey implementation and modify it for your engine. For composite engines, see [plans/FERRETDB.md](plans/FERRETDB.md).
 
 ---
 

@@ -23,8 +23,8 @@ spindb create mydb -e clickhouse        # Create ClickHouse
 spindb create mydb -e qdrant            # Create Qdrant
 spindb create mydb -e meilisearch       # Create Meilisearch
 spindb create mydb -e couchdb           # Create CouchDB
-spindb create mydb -e cockroachdb       # Create CockroachDB
-spindb create mydb -e surrealdb         # Create SurrealDB
+spindb create mydb -e cockroachdb       # Create CockroachDB (no longer actively tested)
+spindb create mydb -e surrealdb         # Create SurrealDB (no longer actively tested)
 spindb create mydb -e questdb           # Create QuestDB
 spindb create mydb -e typedb            # Create TypeDB (default 3.14.1)
 spindb create mydb -e influxdb          # Create InfluxDB
