@@ -24,7 +24,11 @@ import {
   isCronBuildRevision,
   normalizeVersion,
 } from './version-maps'
-import { detectBackupFormat, restoreBackup } from './restore'
+import {
+  assertCompatibleFormat,
+  detectBackupFormat,
+  restoreBackup,
+} from './restore'
 import {
   configurePostgresCron,
   hasPgCron,
@@ -663,6 +667,10 @@ export class PostgreSQLEngine extends BaseEngine {
 
   async detectBackupFormat(filePath: string): Promise<BackupFormat> {
     return detectBackupFormat(filePath)
+  }
+
+  assertCompatibleBackup(format: BackupFormat): void {
+    assertCompatibleFormat(format)
   }
 
   async prepareRestore(container: ContainerConfig): Promise<void> {

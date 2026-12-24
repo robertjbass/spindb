@@ -118,6 +118,15 @@ export async function detectBackupFormat(
     }
   }
 
+  // A hand-written file can start with anything. pg_restore reads no such file.
+  if (filePath.toLowerCase().endsWith('.sql')) {
+    return {
+      format: 'sql',
+      description: 'Plain SQL file',
+      restoreCommand: 'psql',
+    }
+  }
+
   // Default to trying custom format
   return {
     format: 'unknown',
@@ -436,6 +445,15 @@ export async function restoreBackup(
       // an object it could not create and prints one error line per failure.
       // The diagnostics are what let the caller tell those two apart.
       const stderr = e.stderr || e.message
+      // It could not read the file at all, so nothing was restored.
+      if (/does not appear to be a valid (?:tar )?archive/.test(stderr)) {
+        throw new SpinDBError(
+          ErrorCodes.BACKUP_FORMAT_UNKNOWN,
+          `pg_restore cannot read this file: ${stderr.trim()}`,
+          'error',
+          'Use a pg_dump archive or a plain .sql file. Unzip a .sql.gz file first.',
+        )
+      }
       return {
         format: detectedFormat,
         stdout: e.stdout || '',

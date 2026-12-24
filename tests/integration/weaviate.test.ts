@@ -236,6 +236,14 @@ describe('Weaviate Integration Tests', () => {
         format: 'snapshot',
       })
 
+      async function countObjects(port: number): Promise<number> {
+        const response = await fetch(`http://127.0.0.1:${port}/v1/objects`)
+        return ((await response.json()) as { totalResults: number })
+          .totalResults
+      }
+      const sourceCount = await countObjects(testPorts[0])
+      assert(sourceCount > 0, 'The source should have objects')
+
       // Stop source for restore (restore needs container stopped)
       await engine.stop(sourceConfig!)
       await containerManager.updateConfig(containerName, { status: 'stopped' })
@@ -262,62 +270,12 @@ describe('Weaviate Integration Tests', () => {
       const ready = await waitForReady(ENGINE, testPorts[1])
       assert(ready, 'Cloned Weaviate should be ready')
 
-      // Trigger restore via Weaviate API
-      // Read the real backup ID from backup_config.json (Weaviate validates the match)
-      const { readFile } = await import('fs/promises')
-      const { join: joinPath } = await import('path')
-      const backupConfigPath = joinPath(backupPath, 'backup_config.json')
-      const backupConfig = JSON.parse(
-        await readFile(backupConfigPath, 'utf-8'),
-      ) as { id: string }
-      const backupId = backupConfig.id
-      console.log(`   Using backup ID from config: ${backupId}`)
-
-      // Weaviate requires node_mapping when restoring to a different node hostname
-      const sourceHostname = `node-${testPorts[0]}`
-      const targetHostname = `node-${testPorts[1]}`
-      const restoreResponse = await fetch(
-        `http://127.0.0.1:${testPorts[1]}/v1/backups/filesystem/${backupId}/restore`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            node_mapping: { [sourceHostname]: targetHostname },
-          }),
-        },
-      )
-      if (!restoreResponse.ok) {
-        const errorText = await restoreResponse.text()
-        console.log(
-          `   Restore API response: ${restoreResponse.status} - ${errorText}`,
-        )
-        console.log(`   Backup ID: ${backupId}`)
-      }
-      assert(restoreResponse.ok, 'Restore API call should succeed')
-
-      // Wait for restore to complete
-      let restored = false
-      let finalStatus = ''
-      for (let i = 0; i < 30; i++) {
-        const statusResp = await fetch(
-          `http://127.0.0.1:${testPorts[1]}/v1/backups/filesystem/${backupId}/restore`,
-        )
-        if (statusResp.ok) {
-          const status = (await statusResp.json()) as { status: string }
-          finalStatus = status.status
-          if (finalStatus === 'SUCCESS') {
-            restored = true
-            break
-          }
-          if (finalStatus === 'FAILED') {
-            throw new Error('Restore failed')
-          }
-        }
-        await new Promise((r) => setTimeout(r, 1000))
-      }
-      assert(
-        restored,
-        `Restore should have completed (last status: "${finalStatus || 'no response'}")`,
+      // The restore loaded the data itself, and it is still there after the
+      // restart above.
+      assertEqual(
+        await countObjects(testPorts[1]),
+        sourceCount,
+        'The clone should have every object of the source',
       )
 
       // Clean up backup directory
@@ -384,8 +342,7 @@ describe('Weaviate Integration Tests', () => {
       const sourceApiKey = 'weaviate-source-key-123'
       const targetApiKey = 'weaviate-target-key-456'
       const { tmpdir } = await import('os')
-      const { rm, readFile } = await import('fs/promises')
-      const { join: joinPath } = await import('path')
+      const { rm } = await import('fs/promises')
       const backupPath = `${tmpdir()}/weaviate-auth-backup-${Date.now()}`
       const engine = getEngine(ENGINE)
 
@@ -481,54 +438,6 @@ describe('Weaviate Integration Tests', () => {
         await containerManager.updateConfig(targetName, { status: 'running' })
         const restoredReady = await waitForReady(ENGINE, targetPort)
         assert(restoredReady, 'Target Weaviate should be ready after restore')
-
-        const backupConfigPath = joinPath(backupPath, 'backup_config.json')
-        const backupConfig = JSON.parse(
-          await readFile(backupConfigPath, 'utf-8'),
-        ) as { id: string }
-        const backupId = backupConfig.id
-
-        const sourceHostname = `node-${sourcePort}`
-        const targetHostname = `node-${targetPort}`
-        const restoreResponse = await fetch(
-          `http://127.0.0.1:${targetPort}/v1/backups/filesystem/${backupId}/restore`,
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${targetCreds.apiKey}`,
-            },
-            body: JSON.stringify({
-              node_mapping: { [sourceHostname]: targetHostname },
-            }),
-          },
-        )
-        assert(
-          restoreResponse.ok,
-          'Auth-backed restore API call should succeed',
-        )
-
-        let restored = false
-        for (let attempt = 0; attempt < 30; attempt++) {
-          const statusResp = await fetch(
-            `http://127.0.0.1:${targetPort}/v1/backups/filesystem/${backupId}/restore`,
-            {
-              headers: { Authorization: `Bearer ${targetCreds.apiKey}` },
-            },
-          )
-          if (statusResp.ok) {
-            const status = (await statusResp.json()) as { status: string }
-            if (status.status === 'SUCCESS') {
-              restored = true
-              break
-            }
-            if (status.status === 'FAILED') {
-              throw new Error('Weaviate restore failed')
-            }
-          }
-          await new Promise((resolve) => setTimeout(resolve, 1000))
-        }
-        assert(restored, 'Weaviate auth-backed restore should complete')
 
         const queryResult = await engine.executeQuery(
           targetConfig!,

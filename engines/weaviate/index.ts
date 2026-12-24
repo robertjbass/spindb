@@ -13,6 +13,7 @@ import {
   assertValidUsername,
 } from '../../core/error-handler'
 import { processManager } from '../../core/process-manager'
+import { recoverInterruptedDataFolder } from '../../core/instance-swap'
 import { portManager } from '../../core/port-manager'
 import { weaviateBinaryManager } from './binary-manager'
 import { getBinaryUrl } from './binary-urls'
@@ -23,6 +24,7 @@ import {
 } from './version-maps'
 import { fetchAvailableVersions as fetchHostdbVersions } from './hostdb-releases'
 import {
+  assertCompatibleFormat,
   detectBackupFormat as detectBackupFormatImpl,
   restoreBackup,
 } from './restore'
@@ -393,6 +395,10 @@ export class WeaviateEngine extends BaseEngine {
   async start(
     container: ContainerConfig,
     onProgress?: ProgressCallback,
+    options: {
+      disableScheduledJobs?: boolean
+      saveClusterStateSoon?: boolean
+    } = {},
   ): Promise<{ port: number; connectionString: string }> {
     const { name, port, version, binaryPath } = container
 
@@ -406,6 +412,8 @@ export class WeaviateEngine extends BaseEngine {
         connectionString: this.getConnectionString(container),
       }
     }
+
+    await recoverInterruptedDataFolder(name, ENGINE)
 
     // Use stored binary path if available (from container creation)
     let weaviateServer: string | null = null
@@ -569,6 +577,9 @@ export class WeaviateEngine extends BaseEngine {
     const isWildcardBind = ['0.0.0.0', '::', ''].includes(currentBind)
     const clusterAdvertiseAddr = isWildcardBind ? '127.0.0.1' : currentBind
 
+    const raftAddress = `${clusterAdvertiseAddr}:${raftPort}`
+    const raftAddressFile = join(containerDir, '.last-raft-address')
+
     const env = {
       ...process.env,
       // Defaults from weaviate.env file (includes auth settings from createUser)
@@ -586,7 +597,16 @@ export class WeaviateEngine extends BaseEngine {
       // advertise address (a branched/cloned data dir, or a moved container)
       // load instead of hanging on the old peer address. Always single-node
       // here (CLUSTER_JOIN is empty), so this can never mask a real quorum.
-      RAFT_ENABLE_ONE_NODE_RECOVERY: 'true',
+      // Off when the address is unchanged: Weaviate (seen in 1.35 and 1.38)
+      // panics in this mode on a class that came from a backup, and then
+      // saves the schema without it.
+      RAFT_ENABLE_ONE_NODE_RECOVERY: String(
+        (await readFile(raftAddressFile, 'utf-8').catch(() => '')) !==
+          raftAddress,
+      ),
+      ...(options.saveClusterStateSoon
+        ? { RAFT_SNAPSHOT_THRESHOLD: '1', RAFT_SNAPSHOT_INTERVAL: '1' }
+        : {}),
       GRPC_PORT: String(grpcPort),
       CLUSTER_GOSSIP_BIND_PORT: String(gossipPort),
       CLUSTER_DATA_BIND_PORT: String(dataPort),
@@ -631,6 +651,7 @@ export class WeaviateEngine extends BaseEngine {
     const ready = await this.waitForReady(port)
 
     if (ready) {
+      await writeFile(raftAddressFile, raftAddress)
       return {
         port,
         connectionString: this.getConnectionString(container),
@@ -832,6 +853,10 @@ export class WeaviateEngine extends BaseEngine {
     return detectBackupFormatImpl(filePath)
   }
 
+  assertCompatibleBackup(format: BackupFormat): void {
+    assertCompatibleFormat(format)
+  }
+
   /**
    * Restore a backup
    * IMPORTANT: Weaviate must be stopped before restore
@@ -842,21 +867,19 @@ export class WeaviateEngine extends BaseEngine {
     _options: { database?: string; flush?: boolean } = {},
   ): Promise<RestoreResult> {
     const { name } = container
-
-    // Check if container is running - Weaviate must be stopped for snapshot restore
-    const statusResult = await this.status(container)
-    if (statusResult.running) {
-      throw new Error(
-        `Weaviate container "${name}" must be stopped before restore. ` +
-          `Run: spindb stop ${name}`,
-      )
-    }
-
-    const dataDir = paths.getContainerDataPath(name, { engine: ENGINE })
-
     return restoreBackup(backupPath, {
       containerName: name,
-      dataDir,
+      port: container.port,
+      server: {
+        isRunning: () => processManager.isRunning(name, { engine: ENGINE }),
+        stop: () => this.stop(container),
+        start: async () => {
+          await this.start(container)
+        },
+      },
+      startForLoad: async () => {
+        await this.start(container, undefined, { saveClusterStateSoon: true })
+      },
     })
   }
 

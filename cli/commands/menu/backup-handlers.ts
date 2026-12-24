@@ -23,6 +23,7 @@ import {
 } from '../../../core/backup-restore'
 import {
   classifyRestoreOutcome,
+  restoreFailureMessage,
   restoreErrorReportLines,
 } from '../../../core/restore-outcome'
 import {
@@ -54,9 +55,21 @@ import {
   formatBytes,
 } from '../../ui/theme'
 import { getEngineIcon, getPageSize } from '../../constants'
-import { Engine, assertExhaustive } from '../../../types'
+import {
+  Engine,
+  WHOLE_INSTANCE_RESTORE_ENGINES,
+  assertExhaustive,
+  restoreCreatesDatabase,
+  type RestoreResult,
+} from '../../../types'
 import { pressEnterToContinue } from './shared'
 import { SpinDBError, ErrorCodes } from '../../../core/error-handler'
+import { assertDumpFitsDatabase } from '../../../core/dump-target'
+import {
+  finishCopy,
+  putCopyBack,
+  saveCopyBeforeRestore,
+} from '../../../core/restore-safety'
 import { registerTempDump } from '../../../core/temp-dump-cleanup'
 import { validateTypedbConnectionString } from './validators'
 
@@ -730,7 +743,10 @@ export async function handleRestore(): Promise<void> {
     // Redis uses numbered databases 0-15, so "create new" doesn't apply
     const isRedis = config.engine === 'redis'
     // One database per instance: nothing to choose, drop or create
-    const isSingleDatabase = isRedis || config.engine === 'libsql'
+    const isSingleDatabase =
+      isRedis ||
+      config.engine === 'libsql' ||
+      WHOLE_INSTANCE_RESTORE_ENGINES.has(config.engine)
 
     // Restore mode selection
     type RestoreMode = 'new' | 'replace' | '__back__'
@@ -774,6 +790,8 @@ export async function handleRestore(): Promise<void> {
     }
 
     let databaseName: string
+    // The database being replaced, until the restore has worked.
+    let savedCopy: string | undefined
 
     if (restoreMode === 'new') {
       // Show existing databases for context
@@ -824,6 +842,33 @@ export async function handleRestore(): Promise<void> {
       }
 
       if (!isSingleDatabase) {
+        // Refuse a wrong file and save a copy before anything is removed.
+        try {
+          const detected = await engine.detectBackupFormat(backupPath)
+          engine.assertCompatibleBackup(detected)
+          if (!isTempFile) {
+            await assertDumpFitsDatabase(backupPath, {
+              database: databaseName,
+              engine: config.engine,
+              format: detected.format,
+            })
+          }
+          savedCopy = await saveCopyBeforeRestore({
+            engine,
+            config,
+            database: databaseName,
+          })
+        } catch (error) {
+          console.log()
+          console.log(uiError((error as Error).message))
+          if (error instanceof SpinDBError && error.suggestion) {
+            console.log(chalk.yellow(`  ${error.suggestion}`))
+          }
+          if (isTempFile) await rm(backupPath, { force: true }).catch(() => {})
+          await pressEnterToContinue()
+          return
+        }
+
         // Drop the existing database before restore
         console.log()
         const dropSpinner = createSpinner(
@@ -879,22 +924,56 @@ export async function handleRestore(): Promise<void> {
       flushBeforeRestore = restoreBehavior === 'replace'
     }
 
-    if (!isSingleDatabase) {
-      const dbSpinner = createSpinner(`Creating database "${databaseName}"...`)
-      dbSpinner.start()
-
-      await engine.createDatabase(config, databaseName)
-      dbSpinner.succeed(`Database "${databaseName}" ready`)
-    }
-
     const restoreSpinner = createSpinner('Restoring backup...')
-    restoreSpinner.start()
+    let result: RestoreResult
+    try {
+      if (!isSingleDatabase && !restoreCreatesDatabase(config.engine)) {
+        const dbSpinner = createSpinner(
+          `Creating database "${databaseName}"...`,
+        )
+        dbSpinner.start()
 
-    const result = await engine.restore(config, backupPath, {
-      database: databaseName,
-      createDatabase: false,
-      flush: flushBeforeRestore,
-    })
+        await engine.createDatabase(config, databaseName)
+        dbSpinner.succeed(`Database "${databaseName}" ready`)
+      }
+
+      restoreSpinner.start()
+      result = await engine.restore(config, backupPath, {
+        database: databaseName,
+        createDatabase: false,
+        flush: flushBeforeRestore,
+      })
+      if (savedCopy && classifyRestoreOutcome(result).failed) {
+        throw new Error(restoreFailureMessage(result))
+      }
+    } catch (error) {
+      restoreSpinner.fail('Restore failed')
+      console.log()
+      console.log(uiError((error as Error).message))
+      if (savedCopy) {
+        const restored = await putCopyBack(
+          { engine, config, database: databaseName },
+          savedCopy,
+        )
+        console.log(
+          restored
+            ? chalk.green('  Your previous data was put back.')
+            : chalk.yellow(
+                '  Your previous data could not be put back completely.',
+              ),
+        )
+        console.log(chalk.gray(`  A copy of it is at: ${savedCopy}`))
+      }
+      if (isTempFile) await rm(backupPath, { force: true }).catch(() => {})
+      await pressEnterToContinue()
+      return
+    }
+    if (savedCopy) {
+      if (!classifyRestoreOutcome(result).hadObjectErrors) {
+        savedCopy = await finishCopy(savedCopy)
+      }
+      console.log(chalk.gray(`  Previous data kept at: ${savedCopy}`))
+    }
 
     if (result.code === 0) {
       restoreSpinner.succeed('Backup restored successfully')
@@ -1384,7 +1463,10 @@ export async function handleRestoreForContainer(
   // Redis uses numbered databases 0-15, so "create new" doesn't apply
   const isRedis = config.engine === 'redis'
   // One database per instance: nothing to choose, drop or create
-  const isSingleDatabase = isRedis || config.engine === 'libsql'
+  const isSingleDatabase =
+    isRedis ||
+    config.engine === 'libsql' ||
+    WHOLE_INSTANCE_RESTORE_ENGINES.has(config.engine)
 
   // Restore mode selection
   type RestoreMode = 'new' | 'replace' | '__back__'
