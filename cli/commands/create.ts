@@ -1,6 +1,5 @@
 import { Command } from 'commander'
 import { existsSync } from 'fs'
-import { rm } from 'fs/promises'
 import chalk from 'chalk'
 import { containerManager } from '../../core/container-manager'
 import { portManager } from '../../core/port-manager'
@@ -15,8 +14,6 @@ import {
 } from '../ui/prompts'
 import { createSpinner } from '../ui/spinner'
 import { header, connectionBox } from '../ui/theme'
-import { tmpdir } from 'os'
-import { join } from 'path'
 import {
   getMissingDependencies,
   clientToolCheckRequired,
@@ -30,7 +27,11 @@ import {
   exitWithError,
   logWarning,
 } from '../../core/error-handler'
-import { registerTempDump, releaseTempDump } from '../../core/temp-dump-cleanup'
+import {
+  registerTempDump,
+  removeTempDump,
+  tempDumpPathFor,
+} from '../../core/temp-dump-cleanup'
 import {
   classifyRestoreOutcome,
   restoreDiagnosticsJson,
@@ -1202,8 +1203,7 @@ export const createCommand = new Command('create')
           let backupPath = ''
 
           if (restoreType === 'connection') {
-            const timestamp = Date.now()
-            tempDumpPath = join(tmpdir(), `spindb-dump-${timestamp}.dump`)
+            tempDumpPath = tempDumpPathFor('.dump')
             // A SIGTERM at a supervisor's deadline skips the `finally` below,
             // so the partial dump needs its own removal path.
             registerTempDump(tempDumpPath)
@@ -1452,14 +1452,7 @@ export const createCommand = new Command('create')
 
         return exitWithError({ message: e.message, json: options.json })
       } finally {
-        if (tempDumpPath) {
-          try {
-            await rm(tempDumpPath, { force: true })
-          } catch {
-            // Ignore cleanup errors
-          }
-          releaseTempDump(tempDumpPath)
-        }
+        if (tempDumpPath) removeTempDump(tempDumpPath)
       }
     },
   )

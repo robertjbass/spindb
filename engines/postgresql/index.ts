@@ -1,3 +1,8 @@
+import {
+  breaksAsArgument,
+  psqlScript,
+  withSqlFile,
+} from '../../core/windows-sql'
 import { join } from 'path'
 import { spawn, exec, type SpawnOptions } from 'child_process'
 import { promisify } from 'util'
@@ -1287,6 +1292,12 @@ export class PostgreSQLEngine extends BaseEngine {
       quiet?: boolean
     },
   ): Promise<void> {
+    if (options.sql && breaksAsArgument(options.sql)) {
+      return withSqlFile(psqlScript(options.sql), (file) =>
+        this.runScript(container, { ...options, sql: undefined, file }),
+      )
+    }
+
     const { port } = container
     const db = options.database || container.database || 'postgres'
     const psqlPath = await this.getPsqlPath()
@@ -1367,6 +1378,8 @@ export class PostgreSQLEngine extends BaseEngine {
     const host = options?.host ?? '127.0.0.1'
     const user = options?.username || defaults.superuser
 
+    const useStdin = breaksAsArgument(query)
+
     // Use --csv for machine-readable output
     const args = [
       '-X', // Skip ~/.psqlrc to ensure deterministic CSV output
@@ -1379,12 +1392,12 @@ export class PostgreSQLEngine extends BaseEngine {
       '-d',
       db,
       '--csv',
-      '-c',
-      query,
+      ...(useStdin ? ['-f', '-'] : ['-c', query]),
     ]
 
     // Pass password and SSL mode via env for remote containers
     const env = { ...process.env }
+    if (useStdin) env.PGCLIENTENCODING = 'UTF8'
     if (options?.password) {
       env.PGPASSWORD = options.password
     }
@@ -1397,6 +1410,8 @@ export class PostgreSQLEngine extends BaseEngine {
         stdio: ['pipe', 'pipe', 'pipe'],
         env,
       })
+
+      if (useStdin) proc.stdin?.end(psqlScript(query))
 
       let stdout = ''
       let stderr = ''

@@ -33,15 +33,16 @@ type HranaPipelineResponse = {
  *
  * @param port - The HTTP port sqld is listening on
  * @param sql - SQL statement to execute
- * @param options - Optional settings: timeoutMs (default: 30s), authToken (JWT Bearer token)
+ * @param options - Optional settings: timeoutMs (default: 30s), authToken (JWT Bearer token),
+ *   baseUrl (another server's address, in place of 127.0.0.1 and the port)
  */
 export async function libsqlQuery(
   port: number,
   sql: string,
-  options?: { timeoutMs?: number; authToken?: string },
+  options?: { timeoutMs?: number; authToken?: string; baseUrl?: string },
 ): Promise<HranaResult> {
   const timeoutMs = options?.timeoutMs ?? 30000
-  const url = `http://127.0.0.1:${port}/v2/pipeline`
+  const url = `${options?.baseUrl ?? `http://127.0.0.1:${port}`}/v2/pipeline`
 
   const controller = new AbortController()
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs)

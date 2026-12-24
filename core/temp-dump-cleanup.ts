@@ -1,5 +1,7 @@
 import type { ChildProcess } from 'node:child_process'
 import { rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { basename, join } from 'node:path'
 import { logDebug } from './error-handler'
 
 /**
@@ -40,8 +42,39 @@ const pendingChildren = new Set<ChildProcess>()
 let handlersInstalled = false
 let terminating = false
 
+const DUMP_PREFIX = 'spindb-dump-'
+
+/**
+ * Where a `--from-url` copy goes. Layerbase Cloud follows an import's progress
+ * through `spindb-dump-*.dump*`, and some engines recognize a backup by its
+ * extension, so the name carries both.
+ */
+export function tempDumpPathFor(extension: string): string {
+  const suffix = extension === '.dump' ? '' : extension
+  return join(tmpdir(), `${DUMP_PREFIX}${Date.now()}.dump${suffix}`)
+}
+
+/** The dump and the files engines write beside it (libSQL, TypeDB). */
+function filesOf(path: string): string[] {
+  if (!basename(path).startsWith(DUMP_PREFIX)) return [path]
+  const base = path.replace(/\.typeql$/, '')
+  return [path, `${path}.sql`, `${base}-schema.typeql`, `${base}-data.typeql`]
+}
+
+/** Remove a dump made at `tempDumpPathFor`, and stop tracking it. */
+export function removeTempDump(path: string): void {
+  for (const file of filesOf(path)) {
+    try {
+      rmSync(file, { recursive: true, force: true })
+    } catch (error) {
+      logDebug(`Failed to remove temp dump ${file}: ${String(error)}`)
+    }
+  }
+  pendingDumps.delete(path)
+}
+
 function removePendingDumps(): void {
-  for (const path of pendingDumps) {
+  for (const path of [...pendingDumps].flatMap(filesOf)) {
     try {
       rmSync(path, { recursive: true, force: true })
     } catch (error) {
@@ -67,6 +100,13 @@ function killPendingChildren(signal: TerminationSignal): void {
 function installHandlers(): void {
   if (handlersInstalled) return
   handlersInstalled = true
+
+  // process.exit() after a failed restore skips the caller's `finally`.
+  process.on('exit', () => {
+    for (const path of [...pendingDumps]) {
+      if (basename(path).startsWith(DUMP_PREFIX)) removeTempDump(path)
+    }
+  })
 
   for (const signal of TERMINATION_SIGNALS) {
     process.on(signal, () => {

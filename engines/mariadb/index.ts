@@ -3,6 +3,7 @@
  * Manages MariaDB database containers using pre-built binaries from hostdb
  */
 
+import { breaksAsArgument, withSqlFile } from '../../core/windows-sql'
 import { normalizeRemoteDumpDefiners } from '../../core/mysql-import-definers'
 import { spawn, exec, type SpawnOptions } from 'child_process'
 import { existsSync, createReadStream } from 'fs'
@@ -1183,6 +1184,12 @@ export class MariaDBEngine extends BaseEngine {
       quiet?: boolean
     },
   ): Promise<void> {
+    if (options.sql && breaksAsArgument(options.sql)) {
+      return withSqlFile(options.sql, (file) =>
+        this.runScript(container, { ...options, sql: undefined, file }),
+      )
+    }
+
     const { name, port } = container
     const db = options.database || container.database || 'mysql'
     assertValidDatabaseName(db)
@@ -1191,6 +1198,7 @@ export class MariaDBEngine extends BaseEngine {
     const auth = await this.getLocalAdminAuth(name)
 
     const args = ['-h', '127.0.0.1', '-P', String(port), '-u', auth.user, db]
+    if (isWindows()) args.push('--default-character-set=utf8mb4')
 
     if (options.sql) {
       args.push('-e', options.sql)
@@ -1264,6 +1272,8 @@ export class MariaDBEngine extends BaseEngine {
         : null
     const user = options?.username || localAuth?.user || engineDef.superuser
 
+    const useStdin = breaksAsArgument(query)
+
     // Use -B (batch mode) for tab-separated output
     const args = [
       '-h',
@@ -1274,8 +1284,9 @@ export class MariaDBEngine extends BaseEngine {
       user,
       '-B',
       db,
-      '-e',
-      query,
+      // On Windows the client otherwise answers in the console's code page.
+      ...(isWindows() ? ['--default-character-set=utf8mb4'] : []),
+      ...(useStdin ? [] : ['-e', query]),
     ]
 
     if (options?.ssl) {
@@ -1290,6 +1301,8 @@ export class MariaDBEngine extends BaseEngine {
         stdio: ['pipe', 'pipe', 'pipe'],
         env,
       })
+
+      if (useStdin) proc.stdin?.end(query)
 
       let stdout = ''
       let stderr = ''

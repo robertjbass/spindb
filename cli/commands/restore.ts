@@ -1,6 +1,5 @@
 import { Command } from 'commander'
 import { existsSync } from 'fs'
-import { rm } from 'fs/promises'
 import chalk from 'chalk'
 import { containerManager } from '../../core/container-manager'
 import { processManager } from '../../core/process-manager'
@@ -13,7 +12,6 @@ import {
 } from '../ui/prompts'
 import { createSpinner } from '../ui/spinner'
 import { uiSuccess, uiError, uiWarning } from '../ui/theme'
-import { tmpdir } from 'os'
 import { join } from 'path'
 import { paths } from '../../config/paths'
 import { getMissingDependencies } from '../../core/dependency-manager'
@@ -35,7 +33,11 @@ import {
   type RemoteDumpSourceInfo,
 } from '../../types'
 import { logDebug, describeThrown, SpinDBError } from '../../core/error-handler'
-import { registerTempDump, releaseTempDump } from '../../core/temp-dump-cleanup'
+import {
+  registerTempDump,
+  removeTempDump,
+  tempDumpPathFor,
+} from '../../core/temp-dump-cleanup'
 import {
   classifyRestoreOutcome,
   restoreDiagnosticsJson,
@@ -44,6 +46,11 @@ import {
   type RestoreOutcome,
 } from '../../core/restore-outcome'
 import { getEngineMetadata } from '../helpers'
+import { validateConnectionString } from './menu/validators'
+import {
+  getBackupExtension,
+  getDefaultFormat,
+} from '../../config/backup-formats'
 import {
   copyRedisKeyspace,
   type RedisCopyProgress,
@@ -315,54 +322,21 @@ export const restoreCommand = new Command('restore')
         }
 
         if (options.fromUrl) {
-          const isPgUrl =
-            options.fromUrl.startsWith('postgresql://') ||
-            options.fromUrl.startsWith('postgres://')
-          const isMysqlUrl = options.fromUrl.startsWith('mysql://')
           const isRedisUrl =
             options.fromUrl.startsWith('redis://') ||
             options.fromUrl.startsWith('rediss://')
 
-          if (engineName === 'postgresql' && !isPgUrl) {
-            const msg =
-              'Connection string must start with postgresql:// or postgres:// for PostgreSQL containers'
-            if (options.json) {
-              console.log(JSON.stringify({ error: msg }))
-            } else {
-              console.error(uiError(msg))
-            }
-            process.exit(1)
-          }
+          // The Redis copy below only speaks redis:// and rediss://.
+          const urlCheck =
+            isRedisLike && !isRedisUrl
+              ? 'Connection string must start with redis:// or rediss:// for Redis/Valkey containers'
+              : validateConnectionString(options.fromUrl, config.engine)
 
-          if (engineName === 'mysql' && !isMysqlUrl) {
-            const msg =
-              'Connection string must start with mysql:// for MySQL containers'
+          if (urlCheck !== true) {
             if (options.json) {
-              console.log(JSON.stringify({ error: msg }))
+              console.log(JSON.stringify({ error: urlCheck }))
             } else {
-              console.error(uiError(msg))
-            }
-            process.exit(1)
-          }
-
-          if (isRedisLike && !isRedisUrl) {
-            const msg =
-              'Connection string must start with redis:// or rediss:// for Redis/Valkey containers'
-            if (options.json) {
-              console.log(JSON.stringify({ error: msg }))
-            } else {
-              console.error(uiError(msg))
-            }
-            process.exit(1)
-          }
-
-          if (!isPgUrl && !isMysqlUrl && !isRedisUrl) {
-            const msg =
-              'Connection string must start with postgresql://, postgres://, mysql://, redis://, or rediss://'
-            if (options.json) {
-              console.log(JSON.stringify({ error: msg }))
-            } else {
-              console.error(uiError(msg))
+              console.error(uiError(urlCheck))
             }
             process.exit(1)
           }
@@ -503,8 +477,12 @@ export const restoreCommand = new Command('restore')
             return
           }
 
-          const timestamp = Date.now()
-          tempDumpPath = join(tmpdir(), `spindb-dump-${timestamp}.dump`)
+          // Some engines recognize a backup by its file extension.
+          const extension = getBackupExtension(
+            config.engine,
+            getDefaultFormat(config.engine),
+          )
+          tempDumpPath = tempDumpPathFor(extension)
           // A SIGTERM at a supervisor's deadline skips the `finally` below, so
           // the partial dump needs its own removal path.
           registerTempDump(tempDumpPath)
@@ -847,7 +825,7 @@ export const restoreCommand = new Command('restore')
 
             try {
               await engine.prepareRestore(config)
-              await engine.dropDatabase(config, databaseName)
+              await engine.clearDatabase(config, databaseName)
               // Don't remove from tracking - the database name stays the same
               // and addDatabase() is idempotent, so tracking remains valid
               dropSpinner.succeed(`Dropped database "${databaseName}"`)
@@ -863,6 +841,13 @@ export const restoreCommand = new Command('restore')
               // with nothing to go on.
               const thrown = describeThrown(dropErr)
               const message = `Failed to drop database "${databaseName}": ${thrown.message}`
+              // Some engines remove data in steps, so part may be gone already.
+              const restored = previousDataPath
+                ? await putCopyBack(
+                    { engine, config, database: databaseName },
+                    previousDataPath,
+                  )
+                : undefined
               if (options.json) {
                 console.log(
                   JSON.stringify({
@@ -870,6 +855,12 @@ export const restoreCommand = new Command('restore')
                     ...(thrown.name ? { errorName: thrown.name } : {}),
                     ...(thrown.code ? { errorCode: thrown.code } : {}),
                     phase: 'drop-target',
+                    ...(previousDataPath
+                      ? {
+                          previousData: previousDataPath,
+                          previousDataRestored: restored,
+                        }
+                      : {}),
                   }),
                 )
               } else {
@@ -878,6 +869,18 @@ export const restoreCommand = new Command('restore')
                   uiError(`Failed to drop database "${databaseName}"`),
                 )
                 console.error(chalk.gray(`  ${thrown.message}`))
+                if (previousDataPath) {
+                  console.error(
+                    restored
+                      ? '  Your data is as it was before.'
+                      : chalk.yellow(
+                          '  Check your data. Part of it may be missing.',
+                        ),
+                  )
+                  console.error(
+                    chalk.gray(`  A copy of it is at: ${previousDataPath}`),
+                  )
+                }
               }
               process.exit(1)
             }
@@ -943,7 +946,7 @@ export const restoreCommand = new Command('restore')
                   description: `Drop database "${databaseName}"`,
                   execute: async () => {
                     try {
-                      await engine.dropDatabase(config, databaseName)
+                      await engine.clearDatabase(config, databaseName)
                       logDebug(
                         `Rolled back: dropped database "${databaseName}"`,
                       )
@@ -1246,14 +1249,7 @@ export const restoreCommand = new Command('restore')
         }
         process.exit(1)
       } finally {
-        if (tempDumpPath) {
-          try {
-            await rm(tempDumpPath, { force: true })
-          } catch {
-            // Ignore cleanup errors
-          }
-          releaseTempDump(tempDumpPath)
-        }
+        if (tempDumpPath) removeTempDump(tempDumpPath)
       }
     },
   )

@@ -1,9 +1,8 @@
 import chalk from 'chalk'
 import inquirer from 'inquirer'
 import { existsSync } from 'fs'
-import { rm, mkdir } from 'fs/promises'
+import { mkdir } from 'fs/promises'
 import { join } from 'path'
-import { tmpdir } from 'os'
 import { containerManager } from '../../../core/container-manager'
 import { getMissingDependencies } from '../../../core/dependency-manager'
 import { platformService } from '../../../core/platform-service'
@@ -56,9 +55,8 @@ import {
 } from '../../ui/theme'
 import { getEngineIcon, getPageSize } from '../../constants'
 import {
-  Engine,
+  type Engine,
   WHOLE_INSTANCE_RESTORE_ENGINES,
-  assertExhaustive,
   restoreCreatesDatabase,
   type ContainerConfig,
   type RestoreResult,
@@ -71,8 +69,12 @@ import {
   putCopyBack,
   saveCopyBeforeRestore,
 } from '../../../core/restore-safety'
-import { registerTempDump } from '../../../core/temp-dump-cleanup'
-import { validateTypedbConnectionString } from './validators'
+import {
+  registerTempDump,
+  removeTempDump,
+  tempDumpPathFor,
+} from '../../../core/temp-dump-cleanup'
+import { validateConnectionString } from './validators'
 
 // Strip surrounding quotes from paths (handles drag-and-drop paths)
 function stripQuotes(path: string): string {
@@ -105,165 +107,6 @@ function maskConnectionStringPassword(connectionString: string): string {
       return connectionString
     }
   }
-}
-
-/**
- * Validate a connection string for the given engine.
- * Returns true if valid, or an error message string if invalid.
- *
- * Empty input is intentionally allowed (returns true) to support the
- * "press Enter to go back" UX pattern. Callers must check for empty
- * input after the prompt returns (e.g., `if (!connectionString.trim()) return`).
- */
-function validateConnectionString(
-  input: string,
-  engine: Engine,
-): true | string {
-  // Allow empty input for "press Enter to go back" UX - callers handle this case
-  if (!input) return true
-
-  switch (engine) {
-    case Engine.PostgreSQL:
-      if (
-        !input.startsWith('postgresql://') &&
-        !input.startsWith('postgres://')
-      ) {
-        return 'Connection string must start with postgresql:// or postgres://'
-      }
-      break
-    case Engine.MySQL:
-      if (!input.startsWith('mysql://')) {
-        return 'Connection string must start with mysql://'
-      }
-      break
-    case Engine.MariaDB:
-      if (!input.startsWith('mysql://') && !input.startsWith('mariadb://')) {
-        return 'Connection string must start with mysql:// or mariadb://'
-      }
-      break
-    case Engine.MongoDB:
-    case Engine.DocumentDB:
-    case Engine.FerretDB:
-      if (
-        !input.startsWith('mongodb://') &&
-        !input.startsWith('mongodb+srv://')
-      ) {
-        return 'Connection string must start with mongodb:// or mongodb+srv://'
-      }
-      break
-    case Engine.Redis:
-      if (!input.startsWith('redis://') && !input.startsWith('rediss://')) {
-        return 'Connection string must start with redis:// or rediss://'
-      }
-      break
-    case Engine.Valkey:
-      if (
-        !input.startsWith('redis://') &&
-        !input.startsWith('rediss://') &&
-        !input.startsWith('valkey://') &&
-        !input.startsWith('valkeys://')
-      ) {
-        return 'Connection string must start with redis://, rediss://, valkey://, or valkeys://'
-      }
-      break
-    case Engine.ClickHouse:
-      if (
-        !input.startsWith('clickhouse://') &&
-        !input.startsWith('http://') &&
-        !input.startsWith('https://')
-      ) {
-        return 'Connection string must start with clickhouse://, http://, or https://'
-      }
-      break
-    case Engine.Qdrant:
-      if (
-        !input.startsWith('qdrant://') &&
-        !input.startsWith('http://') &&
-        !input.startsWith('https://')
-      ) {
-        return 'Connection string must start with qdrant://, http://, or https://'
-      }
-      break
-    case Engine.Meilisearch:
-      if (
-        !input.startsWith('meilisearch://') &&
-        !input.startsWith('http://') &&
-        !input.startsWith('https://')
-      ) {
-        return 'Connection string must start with meilisearch://, http://, or https://'
-      }
-      break
-    case Engine.CouchDB:
-      if (
-        !input.startsWith('couchdb://') &&
-        !input.startsWith('http://') &&
-        !input.startsWith('https://')
-      ) {
-        return 'Connection string must start with couchdb://, http://, or https://'
-      }
-      break
-    case Engine.CockroachDB:
-      if (
-        !input.startsWith('postgresql://') &&
-        !input.startsWith('postgres://')
-      ) {
-        return 'Connection string must start with postgresql:// or postgres://'
-      }
-      break
-    case Engine.SurrealDB:
-      if (
-        !input.startsWith('surrealdb://') &&
-        !input.startsWith('ws://') &&
-        !input.startsWith('wss://') &&
-        !input.startsWith('http://') &&
-        !input.startsWith('https://')
-      ) {
-        return 'Connection string must start with surrealdb://, ws://, wss://, http://, or https://'
-      }
-      break
-    case Engine.QuestDB:
-      // QuestDB uses PostgreSQL wire protocol
-      if (
-        !input.startsWith('postgresql://') &&
-        !input.startsWith('postgres://')
-      ) {
-        return 'Connection string must start with postgresql:// or postgres://'
-      }
-      break
-    case Engine.TypeDB:
-      {
-        const typedbError = validateTypedbConnectionString(input)
-        if (typedbError) return typedbError
-      }
-      break
-    case Engine.InfluxDB:
-      if (
-        !input.startsWith('influxdb://') &&
-        !input.startsWith('http://') &&
-        !input.startsWith('https://')
-      ) {
-        return 'Connection string must start with influxdb://, http://, or https://'
-      }
-      break
-    case Engine.Weaviate:
-      if (!input.startsWith('http://') && !input.startsWith('https://')) {
-        return 'Connection string must start with http:// or https://'
-      }
-      break
-    case Engine.TigerBeetle:
-      return 'TigerBeetle does not support remote dumps (custom binary protocol)'
-    case Engine.LibSQL:
-      if (!input.startsWith('http://') && !input.startsWith('https://')) {
-        return 'Connection string must start with http:// or https://'
-      }
-      break
-    case Engine.SQLite:
-    case Engine.DuckDB:
-      return 'File-based engines do not support remote connection strings'
-    default:
-      assertExhaustive(engine)
-  }
-  return true
 }
 
 /**
@@ -582,16 +425,11 @@ export async function handleRestore(): Promise<void> {
 
       const engine = getEngine(config.engine)
 
-      const timestamp = Date.now()
-      const defaultFormat = getDefaultFormat(config.engine as Engine)
       const dumpExtension = getBackupExtension(
-        config.engine as Engine,
-        defaultFormat,
+        config.engine,
+        getDefaultFormat(config.engine),
       )
-      const tempDumpPath = join(
-        tmpdir(),
-        `spindb-dump-${timestamp}${dumpExtension}`,
-      )
+      const tempDumpPath = tempDumpPathFor(dumpExtension)
       // Ctrl-C during a long remote dump skips every cleanup path below.
       // Removal is force-based, so a path this handler already deleted stays
       // harmless in the registry.
@@ -644,11 +482,7 @@ export async function handleRestore(): Promise<void> {
             }
             console.log()
 
-            try {
-              await rm(tempDumpPath, { force: true })
-            } catch {
-              // Ignore cleanup errors
-            }
+            removeTempDump(tempDumpPath)
 
             await pressEnterToContinue()
             return
@@ -698,11 +532,7 @@ export async function handleRestore(): Promise<void> {
             console.log()
           }
 
-          try {
-            await rm(tempDumpPath, { force: true })
-          } catch {
-            // Ignore cleanup errors
-          }
+          removeTempDump(tempDumpPath)
 
           await pressEnterToContinue()
           return
@@ -882,7 +712,7 @@ export async function handleRestore(): Promise<void> {
           if (error instanceof SpinDBError && error.suggestion) {
             console.log(chalk.yellow(`  ${error.suggestion}`))
           }
-          if (isTempFile) await rm(backupPath, { force: true }).catch(() => {})
+          if (isTempFile) removeTempDump(backupPath)
           await pressEnterToContinue()
           return
         }
@@ -895,11 +725,25 @@ export async function handleRestore(): Promise<void> {
         dropSpinner.start()
 
         try {
-          await engine.dropDatabase(config, databaseName)
+          await engine.clearDatabase(config, databaseName)
           dropSpinner.succeed(`Dropped database "${databaseName}"`)
         } catch (error) {
           dropSpinner.fail(`Failed to drop database "${databaseName}"`)
           console.log(uiError((error as Error).message))
+          if (savedCopy) {
+            // Some engines remove data in steps, so part may be gone already.
+            const restored = await putCopyBack(
+              { engine, config, database: databaseName },
+              savedCopy,
+            )
+            console.log(
+              restored
+                ? chalk.green('  Your data is as it was before.')
+                : chalk.yellow('  Check your data. Part of it may be missing.'),
+            )
+            console.log(chalk.gray(`  A copy of it is at: ${savedCopy}`))
+          }
+          if (isTempFile) removeTempDump(backupPath)
           await pressEnterToContinue()
           return
         }
@@ -971,7 +815,7 @@ export async function handleRestore(): Promise<void> {
         )
         console.log(chalk.gray(`  A copy of it is at: ${savedCopy}`))
       }
-      if (isTempFile) await rm(backupPath, { force: true }).catch(() => {})
+      if (isTempFile) removeTempDump(backupPath)
       await pressEnterToContinue()
       return
     }
@@ -1001,7 +845,7 @@ export async function handleRestore(): Promise<void> {
 
         console.log(chalk.yellow('Cleaning up failed database...'))
         try {
-          await engine.dropDatabase(config, databaseName)
+          await engine.clearDatabase(config, databaseName)
           console.log(chalk.gray(`✓ Removed database "${databaseName}"`))
         } catch {
           console.log(
@@ -1095,11 +939,7 @@ export async function handleRestore(): Promise<void> {
     }
 
     if (isTempFile) {
-      try {
-        await rm(backupPath, { force: true })
-      } catch {
-        // Ignore cleanup errors
-      }
+      removeTempDump(backupPath)
     }
 
     await pressEnterToContinue()
@@ -1368,16 +1208,11 @@ export async function handleRestoreForContainer(
       return
     }
 
-    const timestamp = Date.now()
-    const defaultFormat = getDefaultFormat(config.engine as Engine)
     const dumpExtension = getBackupExtension(
-      config.engine as Engine,
-      defaultFormat,
+      config.engine,
+      getDefaultFormat(config.engine),
     )
-    const tempDumpPath = join(
-      tmpdir(),
-      `spindb-dump-${timestamp}${dumpExtension}`,
-    )
+    const tempDumpPath = tempDumpPathFor(dumpExtension)
     // Ctrl-C during a long remote dump skips every cleanup path below.
     registerTempDump(tempDumpPath)
 
@@ -1449,7 +1284,7 @@ export async function handleRestoreForContainer(
     const confirmed = await promptConfirm('Continue with restore?', true)
     if (!confirmed) {
       if (isTempFile) {
-        await rm(backupPath, { force: true }).catch(() => {})
+        removeTempDump(backupPath)
       }
       return
     }
@@ -1512,7 +1347,7 @@ export async function handleRestoreForContainer(
 
   if (restoreMode === '__back__') {
     if (isTempFile) {
-      await rm(backupPath, { force: true }).catch(() => {})
+      removeTempDump(backupPath)
     }
     return
   }
@@ -1536,7 +1371,7 @@ export async function handleRestoreForContainer(
     })
     if (!result) {
       if (isTempFile) {
-        await rm(backupPath, { force: true }).catch(() => {})
+        removeTempDump(backupPath)
       }
       return
     }
@@ -1561,7 +1396,7 @@ export async function handleRestoreForContainer(
       createDbSpinner.fail('Failed to create database')
       console.log(uiError(e.message))
       if (isTempFile) {
-        await rm(backupPath, { force: true }).catch(() => {})
+        removeTempDump(backupPath)
       }
       await pressEnterToContinue()
       return
@@ -1604,7 +1439,7 @@ export async function handleRestoreForContainer(
     )
     if (!confirmed) {
       if (isTempFile) {
-        await rm(backupPath, { force: true }).catch(() => {})
+        removeTempDump(backupPath)
       }
       return
     }

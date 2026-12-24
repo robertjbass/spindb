@@ -132,71 +132,72 @@ export type RestoreOptions = {
   database: string
 }
 
-/**
- * Parse SQL VALUES clause into an array of string values.
- * Handles SQL string escaping ('' for embedded single quotes).
- *
- * NOTE: The `if (trimmed)` check on comma is intentional. Quoted strings push
- * their value when the closing quote is encountered, leaving `current` empty.
- * The subsequent comma separator sees that empty `current` and correctly skips
- * it — it's a delimiter between quoted values, not an empty field. The backup
- * code (backup.ts) never produces truly empty values (always NULL, numbers,
- * booleans, or quoted strings), so this is safe. Do NOT change to always-push
- * without also fixing the quoted-string-then-comma double-push problem.
- */
-function parseSqlValues(valuesStr: string): string[] {
-  const values: string[] = []
-  let current = ''
-  let inString = false
+type SqlValue = { text: string; isText: boolean }
 
-  for (let i = 0; i < valuesStr.length; i++) {
-    const ch = valuesStr[i]
+/** Read the INSERT statements of a backup, in order. */
+export function* readInserts(
+  sql: string,
+): Generator<{ table: string; columns: string[]; values: SqlValue[] }> {
+  let at = 0
 
-    if (inString) {
-      if (ch === "'" && valuesStr[i + 1] === "'") {
-        // Escaped single quote
-        current += "'"
-        i++
-      } else if (ch === "'") {
-        // End of string
-        inString = false
-        values.push(current)
-        current = ''
-      } else {
-        current += ch
-      }
-    } else {
-      if (ch === "'") {
-        inString = true
-        current = ''
-      } else if (ch === ',') {
-        const trimmed = current.trim()
-        if (trimmed) {
-          values.push(trimmed)
-        }
-        current = ''
-      } else {
-        current += ch
-      }
-    }
+  function fail(): never {
+    const line = sql.slice(0, at).split('\n').length
+    throw new Error(`Could not read the INSERT statement on line ${line}.`)
+  }
+  function skip(pattern: RegExp): string | null {
+    pattern.lastIndex = at
+    const match = pattern.exec(sql)
+    if (!match) return null
+    at = pattern.lastIndex
+    return match[0]
+  }
+  function quoted(pattern: RegExp, quote: string): string | null {
+    const raw = skip(pattern)
+    return raw && raw.slice(1, -1).replaceAll(quote + quote, quote)
+  }
+  function list<T>(readItem: () => T | null): T[] {
+    if (!skip(/\s*\(\s*/y)) fail()
+    const items: T[] = []
+    do items.push(readItem() ?? fail())
+    while (skip(/\s*,\s*/y))
+    if (!skip(/\s*\)/y)) fail()
+    return items
+  }
+  const name = () => quoted(/"(?:[^"]|"")*"/y, '"')
+  function value(): SqlValue | null {
+    const text = quoted(/'(?:[^']|'')*'/y, "'")
+    if (text !== null) return { text, isText: true }
+    const bare = skip(/[^\s,()']+/y)
+    return bare === null ? null : { text: bare, isText: false }
   }
 
-  const trimmed = current.trim()
-  if (trimmed) {
-    values.push(trimmed)
+  while (at < sql.length) {
+    if (skip(/\s+/y) || skip(/--[^\n]*/y)) continue
+    if (!skip(/INSERT INTO /iy)) fail()
+    const table = name() ?? fail()
+    const columns = list(name)
+    if (!skip(/\s*VALUES/iy)) fail()
+    const values = list(value)
+    if (!skip(/\s*;/y) || values.length !== columns.length) fail()
+    yield { table, columns, values }
   }
-
-  return values
 }
 
-/**
- * Convert parsed INSERT data to InfluxDB line protocol format.
- * Format: measurement,tag1=val1 field1="val1",field2="val2" timestamp_ns
- *
- * Tag columns (from backup metadata) become line protocol tags,
- * remaining columns become fields. This preserves the original schema
- * so that records with the same timestamp remain distinct.
- */
+/** Nanoseconds since 1970. InfluxDB writes UTC times without a time zone. */
+export function toNanoseconds(time: string): bigint {
+  const match =
+    /^(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:?\d\d)?$/.exec(
+      time,
+    )
+  const ms = match
+    ? Date.parse(`${match[1]}T${match[2]}${match[4] ?? 'Z'}`)
+    : NaN
+  if (!match || Number.isNaN(ms)) {
+    throw new Error(`Could not read the time "${time}" in the backup.`)
+  }
+  return BigInt(ms) * 1_000_000n + BigInt((match[3] ?? '').padEnd(9, '0'))
+}
+
 /**
  * Encode a SQL value as an InfluxDB line protocol field value.
  * - Booleans: unquoted (true/false)
@@ -222,56 +223,41 @@ export function encodeFieldValue(val: string): string {
   return `"${escaped}"`
 }
 
-function toLineProtocol(
-  table: string,
-  columns: string[],
-  values: string[],
-  tagColumns: Set<string>,
+/** A field with the type the column had. Older backups do not have the types. */
+function encodeField({ text, isText }: SqlValue, type?: string): string {
+  if (isText) return `"${text.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+  if (type === 'Float64') return text
+  if (type === 'Int64') return `${text}i`
+  if (type === 'UInt64') return `${text}u`
+  return encodeFieldValue(text)
+}
+
+/** One row as `table,tag=value field=value time`, or null if it has no fields. */
+export function toLineProtocol(
+  row: { table: string; columns: string[]; values: SqlValue[] },
+  types: Record<string, string>,
 ): string | null {
+  const typeOf = (column: string) =>
+    Object.hasOwn(types, column) ? types[column] : undefined
+  const escape = (text: string) => text.replace(/[\\ ,=]/g, '\\$&')
   const tags: string[] = []
   const fields: string[] = []
-  let timestampNs = ''
+  let time = ''
 
-  for (let i = 0; i < columns.length; i++) {
-    const col = columns[i]
-    const val = values[i]
-
-    if (!val || val === 'NULL') continue
-
-    if (col === 'time') {
-      const ms = new Date(val).getTime()
-      if (!isNaN(ms)) {
-        timestampNs = String(ms * 1_000_000)
-      } else {
-        logDebug(`Warning: unparseable timestamp value "${val}" in restore`)
-      }
-      continue
-    }
-
-    if (tagColumns.has(col)) {
-      // Tags: key=value (no quotes, escape spaces/commas/equals)
-      const escaped = val
-        .replace(/\\/g, '\\\\')
-        .replace(/ /g, '\\ ')
-        .replace(/,/g, '\\,')
-        .replace(/=/g, '\\=')
-      tags.push(`${col}=${escaped}`)
+  for (const [index, column] of row.columns.entries()) {
+    const value = row.values[index]
+    if (!value.isText && value.text === 'NULL') continue
+    if (column === 'time') {
+      time = ` ${toNanoseconds(value.text)}`
+    } else if (typeOf(column)?.includes('Dictionary')) {
+      if (value.text) tags.push(`,${escape(column)}=${escape(value.text)}`)
     } else {
-      fields.push(`${col}=${encodeFieldValue(val)}`)
+      fields.push(`${escape(column)}=${encodeField(value, typeOf(column))}`)
     }
   }
-
   if (fields.length === 0) return null
-
-  let line = table
-  if (tags.length > 0) {
-    line += `,${tags.join(',')}`
-  }
-  line += ` ${fields.join(',')}`
-  if (timestampNs) {
-    line += ` ${timestampNs}`
-  }
-  return line
+  const table = row.table.replace(/[\\ ,]/g, '\\$&')
+  return `${table}${tags.join('')} ${fields.join(',')}${time}`
 }
 
 /**
@@ -294,33 +280,33 @@ async function restoreSqlBackup(
 
   const content = await readFileAsync(backupPath, 'utf-8')
 
-  // Parse tag metadata from backup comments (-- Tags: col1, col2)
-  const tagsByTable = new Map<string, Set<string>>()
-  const tagsRegex = /-- Table: (\S+)\r?\n-- Tags: (.+)/g
-  let tagsMatch
-  while ((tagsMatch = tagsRegex.exec(content)) !== null) {
-    const table = tagsMatch[1]
-    const tags = new Set(tagsMatch[2].split(',').map((t) => t.trim()))
-    tagsByTable.set(table, tags)
+  const typesByTable = new Map<string, Record<string, string>>()
+  // Backups from SpinDB 0.84.1 and older only say which columns are tags.
+  for (const [, table, tags] of content.matchAll(
+    /^-- Table: (.+?)\r?\n-- Tags: (.+?)\r?$/gm,
+  )) {
+    typesByTable.set(
+      table,
+      Object.fromEntries(
+        tags.split(',').map((tag) => [tag.trim(), 'Dictionary']),
+      ),
+    )
+  }
+  for (const [, json] of content.matchAll(/^-- Columns: (\{.+\})\r?$/gm)) {
+    const { table, types } = JSON.parse(json) as {
+      table: string
+      types: Record<string, string>
+    }
+    typesByTable.set(table, types)
   }
 
-  // Parse INSERT INTO statements and convert to line protocol
-  const insertRegex =
-    /INSERT INTO "([^"]+)"\s*\(([^)]+)\)\s*VALUES\s*\((.+)\);/g
   const linesByTable = new Map<string, string[]>()
-
-  let match
-  while ((match = insertRegex.exec(content)) !== null) {
-    const table = match[1]
-    const columns = match[2].split(',').map((c) => c.trim().replace(/"/g, ''))
-    const values = parseSqlValues(match[3])
-    const tableTags = tagsByTable.get(table) ?? new Set<string>()
-    const line = toLineProtocol(table, columns, values, tableTags)
-
-    if (line) {
-      if (!linesByTable.has(table)) linesByTable.set(table, [])
-      linesByTable.get(table)!.push(line)
-    }
+  for (const row of readInserts(content)) {
+    const line = toLineProtocol(row, typesByTable.get(row.table) ?? {})
+    if (!line) continue
+    const lines = linesByTable.get(row.table) ?? []
+    lines.push(line)
+    linesByTable.set(row.table, lines)
   }
 
   logDebug(
@@ -336,7 +322,7 @@ async function restoreSqlBackup(
       const response = await influxdbApiRequest(
         port,
         'POST',
-        `/api/v3/write_lp?db=${encodeURIComponent(database)}`,
+        `/api/v3/write_lp?db=${encodeURIComponent(database)}&precision=nanosecond`,
         body,
         30000,
         token,

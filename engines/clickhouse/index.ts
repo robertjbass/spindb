@@ -1192,8 +1192,9 @@ export class ClickHouseEngine extends BaseEngine {
 
         const createResponse = await fetch(createUrl.toString(), { headers })
         if (!createResponse.ok) {
-          logWarning(`Could not get CREATE TABLE for ${table}`)
-          continue
+          throw new Error(
+            `HTTP ${createResponse.status} - ${await createResponse.text()}`,
+          )
         }
 
         let createStmt = (await createResponse.text()).trim()
@@ -1208,8 +1209,11 @@ export class ClickHouseEngine extends BaseEngine {
         lines.push(createStmt + ';')
         lines.push('')
       } catch (error) {
-        logWarning(`Could not get CREATE TABLE for ${table}: ${error}`)
-        continue
+        // A copy without this table would look complete.
+        throw new Error(
+          `Could not read the definition of table "${table}", so nothing was copied: ${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        )
       }
 
       // Export data using SQLInsert format
@@ -1223,9 +1227,7 @@ export class ClickHouseEngine extends BaseEngine {
         const dataResponse = await fetch(dataUrl.toString(), { headers })
         if (!dataResponse.ok) {
           const errorText = await dataResponse.text()
-          logWarning(
-            `Could not export data for ${table}: HTTP ${dataResponse.status} - ${errorText}`,
-          )
+          throw new Error(`HTTP ${dataResponse.status} - ${errorText}`)
         } else {
           const data = (await dataResponse.text()).trim()
           if (data) {
@@ -1240,7 +1242,10 @@ export class ClickHouseEngine extends BaseEngine {
           }
         }
       } catch (error) {
-        logWarning(`Could not export data for ${table}: ${error}`)
+        throw new Error(
+          `Could not read the rows of table "${table}", so nothing was copied: ${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        )
       }
     }
 
