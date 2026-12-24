@@ -31,9 +31,10 @@ describe('QuestDB Restore Module', () => {
 CREATE TABLE "a b" (v STRING);
 INSERT INTO "a b" VALUES ('it''s; CREATE TABLE kept (x INT); -- no');
 DROP TABLE Own; CREATE TABLE own (x INT);
+CREATE TABLE twice (x INT); DROP TABLE twice; CREATE TABLE twice (x INT);
 create table if not exists 'c' (x INT);
 CREATE TABLE trades東京 (x INT)`
-    const tables = ['a b', 'c', 'trades東京']
+    const tables = ['a b', 'twice', 'c', 'trades東京']
     nodeAssert.deepEqual(await tablesInDump([dump]), tables)
     // The same in pieces of one character, as a file can be split anywhere.
     nodeAssert.deepEqual(await tablesInDump([...dump]), tables)

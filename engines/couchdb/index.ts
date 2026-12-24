@@ -1670,7 +1670,7 @@ export class CouchDBEngine extends BaseEngine {
       const docsResponse = await remoteCouchDBRequest(
         baseUrl,
         'GET',
-        `/${encodeURIComponent(dbName)}/_all_docs?include_docs=true`,
+        `/${encodeURIComponent(dbName)}/_all_docs?include_docs=true&attachments=true`,
         headers,
         undefined,
         300000, // 5 minutes for large databases
@@ -1690,15 +1690,9 @@ export class CouchDBEngine extends BaseEngine {
           ?.map((row) => row.doc)
           .filter((doc): doc is unknown => doc !== undefined) || []
 
-      // Filter out design documents
-      const userDocs = docs.filter((doc) => {
-        const d = doc as { _id?: string }
-        return d._id && !d._id.startsWith('_design/')
-      })
-
       backup.databases.push({
         name: dbName,
-        docs: userDocs,
+        docs,
       })
     }
 

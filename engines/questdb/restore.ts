@@ -107,14 +107,14 @@ export function parseConnectionString(connectionString: string): {
 }
 
 /**
- * The tables a dump creates and does not drop itself. Reads it in pieces: a
+ * The tables a dump creates without dropping them first. Reads it in pieces: a
  * dump can be larger than the longest string Node can hold.
  */
 export async function tablesInDump(
   chunks: AsyncIterable<string> | Iterable<string>,
 ): Promise<string[]> {
-  const created = new Map<string, string>()
-  const dropped = new Set<string>()
+  // Each table's name, or null when the dump drops it before creating it.
+  const tables = new Map<string, string | null>()
   // The start of the current statement, without comments.
   let head = ''
   // The quote or comment being read: ' " - *
@@ -129,8 +129,9 @@ export async function tablesInDump(
     if (!match) return
     const name = match[2] ?? match[3] ?? match[4]
     // QuestDB table names ignore case.
-    if (match[1].toUpperCase() === 'DROP') dropped.add(name.toLowerCase())
-    else created.set(name.toLowerCase(), name)
+    const key = name.toLowerCase()
+    if (tables.has(key)) return
+    tables.set(key, match[1].toUpperCase() === 'DROP' ? null : name)
   }
 
   for await (const chunk of chunks) {
@@ -166,9 +167,7 @@ export async function tablesInDump(
     }
   }
   endStatement()
-  return [...created]
-    .filter(([key]) => !dropped.has(key))
-    .map(([, name]) => name)
+  return [...tables.values()].filter((name) => name !== null)
 }
 
 export type RestoreOptions = {
