@@ -133,6 +133,8 @@ export async function createSqlBackup(
     `-- Server port: ${port}`,
     `-- Date: ${new Date().toISOString()}`,
     '',
+    // Without a write, sqlite3 leaves an empty file for an empty database.
+    'PRAGMA user_version = 0;',
     'BEGIN TRANSACTION;',
     '',
   ]

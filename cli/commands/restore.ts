@@ -1,6 +1,5 @@
 import { Command } from 'commander'
 import { existsSync } from 'fs'
-import { rm } from 'fs/promises'
 import chalk from 'chalk'
 import { containerManager } from '../../core/container-manager'
 import { processManager } from '../../core/process-manager'
@@ -13,7 +12,6 @@ import {
 } from '../ui/prompts'
 import { createSpinner } from '../ui/spinner'
 import { uiSuccess, uiError, uiWarning } from '../ui/theme'
-import { tmpdir } from 'os'
 import { join } from 'path'
 import { paths } from '../../config/paths'
 import { getMissingDependencies } from '../../core/dependency-manager'
@@ -35,7 +33,11 @@ import {
   type RemoteDumpSourceInfo,
 } from '../../types'
 import { logDebug, describeThrown, SpinDBError } from '../../core/error-handler'
-import { registerTempDump, releaseTempDump } from '../../core/temp-dump-cleanup'
+import {
+  registerTempDump,
+  removeTempDump,
+  tempDumpPathFor,
+} from '../../core/temp-dump-cleanup'
 import {
   classifyRestoreOutcome,
   restoreDiagnosticsJson,
@@ -475,13 +477,12 @@ export const restoreCommand = new Command('restore')
             return
           }
 
-          const timestamp = Date.now()
           // Some engines recognize a backup by its file extension.
           const extension = getBackupExtension(
             config.engine,
             getDefaultFormat(config.engine),
           )
-          tempDumpPath = join(tmpdir(), `spindb-dump-${timestamp}${extension}`)
+          tempDumpPath = tempDumpPathFor(extension)
           // A SIGTERM at a supervisor's deadline skips the `finally` below, so
           // the partial dump needs its own removal path.
           registerTempDump(tempDumpPath)
@@ -840,6 +841,13 @@ export const restoreCommand = new Command('restore')
               // with nothing to go on.
               const thrown = describeThrown(dropErr)
               const message = `Failed to drop database "${databaseName}": ${thrown.message}`
+              // Some engines remove data in steps, so part may be gone already.
+              const restored = previousDataPath
+                ? await putCopyBack(
+                    { engine, config, database: databaseName },
+                    previousDataPath,
+                  )
+                : undefined
               if (options.json) {
                 console.log(
                   JSON.stringify({
@@ -847,6 +855,12 @@ export const restoreCommand = new Command('restore')
                     ...(thrown.name ? { errorName: thrown.name } : {}),
                     ...(thrown.code ? { errorCode: thrown.code } : {}),
                     phase: 'drop-target',
+                    ...(previousDataPath
+                      ? {
+                          previousData: previousDataPath,
+                          previousDataRestored: restored,
+                        }
+                      : {}),
                   }),
                 )
               } else {
@@ -855,6 +869,18 @@ export const restoreCommand = new Command('restore')
                   uiError(`Failed to drop database "${databaseName}"`),
                 )
                 console.error(chalk.gray(`  ${thrown.message}`))
+                if (previousDataPath) {
+                  console.error(
+                    restored
+                      ? '  Your data is as it was before.'
+                      : chalk.yellow(
+                          '  Check your data. Part of it may be missing.',
+                        ),
+                  )
+                  console.error(
+                    chalk.gray(`  A copy of it is at: ${previousDataPath}`),
+                  )
+                }
               }
               process.exit(1)
             }
@@ -1223,14 +1249,7 @@ export const restoreCommand = new Command('restore')
         }
         process.exit(1)
       } finally {
-        if (tempDumpPath) {
-          try {
-            await rm(tempDumpPath, { force: true })
-          } catch {
-            // Ignore cleanup errors
-          }
-          releaseTempDump(tempDumpPath)
-        }
+        if (tempDumpPath) removeTempDump(tempDumpPath)
       }
     },
   )

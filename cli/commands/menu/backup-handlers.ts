@@ -1,9 +1,8 @@
 import chalk from 'chalk'
 import inquirer from 'inquirer'
 import { existsSync } from 'fs'
-import { rm, mkdir } from 'fs/promises'
+import { mkdir } from 'fs/promises'
 import { join } from 'path'
-import { tmpdir } from 'os'
 import { containerManager } from '../../../core/container-manager'
 import { getMissingDependencies } from '../../../core/dependency-manager'
 import { platformService } from '../../../core/platform-service'
@@ -70,7 +69,11 @@ import {
   putCopyBack,
   saveCopyBeforeRestore,
 } from '../../../core/restore-safety'
-import { registerTempDump } from '../../../core/temp-dump-cleanup'
+import {
+  registerTempDump,
+  removeTempDump,
+  tempDumpPathFor,
+} from '../../../core/temp-dump-cleanup'
 import { validateConnectionString } from './validators'
 
 // Strip surrounding quotes from paths (handles drag-and-drop paths)
@@ -422,15 +425,11 @@ export async function handleRestore(): Promise<void> {
 
       const engine = getEngine(config.engine)
 
-      const timestamp = Date.now()
       const dumpExtension = getBackupExtension(
         config.engine,
         getDefaultFormat(config.engine),
       )
-      const tempDumpPath = join(
-        tmpdir(),
-        `spindb-dump-${timestamp}${dumpExtension}`,
-      )
+      const tempDumpPath = tempDumpPathFor(dumpExtension)
       // Ctrl-C during a long remote dump skips every cleanup path below.
       // Removal is force-based, so a path this handler already deleted stays
       // harmless in the registry.
@@ -483,11 +482,7 @@ export async function handleRestore(): Promise<void> {
             }
             console.log()
 
-            try {
-              await rm(tempDumpPath, { force: true })
-            } catch {
-              // Ignore cleanup errors
-            }
+            removeTempDump(tempDumpPath)
 
             await pressEnterToContinue()
             return
@@ -537,11 +532,7 @@ export async function handleRestore(): Promise<void> {
             console.log()
           }
 
-          try {
-            await rm(tempDumpPath, { force: true })
-          } catch {
-            // Ignore cleanup errors
-          }
+          removeTempDump(tempDumpPath)
 
           await pressEnterToContinue()
           return
@@ -721,7 +712,7 @@ export async function handleRestore(): Promise<void> {
           if (error instanceof SpinDBError && error.suggestion) {
             console.log(chalk.yellow(`  ${error.suggestion}`))
           }
-          if (isTempFile) await rm(backupPath, { force: true }).catch(() => {})
+          if (isTempFile) removeTempDump(backupPath)
           await pressEnterToContinue()
           return
         }
@@ -739,6 +730,20 @@ export async function handleRestore(): Promise<void> {
         } catch (error) {
           dropSpinner.fail(`Failed to drop database "${databaseName}"`)
           console.log(uiError((error as Error).message))
+          if (savedCopy) {
+            // Some engines remove data in steps, so part may be gone already.
+            const restored = await putCopyBack(
+              { engine, config, database: databaseName },
+              savedCopy,
+            )
+            console.log(
+              restored
+                ? chalk.green('  Your data is as it was before.')
+                : chalk.yellow('  Check your data. Part of it may be missing.'),
+            )
+            console.log(chalk.gray(`  A copy of it is at: ${savedCopy}`))
+          }
+          if (isTempFile) removeTempDump(backupPath)
           await pressEnterToContinue()
           return
         }
@@ -810,7 +815,7 @@ export async function handleRestore(): Promise<void> {
         )
         console.log(chalk.gray(`  A copy of it is at: ${savedCopy}`))
       }
-      if (isTempFile) await rm(backupPath, { force: true }).catch(() => {})
+      if (isTempFile) removeTempDump(backupPath)
       await pressEnterToContinue()
       return
     }
@@ -934,11 +939,7 @@ export async function handleRestore(): Promise<void> {
     }
 
     if (isTempFile) {
-      try {
-        await rm(backupPath, { force: true })
-      } catch {
-        // Ignore cleanup errors
-      }
+      removeTempDump(backupPath)
     }
 
     await pressEnterToContinue()
@@ -1207,15 +1208,11 @@ export async function handleRestoreForContainer(
       return
     }
 
-    const timestamp = Date.now()
     const dumpExtension = getBackupExtension(
       config.engine,
       getDefaultFormat(config.engine),
     )
-    const tempDumpPath = join(
-      tmpdir(),
-      `spindb-dump-${timestamp}${dumpExtension}`,
-    )
+    const tempDumpPath = tempDumpPathFor(dumpExtension)
     // Ctrl-C during a long remote dump skips every cleanup path below.
     registerTempDump(tempDumpPath)
 
@@ -1287,7 +1284,7 @@ export async function handleRestoreForContainer(
     const confirmed = await promptConfirm('Continue with restore?', true)
     if (!confirmed) {
       if (isTempFile) {
-        await rm(backupPath, { force: true }).catch(() => {})
+        removeTempDump(backupPath)
       }
       return
     }
@@ -1350,7 +1347,7 @@ export async function handleRestoreForContainer(
 
   if (restoreMode === '__back__') {
     if (isTempFile) {
-      await rm(backupPath, { force: true }).catch(() => {})
+      removeTempDump(backupPath)
     }
     return
   }
@@ -1374,7 +1371,7 @@ export async function handleRestoreForContainer(
     })
     if (!result) {
       if (isTempFile) {
-        await rm(backupPath, { force: true }).catch(() => {})
+        removeTempDump(backupPath)
       }
       return
     }
@@ -1399,7 +1396,7 @@ export async function handleRestoreForContainer(
       createDbSpinner.fail('Failed to create database')
       console.log(uiError(e.message))
       if (isTempFile) {
-        await rm(backupPath, { force: true }).catch(() => {})
+        removeTempDump(backupPath)
       }
       await pressEnterToContinue()
       return
@@ -1442,7 +1439,7 @@ export async function handleRestoreForContainer(
     )
     if (!confirmed) {
       if (isTempFile) {
-        await rm(backupPath, { force: true }).catch(() => {})
+        removeTempDump(backupPath)
       }
       return
     }

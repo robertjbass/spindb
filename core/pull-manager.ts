@@ -16,7 +16,7 @@ import { containerManager } from './container-manager'
 import { getEngine } from '../engines'
 import { logDebug } from './error-handler'
 import { registerTempDump, releaseTempDump } from './temp-dump-cleanup'
-import { Engine } from '../types'
+import { Engine, restoreCreatesDatabase } from '../types'
 import type {
   ContainerConfig,
   PullOptions,
@@ -181,6 +181,12 @@ export class PullManager {
 
     const engine = getEngine(config.engine)
     const timestamp = this.generateTimestamp()
+
+    if (restoreCreatesDatabase(config.engine)) {
+      throw new Error(
+        `Pull does not support ${config.engine}. Run: spindb restore ${containerName} --from-url <url> --force`,
+      )
+    }
 
     // Fail fast if table exclusion or parallel dump was requested on an
     // engine that can't do it

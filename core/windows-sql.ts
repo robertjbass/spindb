@@ -17,14 +17,17 @@ export function breaksAsArgument(
 }
 
 /**
- * SQL for `psql -f` that behaves like `psql -c`: it stops at the first error,
- * and several statements succeed or fail together.
+ * A script for `psql -f` that does what `psql -c` does. \gexec sends the text
+ * to the server unchanged as one request, so several statements succeed or fail
+ * together and a transaction in the text keeps its meaning.
  */
 export function psqlScript(sql: string): string {
-  const stop = '\\set ON_ERROR_STOP on\n'
-  if (!/;\s*\S/.test(sql)) return `${stop}${sql}\n`
-  // QUIET keeps the added BEGIN and COMMIT out of the output.
-  return `${stop}\\set QUIET on\nBEGIN;\n\\set QUIET off\n${sql}\n;\n\\set QUIET on\nCOMMIT;\n`
+  const start = '\\encoding UTF8\n\\set ON_ERROR_STOP on\n'
+  // psql's own commands, such as \dt, are not SQL.
+  if (/^\s*\\/.test(sql)) return `${start}${sql}\n`
+  let tag = '$spindb$'
+  for (let n = 1; sql.includes(tag); n++) tag = `$spindb${n}$`
+  return `${start}SELECT ${tag}${sql}${tag} \\gexec\n`
 }
 
 export async function withSqlFile<T>(

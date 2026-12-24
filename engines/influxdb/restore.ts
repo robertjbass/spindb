@@ -237,6 +237,8 @@ export function toLineProtocol(
   row: { table: string; columns: string[]; values: SqlValue[] },
   types: Record<string, string>,
 ): string | null {
+  const typeOf = (column: string) =>
+    Object.hasOwn(types, column) ? types[column] : undefined
   const escape = (text: string) => text.replace(/[\\ ,=]/g, '\\$&')
   const tags: string[] = []
   const fields: string[] = []
@@ -247,10 +249,10 @@ export function toLineProtocol(
     if (!value.isText && value.text === 'NULL') continue
     if (column === 'time') {
       time = ` ${toNanoseconds(value.text)}`
-    } else if (types[column]?.includes('Dictionary')) {
+    } else if (typeOf(column)?.includes('Dictionary')) {
       if (value.text) tags.push(`,${escape(column)}=${escape(value.text)}`)
     } else {
-      fields.push(`${escape(column)}=${encodeField(value, types[column])}`)
+      fields.push(`${escape(column)}=${encodeField(value, typeOf(column))}`)
     }
   }
   if (fields.length === 0) return null
