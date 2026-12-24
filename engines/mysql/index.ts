@@ -1691,7 +1691,9 @@ export class MySQLEngine extends BaseEngine {
       user,
       '-B',
       db,
-      ...(useStdin ? ['--default-character-set=utf8mb4'] : ['-e', query]),
+      // On Windows the client otherwise answers in the console's code page.
+      ...(isWindows() ? ['--default-character-set=utf8mb4'] : []),
+      ...(useStdin ? [] : ['-e', query]),
     ]
 
     if (options?.ssl) {
