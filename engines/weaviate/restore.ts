@@ -196,7 +196,16 @@ async function loadBackup(options: {
       status?: string
       error?: string
     }
-    if (status === 'SUCCESS') return
+    if (status === 'SUCCESS') {
+      // The cluster state is only saved after a change, and it may have been
+      // saved just before the restored classes were added. Make one more.
+      const name = `SpindbRestoreCheck${Date.now()}`
+      const loadedAt = Date.now()
+      await request('POST', '/v1/schema', { class: name, vectorizer: 'none' })
+      await request('DELETE', `/v1/schema/${name}`)
+      await waitForSavedClusterState(containerName, loadedAt)
+      return
+    }
     if (status === 'FAILED' || status === 'CANCELED') {
       throw new Error(
         `Weaviate could not load the backup: ${error ?? status.toLowerCase()}`,
@@ -212,13 +221,15 @@ async function loadBackup(options: {
  * Until then they are only log entries, and Weaviate loses those when it later
  * starts on another port (see RAFT_ENABLE_ONE_NODE_RECOVERY in index.ts).
  */
-async function waitForSavedClusterState(containerName: string): Promise<void> {
+async function waitForSavedClusterState(
+  containerName: string,
+  loadedAt: number,
+): Promise<void> {
   const folder = join(
     paths.getContainerDataPath(containerName, { engine: Engine.Weaviate }),
     'raft',
     'snapshots',
   )
-  const loadedAt = Date.now()
   while (Date.now() - loadedAt < 30_000) {
     // Named <term>-<index>-<milliseconds>, with .tmp while being written.
     const saved = await readdir(folder).catch(() => [])
@@ -248,7 +259,6 @@ export async function restoreBackup(
     load: async () => {
       await startForLoad()
       await loadBackup({ containerName, port, backup })
-      await waitForSavedClusterState(containerName)
     },
   })
   return {

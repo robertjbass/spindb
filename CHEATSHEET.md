@@ -552,7 +552,8 @@ untouched. Without `--json` the same label and detail are written to stderr.
 Before the drop, `--force` saves a copy of the database in the container's
 folder and names it in the output (`previousDataPath` with `--json`). If the
 restore fails, the copy is restored and `previousDataRestored` says whether all
-of it came back. To go back after a restore that worked, restore that file.
+of it came back. Stop apps that write to the database first: what they write
+while the restore runs is not in the copy. To go back after a restore that worked, restore that file.
 
 Only a later restore that fully works removes older copies, and it never removes
 one from a failed or partial restore. `--no-backup` skips the copy.

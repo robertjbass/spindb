@@ -342,8 +342,7 @@ describe('Weaviate Integration Tests', () => {
       const sourceApiKey = 'weaviate-source-key-123'
       const targetApiKey = 'weaviate-target-key-456'
       const { tmpdir } = await import('os')
-      const { rm, readFile } = await import('fs/promises')
-      const { join: joinPath } = await import('path')
+      const { rm } = await import('fs/promises')
       const backupPath = `${tmpdir()}/weaviate-auth-backup-${Date.now()}`
       const engine = getEngine(ENGINE)
 
@@ -439,54 +438,6 @@ describe('Weaviate Integration Tests', () => {
         await containerManager.updateConfig(targetName, { status: 'running' })
         const restoredReady = await waitForReady(ENGINE, targetPort)
         assert(restoredReady, 'Target Weaviate should be ready after restore')
-
-        const backupConfigPath = joinPath(backupPath, 'backup_config.json')
-        const backupConfig = JSON.parse(
-          await readFile(backupConfigPath, 'utf-8'),
-        ) as { id: string }
-        const backupId = backupConfig.id
-
-        const sourceHostname = `node-${sourcePort}`
-        const targetHostname = `node-${targetPort}`
-        const restoreResponse = await fetch(
-          `http://127.0.0.1:${targetPort}/v1/backups/filesystem/${backupId}/restore`,
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${targetCreds.apiKey}`,
-            },
-            body: JSON.stringify({
-              node_mapping: { [sourceHostname]: targetHostname },
-            }),
-          },
-        )
-        assert(
-          restoreResponse.ok,
-          'Auth-backed restore API call should succeed',
-        )
-
-        let restored = false
-        for (let attempt = 0; attempt < 30; attempt++) {
-          const statusResp = await fetch(
-            `http://127.0.0.1:${targetPort}/v1/backups/filesystem/${backupId}/restore`,
-            {
-              headers: { Authorization: `Bearer ${targetCreds.apiKey}` },
-            },
-          )
-          if (statusResp.ok) {
-            const status = (await statusResp.json()) as { status: string }
-            if (status.status === 'SUCCESS') {
-              restored = true
-              break
-            }
-            if (status.status === 'FAILED') {
-              throw new Error('Weaviate restore failed')
-            }
-          }
-          await new Promise((resolve) => setTimeout(resolve, 1000))
-        }
-        assert(restored, 'Weaviate auth-backed restore should complete')
 
         const queryResult = await engine.executeQuery(
           targetConfig!,

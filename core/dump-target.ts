@@ -52,6 +52,14 @@ const THREE_PART = new RegExp(
   'i',
 )
 
+// These can name several objects, so every name in them counts.
+const NAMES_A_LIST = /^\s*(?:DROP|TRUNCATE|LOCK|RENAME)\s/i
+const EVERY_TWO_PART = new RegExp(`${NAME}\\s*\\.\\s*${NAME}`, 'g')
+const EVERY_THREE_PART = new RegExp(
+  `${NAME}\\s*\\.\\s*${NAME}\\s*\\.\\s*${NAME}`,
+  'g',
+)
+
 const STATEMENT_PATTERNS: Record<Dialect, RegExp[]> = {
   postgresql: [POSTGRES_DATABASE_DDL],
   cockroachdb: [POSTGRES_DATABASE_DDL, USE, SET_DATABASE, THREE_PART],
@@ -103,7 +111,9 @@ function findEnd(line: string, from: number, hidden: Hidden): number {
   }
 }
 
-function firstGroup(match: RegExpExecArray | null): string | undefined {
+function firstGroup(
+  match: RegExpExecArray | RegExpMatchArray | null,
+): string | undefined {
   return match?.slice(1).find((group) => group !== undefined)
 }
 
@@ -140,7 +150,19 @@ export async function scanDump(
       const name = firstGroup(pattern.exec(text))
       if (name && name !== options.database) return name
     }
+    if (dialect !== 'postgresql' && NAMES_A_LIST.test(text)) {
+      const every =
+        dialect === 'cockroachdb' ? EVERY_THREE_PART : EVERY_TWO_PART
+      for (const match of text.matchAll(every)) {
+        const name = firstGroup(match)
+        if (name && name !== options.database) return name
+      }
+    }
     return null
+  }
+
+  function wantsMore(): boolean {
+    return head.length < HEAD_LENGTH || NAMES_A_LIST.test(head)
   }
 
   for await (const line of lines) {
@@ -177,7 +199,7 @@ export async function scanDump(
     for (;;) {
       if (hidden) {
         const end = findEnd(line, at, hidden)
-        if (hidden.isName && head.length < HEAD_LENGTH) {
+        if (hidden.isName && wantsMore()) {
           head += line.slice(at, end === -1 ? undefined : end)
         }
         if (end === -1) break
@@ -186,7 +208,7 @@ export async function scanDump(
       }
       tokens.lastIndex = at
       const token = tokens.exec(line)
-      if (head.length < HEAD_LENGTH) {
+      if (wantsMore()) {
         head += line.slice(at, token ? token.index : undefined)
       }
       if (!token || token[0] === '--' || token[0] === '#') break
@@ -210,9 +232,9 @@ export async function scanDump(
         hidden.isName = true
       }
       // A string leaves a mark, so the words around it stay apart.
-      if (head.length < HEAD_LENGTH) head += hidden.isName ? token[0] : ' '
+      if (wantsMore()) head += hidden.isName ? token[0] : ' '
     }
-    if (head.length > 0 && head.length < HEAD_LENGTH) head += '\n'
+    if (head.length > 0 && wantsMore()) head += '\n'
   }
 
   return {

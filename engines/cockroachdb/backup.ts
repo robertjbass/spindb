@@ -214,8 +214,8 @@ async function createSqlBackup(
     `-- Date: ${new Date().toISOString()}`,
     `-- Database: ${database}`,
     '',
-    ...types,
     ...schemas,
+    ...types,
     ...tables.filter((statement) => !isView(statement) && !isLate(statement)),
     ...(routines.length > 0
       ? [

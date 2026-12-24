@@ -84,6 +84,16 @@ describe('scanDump', () => {
     })
   }
 
+  it('finds the other database late in a long list', async () => {
+    const names = Array.from({ length: 200 }, (_, i) => `shop.t${i}`)
+    const drop = `DROP TABLE ${names.join(',\n')}, billing.orders;`
+    assert.equal(await other(Engine.MySQL, drop), 'billing')
+    assert.equal(
+      await other(Engine.MySQL, 'RENAME TABLE a TO billing.a;'),
+      'billing',
+    )
+  })
+
   const allowed: Array<[string, Engine, string]> = [
     [
       'the chosen database',

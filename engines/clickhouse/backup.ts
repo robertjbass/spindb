@@ -255,6 +255,14 @@ async function createSqlBackup(
     )
   logDebug(`Found ${tables.length} tables to backup`)
 
+  // A Buffer table holds its newest rows in memory. Write them to the table it
+  // belongs to, which is where the backup reads them.
+  for (const { name, engine } of tables) {
+    if (engine === 'Buffer') {
+      await query(`OPTIMIZE TABLE ${escapeClickHouseIdentifier(name)}`)
+    }
+  }
+
   async function rowsOf(table: string): Promise<string> {
     const name = escapeClickHouseIdentifier(table)
     const literal = name.replace(/\\/g, '\\\\').replace(/'/g, "\\'")
