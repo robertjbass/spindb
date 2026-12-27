@@ -7,7 +7,7 @@ import { breaksAsArgument, withSqlFile } from '../../core/windows-sql'
 import { normalizeRemoteDumpDefiners } from '../../core/mysql-import-definers'
 import { spawn, exec, type SpawnOptions } from 'child_process'
 import { existsSync, createReadStream } from 'fs'
-import { mkdir, mkdtemp, readFile, realpath, rm } from 'fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rename, rm } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { BaseEngine, type ListDatabasesOptions } from '../base-engine'
@@ -27,7 +27,10 @@ import {
   assertValidDatabaseName,
   assertValidUsername,
 } from '../../core/error-handler'
-import { trackDumpProcess } from '../../core/temp-dump-cleanup'
+import {
+  registerTempDump,
+  trackDumpProcess,
+} from '../../core/temp-dump-cleanup'
 import { probeMysqlFamilyServer } from '../../core/server-handshake'
 import { mariadbBinaryManager } from './binary-manager'
 import { getBinaryUrl } from './binary-urls'
@@ -41,6 +44,9 @@ import {
 } from './restore'
 import { createBackup } from './backup'
 import { buildMariaDbEnv } from './env'
+import { findMariaDbClientPluginDir } from './client-plugins'
+import { normalizeMysqlDumpForMariaDb } from './dump-normalize'
+import { normalizeMariaDbDumpFile } from '../mysql/dump-normalize'
 import {
   Engine,
   Platform,
@@ -176,6 +182,9 @@ async function runMariaDbBinary(
  * process that never returns. A hang is far worse than a slow dump for a
  * caller on a deadline, so a non-MariaDB source stays uncompressed.
  *
+ * `pluginDir` is what lets this client log in to a MySQL 8+ server with its
+ * default `caching_sha2_password` method: see `client-plugins.ts`.
+ *
  * The MySQL builder in `engines/mysql/index.ts` also passes
  * `--set-gtid-purged=OFF`, and other MySQL paths pass `--column-statistics`.
  * mariadb-dump rejects both outright, so the two builders stay separate and
@@ -189,9 +198,18 @@ export function buildMariaDbRemoteDumpArgs(options: {
   outputPath: string
   excludeTables?: string[]
   compress?: boolean
+  pluginDir?: string
 }): string[] {
-  const { host, port, user, database, outputPath, excludeTables, compress } =
-    options
+  const {
+    host,
+    port,
+    user,
+    database,
+    outputPath,
+    excludeTables,
+    compress,
+    pluginDir,
+  } = options
 
   return [
     '-h',
@@ -203,6 +221,8 @@ export function buildMariaDbRemoteDumpArgs(options: {
     '--single-transaction', // Consistent snapshot without locking the source
     // Only for a MariaDB source - see the note above on the MySQL hang
     ...(compress ? ['--compress'] : []),
+    // Lets the client load the login plugins that ship beside it
+    ...(pluginDir ? [`--plugin-dir=${pluginDir}`] : []),
     '--result-file',
     outputPath,
     // mariadb-dump requires db-qualified names; qualify bare names with the
@@ -211,6 +231,8 @@ export function buildMariaDbRemoteDumpArgs(options: {
       (table) =>
         `--ignore-table=${table.includes('.') ? table : `${database}.${table}`}`,
     ),
+    // Ends the options: a name from a URL may start with a dash
+    '--',
     database,
   ]
 }
@@ -1013,7 +1035,48 @@ export class MariaDBEngine extends BaseEngine {
       outputPath,
       options,
     )
-    return normalizeRemoteDumpDefiners(result)
+    return normalizeRemoteDumpDefiners(
+      result.remoteSource?.flavor === 'mariadb'
+        ? result
+        : await this.normalizeMysqlSourceDump(result, options?.targetVersion),
+    )
+  }
+
+  /** Rewrite the collation names in a MySQL source's dump for this target. */
+  private async normalizeMysqlSourceDump(
+    result: DumpResult,
+    targetVersion?: string,
+  ): Promise<DumpResult> {
+    const rawPath = `${result.filePath}.mysql`
+    const unregister = registerTempDump(rawPath)
+    try {
+      await rename(result.filePath, rawPath)
+      const counts = await normalizeMariaDbDumpFile({
+        inputPath: rawPath,
+        outputPath: result.filePath,
+        normalizeLine: (line) =>
+          normalizeMysqlDumpForMariaDb(line, targetVersion),
+      })
+      if (counts.collationsMapped === 0 || !result.remoteSource) return result
+
+      return {
+        ...result,
+        warnings: [
+          ...(result.warnings ?? []),
+          `Converted the dump for MariaDB: ${counts.collationsMapped} MySQL 0900 collations mapped`,
+        ],
+        remoteSource: {
+          ...result.remoteSource,
+          rewrites: {
+            ...result.remoteSource.rewrites,
+            collationsMapped: counts.collationsMapped,
+          },
+        },
+      }
+    } finally {
+      await rm(rawPath, { force: true })
+      unregister()
+    }
   }
 
   private async dumpForRemoteImport(
@@ -1044,6 +1107,7 @@ export class MariaDBEngine extends BaseEngine {
       outputPath,
       excludeTables: options?.excludeTables,
       compress: source.flavor === 'mariadb',
+      pluginDir: findMariaDbClientPluginDir(dumpPath),
     })
 
     const spawnOptions: SpawnOptions = {

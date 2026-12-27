@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.84.7] - 2026-12-27
+
+### Fixed
+
+- **Copying a MySQL 8 or newer database into MariaDB failed at login.** `restore --from-url`, `pull` and `create --from` stopped with "Plugin caching_sha2_password could not be loaded" for any MySQL user with the default login method. The login plugin was installed with MariaDB all along; it is now used.
+- **MariaDB older than 11.4.5 rejected the tables of a MySQL 8 database** with "Unknown collation: 'utf8mb4_0900_ai_ci'". Collation names the target does not know are converted to MariaDB's own version of them, and the output says how many. Languages that no MariaDB version has, such as Russian or Japanese, are converted on every version. Stored rows are never changed.
+- **A MySQL or MariaDB source URL with an encoded password was refused.** A password such as `p@ss`, written `p%40ss` in the URL, was sent without decoding it. The same applies to the user and database names.
+
 ## [0.84.6] - 2026-12-24
 
 ### Fixed
