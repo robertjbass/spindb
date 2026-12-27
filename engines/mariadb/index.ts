@@ -231,6 +231,8 @@ export function buildMariaDbRemoteDumpArgs(options: {
       (table) =>
         `--ignore-table=${table.includes('.') ? table : `${database}.${table}`}`,
     ),
+    // Ends the options: a name from a URL may start with a dash
+    '--',
     database,
   ]
 }

@@ -86,6 +86,7 @@ describe('MariaDB remote dump args', () => {
         '--single-transaction',
         '--result-file',
         '/tmp/appdb.sql',
+        '--',
         'appdb',
       ],
       'remote dump args should match the expected mariadb-dump invocation',
