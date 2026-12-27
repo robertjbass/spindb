@@ -17,6 +17,7 @@ import {
   loadCredentials,
 } from '../../core/credential-manager'
 import { platformService } from '../../core/platform-service'
+import { decodeUrlPart } from '../../core/connection-url'
 import {
   Engine,
   Platform,
@@ -477,7 +478,7 @@ export function parseConnectionString(connectionString: string): {
     throw new Error(`Invalid MariaDB connection string: ${message}`)
   }
 
-  const database = url.pathname.slice(1) // Remove leading /
+  const database = decodeUrlPart(url.pathname.slice(1)) // Remove leading /
   if (!database) {
     throw new Error(
       'Invalid MariaDB connection string: database name is required (e.g., mysql://user:pass@host:port/database)',
@@ -487,8 +488,8 @@ export function parseConnectionString(connectionString: string): {
   return {
     host: url.hostname,
     port: url.port || '3306',
-    user: url.username || 'root',
-    password: url.password || '',
+    user: decodeUrlPart(url.username) || 'root',
+    password: decodeUrlPart(url.password),
     database,
   }
 }

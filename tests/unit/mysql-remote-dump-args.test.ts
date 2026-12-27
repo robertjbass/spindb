@@ -69,6 +69,7 @@ describe('MySQL remote dump args', () => {
         '--compression-algorithms=zlib',
         '--result-file',
         '/tmp/appdb.sql',
+        '--',
         'appdb',
       ],
       'remote dump args should match the expected mysqldump invocation',

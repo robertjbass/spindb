@@ -343,8 +343,11 @@ their MySQL `0900` counterparts and the `NO_AUTO_CREATE_USER` sql_mode MySQL 8+
 rejects is dropped. What was converted is printed, and reported under
 `remoteSource` in `--json`. MariaDB-only objects (sequences, `UUID`, `INET4`,
 `INET6`, `VECTOR`) have no MySQL equivalent and are left to fail with the
-server's own error rather than silently changed. PostgreSQL already worked this
-way, swapping in a `pg_dump` that can read the remote major version.
+server's own error rather than silently changed. The other way round, a MySQL
+source going into MariaDB is dumped with `mariadb-dump`, and the MySQL `0900`
+collations that the target version does not know become `uca1400` ones. Encode
+special characters in the user name and password (`p@ss` is `p%40ss`).
+PostgreSQL already worked this way, swapping in a `pg_dump` that can read the remote major version.
 
 A remote MySQL or MariaDB dump is compressed on the wire. `mysqldump` is run
 with `--compression-algorithms=zlib`, and a source that the greeting identifies

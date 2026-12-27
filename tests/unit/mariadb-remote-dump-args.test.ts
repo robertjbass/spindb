@@ -11,6 +11,11 @@ import { configManager } from '../../core/config-manager'
 import { Engine, type ContainerConfig } from '../../types'
 import { assert, assertDeepEqual, assertEqual } from '../utils/assertions'
 import { buildMariaDbBackupArgs } from '../../engines/mariadb/backup'
+import { findMariaDbClientPluginDir } from '../../engines/mariadb/client-plugins'
+import { normalizeMysqlDumpForMariaDb } from '../../engines/mariadb/dump-normalize'
+import { createMariaDbDumpNormalizer } from '../../engines/mysql/dump-normalize'
+import { parseConnectionString } from '../../engines/mariadb/restore'
+import { parseConnectionString as parseMysqlConnectionString } from '../../engines/mysql/restore'
 
 const baseOptions = {
   host: 'mariadb.example.com',
@@ -81,6 +86,7 @@ describe('MariaDB remote dump args', () => {
         '--single-transaction',
         '--result-file',
         '/tmp/appdb.sql',
+        '--',
         'appdb',
       ],
       'remote dump args should match the expected mariadb-dump invocation',
@@ -170,4 +176,92 @@ describe('MariaDB instance identity check', () => {
       }
     },
   )
+})
+
+describe('MariaDB target, MySQL source', () => {
+  it('points the client at the login plugins that ship beside it', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'spindb-plugins-'))
+    try {
+      const tool = join(root, 'bin', 'mariadb-dump')
+      const pluginDir = join(root, 'lib', 'plugin')
+      await mkdir(join(root, 'bin'))
+      await mkdir(pluginDir, { recursive: true })
+      await writeFile(tool, '')
+      assertEqual(
+        findMariaDbClientPluginDir(tool),
+        undefined,
+        'without the plugins the compiled-in path must stay in charge',
+      )
+
+      const extension = process.platform === 'win32' ? 'dll' : 'so'
+      await writeFile(join(pluginDir, `caching_sha2_password.${extension}`), '')
+      const found = findMariaDbClientPluginDir(tool)
+      assert(
+        found !== undefined && found.endsWith(join('lib', 'plugin')),
+        `the bundled plugin directory should be found, got: ${found}`,
+      )
+      assert(
+        buildMariaDbRemoteDumpArgs({
+          ...baseOptions,
+          pluginDir: found,
+        }).includes(`--plugin-dir=${found}`),
+        'the dump must be told where the plugins are',
+      )
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('maps the collations the target does not know, and only those', () => {
+    const map = (name: string, version?: string) =>
+      normalizeMysqlDumpForMariaDb(`COLLATE=${name};`, version).line
+
+    for (const [name, mapped] of [
+      ['utf8mb4_0900_ai_ci', 'utf8mb4_uca1400_nopad_ai_ci'],
+      ['utf8mb4_0900_bin', 'utf8mb4_nopad_bin'],
+      ['utf8mb4_es_trad_0900_as_cs', 'utf8mb4_uca1400_spanish2_nopad_as_cs'],
+    ]) {
+      assertEqual(map(name, '10.11.19'), `COLLATE=${mapped};`, name)
+      assertEqual(map(name), `COLLATE=${mapped};`, `${name}, no version`)
+      assertEqual(map(name, '11.8.9'), `COLLATE=${name};`, `${name} on 11.8`)
+    }
+    // No MariaDB version has these.
+    assertEqual(
+      map('utf8mb4_nb_0900_ai_ci', '11.8.9'),
+      'COLLATE=utf8mb4_uca1400_danish_nopad_ai_ci;',
+      'Norwegian sorts like Danish',
+    )
+    assertEqual(
+      map('utf8mb4_ja_0900_as_cs_ks', '11.8.9'),
+      'COLLATE=utf8mb4_uca1400_nopad_as_cs;',
+      'the rest use the language-neutral order',
+    )
+  })
+
+  it('leaves row data that names a collation alone', () => {
+    const normalizer = createMariaDbDumpNormalizer((line) =>
+      normalizeMysqlDumpForMariaDb(line, '10.11.19'),
+    )
+    for (const line of [
+      'INSERT INTO `log` VALUES',
+      "(1,'was utf8mb4_0900_ai_ci'),",
+      "(2,'was utf8mb4_0900_ai_ci');",
+    ]) {
+      assertEqual(normalizer.next(line).line, line, 'rows are data')
+    }
+  })
+
+  it('decodes percent-encoded credentials in a source URL', () => {
+    for (const parse of [parseConnectionString, parseMysqlConnectionString]) {
+      const source = parse('mysql://a%40b:p%40ss%2F1%23@db.example.com/my%20db')
+      assertEqual(source.user, 'a@b', 'user')
+      assertEqual(source.password, 'p@ss/1#', 'password')
+      assertEqual(source.database, 'my db', 'database')
+      assertEqual(
+        parse('mysql://u:100%x@db.example.com/d').password,
+        '100%x',
+        'a stray percent sign is used as typed',
+      )
+    }
+  })
 })

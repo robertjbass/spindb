@@ -37,7 +37,7 @@
 
 import { createReadStream, createWriteStream } from 'fs'
 import { createInterface } from 'readline'
-import { once } from 'events'
+import { pipeline } from 'stream/promises'
 
 /**
  * How many times each rule fired. Reported to the user and included in
@@ -237,7 +237,11 @@ export function normalizeMariaDbDumpForMysql(line: string): NormalizedDumpLine {
  * `NO_AUTO_CREATE_USER` out of the `/*!50003 SET sql_mode = ... *\/` line
  * around every trigger.
  */
-export function createMariaDbDumpNormalizer(): {
+export function createMariaDbDumpNormalizer(
+  normalizeLine: (
+    line: string,
+  ) => NormalizedDumpLine = normalizeMariaDbDumpForMysql,
+): {
   next: (line: string) => NormalizedDumpLine
 } {
   let inRowStatement = false
@@ -251,7 +255,7 @@ export function createMariaDbDumpNormalizer(): {
         return { line, counts: emptyNormalizationCounts() }
       }
 
-      const normalized = normalizeMariaDbDumpForMysql(line)
+      const normalized = normalizeLine(line)
       if (ROW_STATEMENT.test(line) && !terminates) inRowStatement = true
 
       return normalized
@@ -260,10 +264,11 @@ export function createMariaDbDumpNormalizer(): {
 }
 
 /**
- * Stream a MariaDB dump through `createMariaDbDumpNormalizer`, writing the
- * MySQL-ready result to a new file.
+ * Stream a mariadb-dump file through `createMariaDbDumpNormalizer`, writing the
+ * result to a new file. The rules default to MariaDB -> MySQL;
+ * `engines/mariadb/dump-normalize.ts` passes the reverse ones.
  *
- * Line by line with explicit backpressure: a dump is routinely larger than the
+ * Line by line with backpressure: a dump is routinely larger than the
  * process can hold, so it is never read into a string.
  *
  * **Read and written as `latin1`, never `utf8`.** A dump is not guaranteed to
@@ -280,16 +285,16 @@ export function createMariaDbDumpNormalizer(): {
 export async function normalizeMariaDbDumpFile(options: {
   inputPath: string
   outputPath: string
+  normalizeLine?: (line: string) => NormalizedDumpLine
 }): Promise<DumpNormalizationCounts> {
   const { inputPath, outputPath } = options
   const counts = emptyNormalizationCounts()
 
   const input = createReadStream(inputPath, { encoding: 'latin1' })
-  const output = createWriteStream(outputPath, { encoding: 'latin1' })
   const lines = createInterface({ input, crlfDelay: Infinity })
-  const normalizer = createMariaDbDumpNormalizer()
+  const normalizer = createMariaDbDumpNormalizer(options.normalizeLine)
 
-  try {
+  async function* rewriteLines(): AsyncGenerator<string> {
     for await (const line of lines) {
       const normalized = normalizer.next(line)
       counts.collationsMapped += normalized.counts.collationsMapped
@@ -297,16 +302,20 @@ export async function normalizeMariaDbDumpFile(options: {
       counts.sandboxDirectivesDropped +=
         normalized.counts.sandboxDirectivesDropped
 
-      if (normalized.line === null) continue
-      if (!output.write(`${normalized.line}\n`)) {
-        await once(output, 'drain')
-      }
+      if (normalized.line !== null) yield `${normalized.line}\n`
     }
-  } finally {
-    lines.close()
-    output.end()
   }
 
-  await once(output, 'close')
+  try {
+    // `pipeline` turns a failed write (a full disk) into a rejection; a bare
+    // stream would raise it as an uncaught exception.
+    await pipeline(
+      rewriteLines,
+      createWriteStream(outputPath, { encoding: 'latin1' }),
+    )
+  } finally {
+    lines.close()
+  }
+
   return counts
 }

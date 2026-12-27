@@ -14,6 +14,9 @@
  * MySQL engine's own `dumpFromConnectionString` and restored into a real
  * MySQL container.
  *
+ * The last test covers the reverse direction, a MySQL source with its default
+ * login method into MariaDB.
+ *
  * Needs BOTH engines' binaries, so it lives outside either engine's suite:
  * `pnpm test:engine mysql-mariadb-interop`.
  */
@@ -305,6 +308,91 @@ describe('MariaDB source -> MySQL target restore', () => {
     assert(
       checks.rows.some((row) => String(row.clause).includes('json_valid')),
       'the json_valid CHECK should survive unconverted',
+    )
+  })
+
+  it('imports a MySQL source that uses its default login into MariaDB', async () => {
+    // The reverse direction. The MySQL user has no plugin named, so it gets
+    // `caching_sha2_password`, which mariadb-dump can only answer with the
+    // client plugin that ships beside it. `utf8mb4_ru_0900_ai_ci` is a
+    // collation no MariaDB version knows, so it must be converted everywhere.
+    const reverse = 'reversedb'
+    const user = 'mover'
+    const password = 'made/up@1#'
+    const mariadbEngine = getEngine(Engine.MariaDB)
+    const mysqlConfig = await containerManager.getConfig(mysqlName)
+    const mariadbConfig = await containerManager.getConfig(mariadbName)
+    assert(
+      mysqlConfig !== null && mariadbConfig !== null,
+      'both configs should exist',
+    )
+    await getEngine(Engine.MySQL).createDatabase(mysqlConfig!, reverse)
+    await mariadbEngine.createDatabase(mariadbConfig!, reverse)
+
+    await runScriptSQL(
+      mysqlName,
+      `CREATE USER '${user}'@'%' IDENTIFIED BY '${password}';
+       GRANT ALL ON ${reverse}.* TO '${user}'@'%';
+       GRANT PROCESS ON *.* TO '${user}'@'%';
+       CREATE TABLE owner (
+         id INT PRIMARY KEY,
+         name VARCHAR(80) COLLATE utf8mb4_ru_0900_ai_ci,
+         prefs JSON
+       ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+       CREATE TABLE pet (
+         id INT PRIMARY KEY,
+         owner_id INT NOT NULL,
+         label VARCHAR(80),
+         CONSTRAINT pet_owner FOREIGN KEY (owner_id) REFERENCES owner (id)
+       ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+       CREATE TRIGGER pet_label BEFORE INSERT ON pet
+         FOR EACH ROW SET NEW.label = CONCAT('pet ', NEW.id);
+       CREATE VIEW pet_names AS
+         SELECT pet.id, owner.name, pet.label FROM pet
+         JOIN owner ON owner.id = pet.owner_id;
+       INSERT INTO owner VALUES
+         (1, 'Zoë', '{"a":1}'), (2, 'utf8mb4_ru_0900_ai_ci', NULL);
+       INSERT INTO pet (id, owner_id) VALUES (1, 1), (2, 2);`,
+      reverse,
+    )
+
+    const dumpPath = join(tmpdir(), `interop-reverse-${Date.now()}.sql`)
+    try {
+      const dump = await mariadbEngine.dumpFromConnectionString(
+        `mysql://${user}:${encodeURIComponent(password)}@127.0.0.1:${mysqlPort}/${reverse}`,
+        dumpPath,
+        { targetVersion: mariadbConfig!.version },
+      )
+      assertEqual(
+        dump.remoteSource?.flavor,
+        'mysql',
+        'the source should be recognized as MySQL from its greeting',
+      )
+      await mariadbEngine.restore(mariadbConfig!, dumpPath, {
+        database: reverse,
+        createDatabase: false,
+      })
+    } finally {
+      await rm(dumpPath, { force: true })
+    }
+
+    // A trigger that was carried over labels this row on the target.
+    await runScriptSQL(
+      mariadbName,
+      'INSERT INTO pet (id, owner_id) VALUES (3, 1);',
+      reverse,
+    )
+    const result = await executeQuery(
+      mariadbName,
+      'SELECT id, name AS owner_name, label FROM pet_names ORDER BY id',
+      reverse,
+    )
+    assertEqual(
+      result.rows
+        .map((row) => `${row.id}:${row.owner_name}:${row.label}`)
+        .join('|'),
+      '1:Zoë:pet 1|2:utf8mb4_ru_0900_ai_ci:pet 2|3:Zoë:pet 3',
+      'rows, view and trigger should match the MySQL source',
     )
   })
 })
