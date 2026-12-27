@@ -56,6 +56,7 @@ import {
   type DumpNormalizationCounts,
 } from './dump-normalize'
 import { buildMariaDbRemoteDumpArgs } from '../mariadb/index'
+import { findMariaDbClientPluginDir } from '../mariadb/client-plugins'
 import { mariadbBinaryManager } from '../mariadb/binary-manager'
 import {
   probeMysqlFamilyServer,
@@ -1329,6 +1330,7 @@ export class MySQLEngine extends BaseEngine {
           // The source is already known to be MariaDB, which is the one case
           // where mariadb-dump's --compress is safe.
           compress: true,
+          pluginDir: findMariaDbClientPluginDir(tool.path),
         }),
         password,
       })

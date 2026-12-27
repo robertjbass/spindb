@@ -17,6 +17,7 @@ import {
   loadCredentials,
 } from '../../core/credential-manager'
 import { platformService } from '../../core/platform-service'
+import { decodeUrlPart } from '../../core/connection-url'
 import { paths } from '../../config/paths'
 import { normalizeVersion } from './version-maps'
 import { logDebug, SpinDBError, ErrorCodes } from '../../core/error-handler'
@@ -517,8 +518,8 @@ export function parseConnectionString(connectionString: string): {
   return {
     host: url.hostname,
     port: url.port || '3306',
-    user: url.username || 'root',
-    password: url.password || '',
-    database: url.pathname.slice(1), // Remove leading /
+    user: decodeUrlPart(url.username) || 'root',
+    password: decodeUrlPart(url.password),
+    database: decodeUrlPart(url.pathname.slice(1)), // Remove leading /
   }
 }
