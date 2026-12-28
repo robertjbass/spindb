@@ -111,17 +111,19 @@ export async function finishCopy(path: string): Promise<string> {
 }
 
 /**
- * Put a saved copy back after a failed restore. Returns whether all of it came
- * back. The copy is kept either way.
+ * Put a saved copy back after a failed restore of `failedPath`. Returns whether
+ * all of it came back, and any tables that were not there before. The copy is
+ * kept either way.
  */
 export async function putCopyBack(
   target: Target,
   path: string,
-): Promise<boolean> {
+  failedPath: string,
+): Promise<{ restored: boolean; leftoverTables: string[] }> {
   const { engine, config, database } = target
   // Their copy is an RDB file, which only loads into a stopped server.
   if (config.engine === Engine.Redis || config.engine === Engine.Valkey) {
-    return false
+    return { restored: false, leftoverTables: [] }
   }
   try {
     if (!isFileBasedEngine(config.engine)) {
@@ -144,9 +146,14 @@ export async function putCopyBack(
     })
     const outcome = classifyRestoreOutcome(result)
     if (outcome.failed) throw new Error(restoreFailureMessage(result))
-    return !outcome.hadObjectErrors
+    const leftoverTables = await engine.removeRestoreLeftovers(config, {
+      database,
+      copyPath: path,
+      failedPath,
+    })
+    return { restored: !outcome.hadObjectErrors, leftoverTables }
   } catch (error) {
     logDebug(`Could not put ${path} back: ${String(error)}`)
-    return false
+    return { restored: false, leftoverTables: [] }
   }
 }

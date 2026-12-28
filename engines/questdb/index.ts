@@ -38,6 +38,7 @@ import {
 import { fetchAvailableVersions as fetchHostdbVersions } from './hostdb-releases'
 import {
   detectBackupFormat as detectBackupFormatImpl,
+  removeRestoreLeftovers,
   restoreBackup,
   parseConnectionString,
 } from './restore'
@@ -538,6 +539,14 @@ export class QuestDBEngine extends BaseEngine {
       version,
       clean: options.clean,
     })
+  }
+
+  async removeRestoreLeftovers(
+    container: ContainerConfig,
+    options: { database: string; copyPath: string; failedPath: string },
+  ): Promise<string[]> {
+    const { name, port } = container
+    return removeRestoreLeftovers({ containerName: name, port, ...options })
   }
 
   /**
