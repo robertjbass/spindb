@@ -7,6 +7,7 @@ import { spawn } from 'child_process'
 import { open } from 'fs/promises'
 import { createInterface } from 'readline'
 import { existsSync, statSync, createReadStream } from 'fs'
+import { Readable } from 'stream'
 import {
   getDefaultUsername,
   loadCredentials,
@@ -267,6 +268,130 @@ export async function namesInBackup(
   return names
 }
 
+const LOCAL_HOST = /^(?:localhost|127\.0\.0\.1|::1)$/i
+
+/**
+ * Point `SOURCE(CLICKHOUSE(DB 'shop' ...))` at the database being restored.
+ * A source on another server is left alone: its database is not the backup's.
+ */
+function withSourceDatabase(
+  statement: string,
+  options: { from: string; to: string; port: number },
+): string {
+  const tokens = [
+    ...statement.matchAll(
+      /'(?:[^'\\]|\\.|'')*'|`(?:[^`\\]|\\.|``)*`|\w+|[^\s\w]/gs,
+    ),
+  ]
+  const opening = ['SOURCE', '(', 'CLICKHOUSE', '(']
+  let depth = 0
+  let at = 0
+  for (; at < tokens.length; at++) {
+    // Deeper down, SOURCE could only be part of a column.
+    if (
+      depth === 0 &&
+      opening.every((word, i) => tokens[at + i]?.[0].toUpperCase() === word)
+    ) {
+      break
+    }
+    if (tokens[at][0] === '(') depth++
+    else if (tokens[at][0] === ')') depth--
+  }
+
+  // The settings are pairs of a name and a value.
+  const settings = new Map<string, RegExpExecArray>()
+  for (at += opening.length; at + 1 < tokens.length; at += 2) {
+    if (tokens[at][0] === ')') break
+    settings.set(tokens[at][0].toUpperCase(), tokens[at + 1])
+  }
+  const valueOf = (name: string) =>
+    settings.get(name)?.[0].replace(/^(['`])(.*)\1$/s, '$2')
+  const source = settings.get('DB')
+  if (
+    !source ||
+    valueOf('DB') !== options.from ||
+    !LOCAL_HOST.test(valueOf('HOST') ?? 'localhost') ||
+    Number(valueOf('PORT') ?? options.port) !== options.port
+  ) {
+    return statement
+  }
+  return (
+    statement.slice(0, source.index) +
+    `'${options.to}'` +
+    statement.slice(source.index + source[0].length)
+  )
+}
+
+/**
+ * The text of a backup, with the dictionaries of a SpinDB backup reading from
+ * `database`. Only the statement below a `-- Table:` line is looked at, and
+ * long lines are passed on in pieces, so rows are never held in memory.
+ */
+export async function* retargetDictionaries(
+  chunks: AsyncIterable<string> | Iterable<string>,
+  options: { database: string; port: number },
+): AsyncGenerator<string> {
+  let isFirst = true
+  let from: string | null = null
+  let isDone = false
+  let isAnnounced = false
+  // The start of a line that is still being read, and whether it was sent on.
+  let held = ''
+  let isPassing = false
+
+  function readLine(line: string): string {
+    if (isFirst) {
+      isFirst = false
+      isDone = line !== BACKUP_HEADER
+    } else if (from === null && line.startsWith('-- Database: ')) {
+      from = line.slice('-- Database: '.length)
+      isDone = from === options.database
+    } else if (line.startsWith('-- Table: ')) {
+      isAnnounced = true
+    } else if (isAnnounced && line !== '') {
+      isAnnounced = false
+      if (from !== null && line.startsWith('CREATE DICTIONARY ')) {
+        return withSourceDatabase(line, {
+          from,
+          to: options.database,
+          port: options.port,
+        })
+      }
+    }
+    return line
+  }
+
+  for await (const chunk of chunks) {
+    let output = ''
+    let start = 0
+    while (!isDone) {
+      const end = chunk.indexOf('\n', start)
+      if (end === -1) break
+      const text = chunk.slice(start, end)
+      output += `${isPassing ? text : readLine(held + text)}\n`
+      held = ''
+      isPassing = false
+      start = end + 1
+    }
+    const rest = chunk.slice(start)
+    if (isDone || isPassing) {
+      output += held + rest
+      held = ''
+    } else {
+      held += rest
+      const mayMatter =
+        isFirst || isAnnounced || held.length < 2 || held.startsWith('--')
+      if (!mayMatter) {
+        output += held
+        held = ''
+        isPassing = true
+      }
+    }
+    if (output) yield output
+  }
+  if (held) yield readLine(held)
+}
+
 /**
  * Make room for a clean restore. Drops what the backup creates again and keeps
  * the rest. A materialized view that is kept, and reads a restored table, would
@@ -452,7 +577,12 @@ function loadSqlBackup(
     })
 
     // Stream backup file to clickhouse client stdin
-    const fileStream = createReadStream(backupPath, { encoding: 'utf-8' })
+    const fileStream = Readable.from(
+      retargetDictionaries(createReadStream(backupPath, 'utf-8'), {
+        database,
+        port,
+      }),
+    )
 
     // Handle stdin errors (e.g., EPIPE when client exits early due to SQL error)
     proc.stdin.on('error', (error: NodeJS.ErrnoException) => {
