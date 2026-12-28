@@ -238,6 +238,17 @@ describe('MariaDB target, MySQL source', () => {
     )
   })
 
+  it('leaves a collation name in quoted text alone', () => {
+    assertEqual(
+      normalizeMysqlDumpForMariaDb(
+        "`v` varchar(64) COLLATE utf8mb4_0900_ai_ci DEFAULT 'utf8mb4_0900_ai_ci',",
+        '10.11.19',
+      ).line,
+      "`v` varchar(64) COLLATE utf8mb4_uca1400_nopad_ai_ci DEFAULT 'utf8mb4_0900_ai_ci',",
+      'only the collation should change',
+    )
+  })
+
   it('leaves row data that names a collation alone', () => {
     const normalizer = createMariaDbDumpNormalizer((line) =>
       normalizeMysqlDumpForMariaDb(line, '10.11.19'),

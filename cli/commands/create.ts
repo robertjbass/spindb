@@ -1350,6 +1350,9 @@ export const createCommand = new Command('create')
           } else {
             restoreSpinner.succeed(restoreOutcome.summary)
           }
+          if (result.conversion && !options.json) {
+            console.log(chalk.gray(`  ${result.conversion.summary}`))
+          }
         }
 
         tx.commit()

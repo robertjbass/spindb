@@ -196,14 +196,18 @@ async function createSqlBackup(
   }
 
   const sequences = await query(
-    `SELECT sequence_schema, sequence_name FROM information_schema.sequences
+    `SELECT sequence_schema, sequence_name, minimum_value, maximum_value
+     FROM information_schema.sequences
      WHERE sequence_catalog = current_database()`,
   )
-  for (const [schema, sequence] of sequences) {
+  for (const [schema, sequence, min, max] of sequences) {
     const key = `${escapeCockroachIdentifier(schema)}.${escapeCockroachIdentifier(sequence)}`
     const [[last, isCalled]] = await query(
       `SELECT last_value, is_called FROM ${key}`,
     )
+    // A sequence that was never used reports the value before its first one,
+    // which setval refuses. CREATE SEQUENCE alone restores it.
+    if (BigInt(last) < BigInt(min) || BigInt(last) > BigInt(max)) continue
     data.push(
       `SELECT setval('${key.replace(/'/g, "''")}', ${last}, ${/^t/i.test(isCalled)});`,
     )

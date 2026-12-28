@@ -34,7 +34,12 @@ import {
 import { createBackup, createSqlBackup } from './backup'
 import { createJwt } from './jwt'
 import { buildSqldArgs, sqldEnv } from './sqld-args'
-import { libsqlQuery, hranaValueToJs, libsqlApiRequest } from './api-client'
+import {
+  assertTokenStaysPrivate,
+  libsqlQuery,
+  hranaValueToJs,
+  libsqlApiRequest,
+} from './api-client'
 import {
   Engine,
   type Platform,
@@ -603,6 +608,9 @@ export class LibSQLEngine extends BaseEngine {
       )
     }
 
+    const authToken = url.searchParams.get('authToken') ?? undefined
+    if (authToken) await assertTokenStaysPrivate(url)
+
     // Only a SQLite file can replace the data of a libSQL container.
     const sqlPath = `${outputPath}.sql`
     try {
@@ -611,7 +619,7 @@ export class LibSQLEngine extends BaseEngine {
         sqlPath,
         {
           baseUrl: url.origin,
-          authToken: url.searchParams.get('authToken') ?? undefined,
+          authToken,
         },
       )
       await buildSqliteFile(sqlPath, outputPath)

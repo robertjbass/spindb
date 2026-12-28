@@ -201,8 +201,12 @@ export function createGeneratedColumnRewriter(): {
 
   return {
     next(line) {
-      const delimiter = DELIMITER.exec(line)
-      if (delimiter && !insert) inRoutine = delimiter[1] !== ';'
+      // Not while a quoted name continues: the line is part of that name
+      const delimiter =
+        insert || createTable !== null || insertHeader !== null
+          ? null
+          : DELIMITER.exec(line)
+      if (delimiter) inRoutine = delimiter[1] !== ';'
       // A trigger body can hold its own INSERT; it is the user's code
       if (inRoutine) return { line, columns: 0 }
 

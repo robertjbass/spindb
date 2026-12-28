@@ -8,9 +8,25 @@
 
 ## [0.84.8] - 2026-12-28
 
+### Changed
+
+- **`spindb pull` refuses engines where it could delete data.** SQLite and DuckDB are refused: there it deleted your local file. Redis, Valkey, QuestDB, libSQL and TigerBeetle are refused in the default mode, because they cannot hold the backup database it promised. The error names the `spindb restore` command to use instead. `--no-backup --force` still works on that second group.
+- Copying a remote libSQL database refuses to send its auth token over plain `http://` to a public host, where it would not be encrypted. Use `https://` or `libsql://`. Local and private addresses work as before.
+- **Restore refuses more unsafe dump files, before anything is changed.** It now notices most PostgreSQL, MySQL and MariaDB dumps that were cut off partway, and a MySQL or MariaDB `UPDATE` with a join that changes another database.
+
 ### Fixed
 
-- **Copying a MariaDB database into MySQL failed on any table with a generated column**, with "ERROR 3105: The value specified for generated column ... is not allowed". This affected `restore --from-url`, `pull` and `create --from`. Stored and virtual columns are now recreated as generated columns and MySQL computes their values. The output says how many, and `--json` reports it as `generatedColumnsRecalculated` under `remoteSource.rewrites`. All other values are copied unchanged.
+- **A failed `spindb pull` could lose your local data.** If loading the remote data or the post-script failed, the original was not put back, and its backup was deleted. The original is now put back. If that is not possible, the backup is kept and the error says where it is.
+- **`spindb pull --as <database> --force` deleted the existing copy before contacting the remote server**, so an unreachable server lost it. The remote is now copied first, and the old copy is put back if a later step fails.
+- `spindb pull --as <database>` could delete a database of that name that SpinDB did not know about. It is now refused without `--force`.
+- **A failed QuestDB restore left the tables it had added** while saying that everything was put back. It now names them, also as `leftoverTables` in `--json`, so you can drop them.
+- **A ClickHouse dictionary restored under another database name kept reading the original database.** It now reads the restored one. A dictionary whose source is a `QUERY` still reads the database named in the query.
+- SQLite and DuckDB: if replacing a database file failed and could not be undone, the log with the most recent writes was deleted. It is now kept, and the error says where it is.
+- A CockroachDB backup with a sequence that was never used could not be restored. Take a new backup.
+- `spindb stop` on TigerBeetle could end another program that used its port or its old process ID. It now ends only its own server.
+- **Copying a MariaDB database into MySQL failed on any table with a generated column**, with "ERROR 3105: The value specified for generated column ... is not allowed". This affected `restore --from-url`, `pull` and `create --from`. Stored and virtual columns are now recreated as generated columns and MySQL computes their values. `restore` says how many, and its `--json` output reports it as `generatedColumnsRecalculated` under `remoteSource.rewrites`. All other values are copied unchanged.
+- **A MariaDB dump file could not be restored into MySQL** if it had generated columns, a trigger, or the default collation of MariaDB 11.4 or newer. `spindb restore <file>` now converts such a file while reading it, as `--from-url` already did, gzipped files included. Your file is not changed. The output says what was converted, and `--json` reports it as `rewrites`. Dumps taken from MySQL are restored exactly as before.
+- Copying between MySQL and MariaDB, in either direction, no longer changes a collation name that is only text, such as a column default, a comment or a string in a trigger, also when that text spans several lines.
 
 ## [0.84.7] - 2026-12-27
 

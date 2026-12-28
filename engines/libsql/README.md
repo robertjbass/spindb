@@ -288,7 +288,7 @@ sqld holds a response in memory while it sends it. Measured on 0.24.32 (macOS, A
 
 The published sqld binaries are compiled with `SQLITE_TEMP_STORE=2` and sqld refuses `PRAGMA temp_store = ...`, so a sort, `CREATE INDEX`, `GROUP BY` or `DISTINCT` never spills to disk. By default nothing bounds it.
 
-With `--memory-budget-mb <n>` spindb starts sqld with `--hard-heap-limit-mb` (the budget minus 330 MB for responses, or minus a quarter when that is less) and `MALLOC_ARENA_MAX=1`. A statement that needs more fails with `out of memory`; the server and other connections keep working. A query that runs at the moment the limit is reached can fail too, so retry it. Building an index needs its keys plus roughly 30-60 bytes per row in memory: 3 million 32-character keys fit under 192 MB, 3 million 272-byte keys need more than 384 MB and fit under 900 MB. If an index does not fit, raise the budget.
+With `--memory-budget-mb <n>` spindb starts sqld with `--hard-heap-limit-mb` (the budget minus 330 MB for responses, or minus a quarter when that is less) and `MALLOC_ARENA_MAX=1`. A statement that needs more fails with `out of memory`; the server and other connections keep working. A query that runs at the moment the limit is reached can fail too, so retry it. Inside a transaction, a read that runs out of memory rolls back the whole transaction: stop there and start it again, because statements sent after the error are saved one by one. Building an index needs its keys plus roughly 30-60 bytes per row in memory: 3 million 32-character keys fit under 192 MB, 3 million 272-byte keys need more than 384 MB and fit under 900 MB. If an index does not fit, raise the budget.
 
 ## License
 

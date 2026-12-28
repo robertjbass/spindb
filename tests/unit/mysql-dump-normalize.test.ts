@@ -2,12 +2,17 @@ import { describe, it } from 'node:test'
 import { mkdtemp, readFile, rm, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import { randomBytes } from 'crypto'
+import { gzipSync } from 'zlib'
+import { Readable } from 'stream'
 import {
+  createMysqlDumpStream,
   createMariaDbDumpNormalizer,
   normalizeMariaDbDumpForMysql,
   normalizeMariaDbDumpFile,
   mapUca1400Collation,
   mapUca1400Utf8mb3Collation,
+  needsMysqlConversion,
   totalRewrites,
 } from '../../engines/mysql/dump-normalize'
 import { createGeneratedColumnRewriter } from '../../engines/mysql/generated-columns'
@@ -181,6 +186,11 @@ describe('MariaDB dump normalization: collations', () => {
 })
 
 describe('MariaDB dump normalization: sql_mode', () => {
+  it('leaves a user variable named sql_mode alone', () => {
+    const line = "SET @sql_mode = 'NO_AUTO_CREATE_USER';"
+    assertEqual(rewrite(line), line, 'user variable text is not a mode list')
+  })
+
   it('removes NO_AUTO_CREATE_USER from the middle of a mode list', () => {
     // MySQL 8 removed the mode and answers ERROR 1231 for it, which is what
     // breaks every trigger and routine in a MariaDB dump.
@@ -288,6 +298,96 @@ describe('MariaDB dump normalization: statements left to fail', () => {
 
     assertEqual(result.line, line, 'unchanged')
     assertEqual(totalRewrites(result.counts), 0, 'nothing rewritten')
+  })
+})
+
+describe('collation names in quoted text', () => {
+  const cases: Array<[string, string]> = [
+    [
+      "  `v` varchar(64) COLLATE utf8mb4_uca1400_ai_ci DEFAULT 'it''s utf8mb4_uca1400_ai_ci' COMMENT 'utf8mb3_uca1400_ai_ci',",
+      "  `v` varchar(64) COLLATE utf8mb4_0900_ai_ci DEFAULT 'it''s utf8mb4_uca1400_ai_ci' COMMENT 'utf8mb3_uca1400_ai_ci',",
+    ],
+    [
+      "SET NEW.a = \"utf8mb4_uca1400_ai_ci\", NEW.b = 'x\\' utf8mb4_uca1400_ai_ci';",
+      "SET NEW.a = \"utf8mb4_uca1400_ai_ci\", NEW.b = 'x\\' utf8mb4_uca1400_ai_ci';",
+    ],
+    [
+      "IF NEW.a = 'x' COLLATE 'utf8mb4_uca1400_ai_ci' THEN",
+      "IF NEW.a = 'x' COLLATE 'utf8mb4_0900_ai_ci' THEN",
+    ],
+  ]
+  for (const [line, expected] of cases) {
+    it(`converts only the collation: ${line.trim().slice(0, 40)}`, () => {
+      assertEqual(rewrite(line), expected, 'quoted text should not change')
+    })
+  }
+})
+
+describe('quoted text and comments that span lines', () => {
+  const NAME = 'utf8mb4_uca1400_ai_ci'
+  const MAPPED = 'utf8mb4_0900_ai_ci'
+
+  function convert(lines: string[]): string {
+    const normalizer = createMariaDbDumpNormalizer()
+    return lines.map((line) => normalizer.next(line).line).join('\n')
+  }
+  // Every collation in these lines is text, except the ones written as REAL.
+  function check(lines: string[]): void {
+    assertEqual(
+      convert(lines.map((line) => line.replaceAll('REAL', NAME))),
+      lines.join('\n').replaceAll('REAL', MAPPED),
+      'only real collations should change',
+    )
+  }
+  const routine = (...body: string[]) => [
+    'DELIMITER ;;',
+    '/*!50003 CREATE*/ /*!50003 TRIGGER `t` BEFORE INSERT ON `a` FOR EACH ROW BEGIN',
+    ...body,
+    'IF NEW.a COLLATE REAL = 1 THEN SET @x = 1; END IF;',
+    'END */;;',
+    'DELIMITER ;',
+    '/*!50003 SET collation_connection = REAL */ ;',
+  ]
+
+  const bodies: Array<[string, string[]]> = [
+    ['a string', ["SET NEW.a = 'one", `${NAME} it''s \\' ${NAME}`, "';"]],
+    ['a line that ends in a backslash', ["SET NEW.a = 'one\\", `${NAME}';`]],
+    ['a double-quoted string', ['SET NEW.a = "it\'s', `INSERT ${NAME}`, '";']],
+    [
+      'a string in an INSERT',
+      ["INSERT INTO log VALUES ('one;", `two ${NAME};`, "');"],
+    ],
+    ['line comments', ["-- it's", "# it's", "SET @a = 1; -- it's"]],
+    ['block comments', ["/* it's */ SET @a = 1;", '/* one', "it's", '*/']],
+    ['a decrement', ["SET @a = 1--1, @b = 'x';"]],
+    [
+      'a collation name on its own line',
+      ["IF NEW.a = 'x' COLLATE", "  -- it's", "  'REAL' THEN", 'END IF;'],
+    ],
+  ]
+  for (const [name, body] of bodies) {
+    it(`follows ${name}`, () => check(routine(...body)))
+  }
+
+  it('follows a routine created with NO_BACKSLASH_ESCAPES', () => {
+    check([
+      "/*!50003 SET sql_mode              = 'NO_BACKSLASH_ESCAPES' */ ;",
+      ...routine("SET NEW.a = '\\';", "SET NEW.a = 'one", `${NAME}';`),
+      '/*!50003 SET sql_mode              = @saved_sql_mode */ ;',
+      ...routine("SET NEW.a = '\\'", `${NAME}';`),
+    ])
+  })
+
+  it('converts the rest of the dump after text it could not follow', () => {
+    check([
+      '`left open',
+      '-- Table structure',
+      'CREATE TABLE `a` (`b` text) COLLATE=REAL;',
+      ...routine().slice(0, 2),
+      "SET NEW.a = 'left open;",
+      'DELIMITER ;',
+      'CREATE TABLE `c` (`b` text) COLLATE=REAL;',
+    ])
   })
 })
 
@@ -657,6 +757,23 @@ describe('generated column values', () => {
     )
   })
 
+  it('does not read DELIMITER inside a quoted name as a directive', () => {
+    const table = [
+      'CREATE TABLE `t` (',
+      '  `id` int(11) NOT NULL,',
+      '  `g',
+      'DELIMITER $$',
+      'x` int(11) GENERATED ALWAYS AS (`id` * 2) STORED',
+      ');',
+    ]
+    const result = rewriteDump([...table, 'INSERT INTO `t` VALUES (1,2);'])
+    assertEqual(
+      result.lines.at(-1),
+      'INSERT INTO `t` VALUES (1,DEFAULT);',
+      'the value should be rewritten',
+    )
+  })
+
   it('leaves other tables, trigger bodies and unexpected rows alone', () => {
     const untouched = [
       'CREATE TABLE `plain` (',
@@ -678,5 +795,93 @@ describe('generated column values', () => {
       'nothing should change',
     )
     assertEqual(result.columns, 0, 'nothing counted')
+  })
+})
+
+describe('needsMysqlConversion', () => {
+  const MARIADB_11 =
+    '/*M!999999\\- enable the sandbox mode */ \n-- MariaDB dump 10.19-11.4.13-MariaDB, for Linux (x86_64)\n--\n'
+  const cases: Array<[string, string | Buffer, boolean]> = [
+    ['a MariaDB 11 dump', MARIADB_11, true],
+    ['a gzipped MariaDB dump', gzipSync(MARIADB_11), true],
+    [
+      'a large gzipped MariaDB dump',
+      // Incompressible, so the reader stops long before the end of the file
+      gzipSync(
+        Buffer.concat([Buffer.from(MARIADB_11), randomBytes(1_000_000)]),
+      ),
+      true,
+    ],
+    [
+      'an old MariaDB client',
+      '-- MySQL dump 10.17  Distrib 10.3.39-MariaDB, for Linux (x86_64)\n',
+      true,
+    ],
+    [
+      'a MySQL dump that only mentions MariaDB',
+      "-- MySQL dump 10.13  Distrib 8.4.11, for Linux (x86_64)\n--\n-- Host: MariaDB    Database: from-MariaDB\n-- Server version\t8.4.11\nINSERT INTO `t` VALUES ('\\n-- MariaDB dump 10.19');\n",
+      false,
+    ],
+    [
+      'a file with a MariaDB header inside a value',
+      "SET @note = 'hello\n-- MariaDB dump 10.19\nworld';\n",
+      false,
+    ],
+    ['a plain SQL file', 'CREATE TABLE t (id INT);\n', false],
+    ['an empty file', '', false],
+  ]
+
+  for (const [name, content, expected] of cases) {
+    it(`${expected ? 'converts' : 'leaves alone'} ${name}`, async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'spindb-header-'))
+      try {
+        const filePath = join(dir, 'dump.sql')
+        await writeFile(filePath, content)
+        assertEqual(
+          await needsMysqlConversion({
+            filePath,
+            compressed: typeof content !== 'string',
+          }),
+          expected,
+          name,
+        )
+      } finally {
+        await rm(dir, { recursive: true, force: true })
+      }
+    })
+  }
+
+  it('does not convert a dump twice', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'spindb-header-'))
+    try {
+      const inputPath = join(dir, 'source.sql')
+      const outputPath = join(dir, 'converted.sql')
+      await writeFile(inputPath, MARIADB_11)
+      await normalizeMariaDbDumpFile({ inputPath, outputPath, forMysql: true })
+      assertEqual(
+        await needsMysqlConversion({ filePath: outputPath, compressed: false }),
+        false,
+        'the converted file should be recognized',
+      )
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('MariaDB dump conversion: memory', () => {
+  it('reads the dump only as fast as MySQL takes it', async () => {
+    const row = `INSERT INTO t VALUES ('${'x'.repeat(200_000)}');\n`
+    let read = 0
+    async function* rows() {
+      for (; read < 500; read++) yield Buffer.from(row)
+    }
+    const { stream } = createMysqlDumpStream(Readable.from(rows()))
+    let taken = 0
+    for await (const _part of stream) {
+      if (++taken === 5) break
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    assert(read < 100, `${read} rows were read for ${taken} parts`)
   })
 })

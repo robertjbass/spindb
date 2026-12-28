@@ -38,6 +38,14 @@ CREATE TABLE trades東京 (x INT)`
     nodeAssert.deepEqual(await tablesInDump([dump]), tables)
     // The same in pieces of one character, as a file can be split anywhere.
     nodeAssert.deepEqual(await tablesInDump([...dump]), tables)
+    // After a failed restore, also the ones the dump drops first.
+    nodeAssert.deepEqual(await tablesInDump([dump], { all: true }), [
+      'a b',
+      'own',
+      'twice',
+      'c',
+      'trades東京',
+    ])
   })
 
   it('writes each value the way QuestDB reads it back', () => {

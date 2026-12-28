@@ -24,7 +24,7 @@ import {
 } from '../../types'
 import { loadLocalQuestAuth } from './auth'
 
-type QuestServer = {
+export type QuestServer = {
   host: string
   port: number
   database: string
@@ -151,6 +151,14 @@ export function sqlLiteral(value: string | null, type: string): string {
   return `'${value.replace(/'/g, "''")}'`
 }
 
+export async function listTables(server: QuestServer): Promise<string[]> {
+  const rows = await queryRows(
+    server,
+    `SELECT table_name FROM tables() WHERE table_name NOT LIKE 'sys.%'`,
+  )
+  return rows.map(([table]) => table ?? '')
+}
+
 /** Every table of a QuestDB server and its rows, as SQL. */
 export async function dumpTables(
   server: QuestServer,
@@ -163,10 +171,7 @@ export async function dumpTables(
   ]
 
   // Get list of tables
-  const tablesQuery = `SELECT table_name FROM tables() WHERE table_name NOT LIKE 'sys.%'`
-  const tables = (await queryRows(server, tablesQuery)).map(
-    ([table]) => table ?? '',
-  )
+  const tables = await listTables(server)
 
   logDebug(`Found ${tables.length} tables in ${server.database}`)
 

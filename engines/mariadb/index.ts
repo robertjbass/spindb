@@ -1054,8 +1054,8 @@ export class MariaDBEngine extends BaseEngine {
       const counts = await normalizeMariaDbDumpFile({
         inputPath: rawPath,
         outputPath: result.filePath,
-        normalizeLine: (line) =>
-          normalizeMysqlDumpForMariaDb(line, targetVersion),
+        normalizeLine: (line, state) =>
+          normalizeMysqlDumpForMariaDb(line, targetVersion, state),
       })
       if (counts.collationsMapped === 0 || !result.remoteSource) return result
 
