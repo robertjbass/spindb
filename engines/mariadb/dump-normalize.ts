@@ -13,8 +13,10 @@
 import { compareVersions } from '../../core/version-utils'
 import {
   emptyNormalizationCounts,
+  newQuoteState,
   replaceOutsideQuotes,
   type NormalizedDumpLine,
+  type QuoteState,
 } from '../mysql/dump-normalize'
 
 const FIRST_VERSION_WITH_0900_NAMES = '11.4.5'
@@ -67,28 +69,32 @@ const ROW_STATEMENT = /^\s*(?:INSERT|REPLACE)\b/i
 export function normalizeMysqlDumpForMariaDb(
   line: string,
   targetVersion?: string,
+  state: QuoteState = newQuoteState(),
 ): NormalizedDumpLine {
   const counts = emptyNormalizationCounts()
-  if (ROW_STATEMENT.test(line)) return { line, counts }
+  if (!state.open && ROW_STATEMENT.test(line)) return { line, counts }
 
   const targetKnows0900 =
     targetVersion !== undefined &&
     compareVersions(targetVersion, FIRST_VERSION_WITH_0900_NAMES) >= 0
 
-  const result = replaceOutsideQuotes(line, (sql) =>
-    sql.replace(
-      MYSQL_0900,
-      (name: string, code: string | undefined, suffix: string) => {
-        const language = code?.toLowerCase()
-        if (targetKnows0900 && (!language || LANGUAGES[language])) return name
+  const result = replaceOutsideQuotes(
+    line,
+    (sql) =>
+      sql.replace(
+        MYSQL_0900,
+        (name: string, code: string | undefined, suffix: string) => {
+          const language = code?.toLowerCase()
+          if (targetKnows0900 && (!language || LANGUAGES[language])) return name
 
-        counts.collationsMapped++
-        if (suffix.toLowerCase() === 'bin') return 'utf8mb4_nopad_bin'
-        const mapped =
-          language && (LANGUAGES[language] ?? NEAREST_LANGUAGES[language])
-        return `utf8mb4_uca1400_${mapped ? `${mapped}_` : ''}nopad_${suffix.toLowerCase()}`
-      },
-    ),
+          counts.collationsMapped++
+          if (suffix.toLowerCase() === 'bin') return 'utf8mb4_nopad_bin'
+          const mapped =
+            language && (LANGUAGES[language] ?? NEAREST_LANGUAGES[language])
+          return `utf8mb4_uca1400_${mapped ? `${mapped}_` : ''}nopad_${suffix.toLowerCase()}`
+        },
+      ),
+    state,
   )
   return { line: result, counts }
 }

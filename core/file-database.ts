@@ -189,6 +189,7 @@ export async function copyDatabaseFile(options: {
 
   // Beside the target, so the final rename stays on one filesystem.
   const workDir = await mkdtemp(join(dirname(target), '.spindb-copy-'))
+  let holdsOnlyLog = false
   try {
     const snapshot =
       engine === Engine.SQLite
@@ -210,11 +211,25 @@ export async function copyDatabaseFile(options: {
       }
       await rename(snapshot, target)
     } catch (error) {
-      for (const { from, to } of setAside) await rename(to, from)
-      throw error
+      const notPutBack: string[] = []
+      for (const { from, to } of setAside) {
+        try {
+          await rename(to, from)
+        } catch (undoError) {
+          notPutBack.push(`"${to}" to "${from}" (${String(undoError)})`)
+        }
+      }
+      if (notPutBack.length === 0) throw error
+      holdsOnlyLog = true
+      throw new Error(
+        `"${target}" could not be replaced (${String(error)}), and its log, ` +
+          'which can hold recent writes, could not be put back. Nothing was ' +
+          `deleted. Before opening the database, move ${notPutBack.join(' and ')}.`,
+        { cause: error },
+      )
     }
   } catch (error) {
-    if (!isFileLockedError(error)) throw error
+    if (holdsOnlyLog || !isFileLockedError(error)) throw error
     throw new Error(
       `Another process has "${basename(source)}" or "${basename(target)}" ` +
         'open, so the database could not be copied. Close every connection to ' +
@@ -222,7 +237,7 @@ export async function copyDatabaseFile(options: {
       { cause: error },
     )
   } finally {
-    await rm(workDir, { recursive: true, force: true })
+    if (!holdsOnlyLog) await rm(workDir, { recursive: true, force: true })
   }
 }
 
