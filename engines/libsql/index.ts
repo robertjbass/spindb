@@ -33,7 +33,7 @@ import {
 } from './restore'
 import { createBackup, createSqlBackup } from './backup'
 import { createJwt } from './jwt'
-import { buildSqldArgs } from './sqld-args'
+import { buildSqldArgs, sqldEnv } from './sqld-args'
 import {
   assertTokenStaysPrivate,
   libsqlQuery,
@@ -278,6 +278,7 @@ export class LibSQLEngine extends BaseEngine {
       port,
       dbPath,
       jwtKeyPath: hasJwtKey ? jwtKeyPath : undefined,
+      memoryBudgetMb: container.memoryBudgetMb,
     })
 
     logDebug(`Starting sqld with args: ${args.join(' ')}`)
@@ -305,6 +306,7 @@ export class LibSQLEngine extends BaseEngine {
       cwd: containerDir,
       stdio: ['ignore', 'ignore', logFd],
       detached: true,
+      env: { ...process.env, ...sqldEnv(container.memoryBudgetMb) },
     }
 
     const proc = spawn(sqldServer, args, spawnOpts)

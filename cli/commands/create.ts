@@ -523,7 +523,7 @@ export const createCommand = new Command('create')
   )
   .option(
     '--memory-budget-mb <number>',
-    'Soft memory budget in MB; engines run lean within it (MySQL/MariaDB so far, others ignore it)',
+    'Memory budget in MB. MySQL and MariaDB run lean within it; for libSQL it is a hard limit, and a query that needs more fails. Other engines ignore it',
   )
   .option(
     '-f, --force',

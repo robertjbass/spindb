@@ -50,11 +50,51 @@ export const SQLD_MAX_RESPONSE_SIZE = '50MB'
  */
 export const SQLD_MAX_TOTAL_RESPONSE_SIZE = '100MB'
 
+/**
+ * Memory (MB) sqld needs beside SQLite's heap: the measured worst case of
+ * SQLD_MAX_TOTAL_RESPONSE_SIZE in flight, process baseline included.
+ */
+const SQLD_OVERHEAD_MB = 330
+
+/**
+ * SQLite heap limit (MB) for a memory budget, or null without a budget.
+ *
+ * sqld is compiled with SQLITE_TEMP_STORE=2 and refuses `PRAGMA temp_store =`,
+ * so a sort, index build, GROUP BY or DISTINCT never spills to disk: it grows
+ * until the machine or cgroup runs out. With a hard limit that one statement
+ * fails with "out of memory" and the server keeps serving. A soft limit does
+ * not stop a sort, and a hard limit already implies an equal soft one.
+ *
+ * The overhead is capped at a quarter of the budget so a small budget still
+ * leaves most of it to queries.
+ */
+export function sqldHeapLimitMb(budgetMb: number | undefined): number | null {
+  if (!budgetMb || budgetMb <= 0) return null
+  const overheadMb = Math.min(SQLD_OVERHEAD_MB, Math.floor(budgetMb / 4))
+  return Math.max(1, budgetMb - overheadMb)
+}
+
+/**
+ * Extra environment for sqld. The heap limit counts live allocations only.
+ * glibc gives each thread its own arena and keeps freed memory in it, so big
+ * queries on different threads add up: measured on Linux with a 700 MB limit,
+ * 1.5 GB resident after 12 failed queries, against 775 MB with one arena.
+ * Other C libraries ignore the variable.
+ */
+export function sqldEnv(
+  budgetMb: number | undefined,
+): Record<string, string> | undefined {
+  return sqldHeapLimitMb(budgetMb) === null
+    ? undefined
+    : { MALLOC_ARENA_MAX: '1' }
+}
+
 export function buildSqldArgs(options: {
   bindAddress: string
   port: number
   dbPath: string
   jwtKeyPath?: string
+  memoryBudgetMb?: number
 }): string[] {
   const args = [
     '--http-listen-addr',
@@ -68,6 +108,10 @@ export function buildSqldArgs(options: {
     '--max-total-response-size',
     SQLD_MAX_TOTAL_RESPONSE_SIZE,
   ]
+  const heapLimitMb = sqldHeapLimitMb(options.memoryBudgetMb)
+  if (heapLimitMb !== null) {
+    args.push('--hard-heap-limit-mb', String(heapLimitMb))
+  }
   if (options.jwtKeyPath) {
     args.push('--auth-jwt-key-file', options.jwtKeyPath)
   }

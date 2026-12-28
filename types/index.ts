@@ -47,7 +47,8 @@ export type ContainerConfig = {
   // Soft memory budget (MB) for the engine's fixed structures. Each engine
   // translates it into its own server args (see core/memory-budget.ts): MySQL
   // turns off performance_schema + shrinks the buffer pool; MariaDB trims its
-  // caches; others run at defaults. Set via `spindb create --memory-budget-mb`,
+  // caches; libSQL caps SQLite's heap (engines/libsql/sqld-args.ts); others run
+  // at defaults. Set via `spindb create --memory-budget-mb`,
   // persisted so it re-applies on every start. Unset = engine defaults.
   memoryBudgetMb?: number
   // Remote database linking (external databases not managed by SpinDB)
@@ -301,7 +302,7 @@ export type RestoreResult = {
   diagnostics?: PgRestoreDiagnostics
   /**
    * The restore moved SOME data and then hit errors. Set by engines that
-   * restore piecewise (InfluxDB writes table by table) so a partial result is
+   * restore piecewise (InfluxDB table by table, libSQL statement by statement) so a partial result is
    * reported as such instead of being classified as an unexplained failure and
    * rolled back.
    */

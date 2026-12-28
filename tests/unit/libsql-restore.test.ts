@@ -12,6 +12,8 @@ import {
   rmSync,
   writeFileSync,
 } from 'fs'
+import { createServer } from 'http'
+import type { AddressInfo } from 'net'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { assert, assertEqual } from '../utils/assertions'
@@ -20,6 +22,7 @@ import {
   recoverInterruptedRestore,
   restoreBackup,
 } from '../../engines/libsql/restore'
+import { classifyRestoreOutcome } from '../../core/restore-outcome'
 
 describe('libSQL Restore Module', () => {
   describe('detectBackupFormat', () => {
@@ -73,6 +76,83 @@ describe('libSQL Restore Module', () => {
       assert(
         format.restoreCommand!.includes(filePath),
         'Restore command should include file path',
+      )
+    })
+  })
+
+  describe('restoring a SQL dump', () => {
+    // Stands in for sqld: refuses what `refuse` returns an error for.
+    async function restoreSql(
+      dump: string,
+      refuse: (sql: string) => string | undefined,
+    ) {
+      const root = mkdtempSync(join(tmpdir(), 'spindb-libsql-sql-'))
+      const file = join(root, 'dump.sql')
+      writeFileSync(file, dump)
+      const server = createServer((request, response) => {
+        let body = ''
+        request.on('data', (chunk) => (body += chunk))
+        request.on('end', () => {
+          const message = refuse(JSON.parse(body).requests[0].stmt.sql)
+          const result = message
+            ? { type: 'error', error: { message } }
+            : { type: 'ok' }
+          response.end(JSON.stringify({ baton: null, results: [result] }))
+        })
+      })
+      await new Promise<void>((done) => server.listen(0, '127.0.0.1', done))
+      try {
+        return await restoreBackup(file, {
+          containerName: 'spindb-test-no-such-container',
+          dataDir: root,
+          port: (server.address() as AddressInfo).port,
+          server: {
+            resolveSqld: async () => 'unused',
+            isRunning: async () => true,
+            stop: async () => {},
+            start: async () => {},
+          },
+        })
+      } finally {
+        server.close()
+        rmSync(root, { recursive: true, force: true })
+      }
+    }
+
+    it('reports a failed statement, without its values', async () => {
+      const outcome = classifyRestoreOutcome(
+        await restoreSql(
+          `PRAGMA journal_mode=WAL;
+           CREATE TABLE FATAL_LOG (v TEXT);
+           INSERT INTO FATAL_LOG VALUES ('private value');
+           INSERT INTO t VALUES ('kept');
+           CREATE UNIQUE INDEX by_v ON FATAL_LOG (v);
+           INSERT INTO sqlite_stat1 VALUES ('t', NULL, '1');`,
+          (sql) => {
+            if (sql.startsWith('PRAGMA')) return `unsupported statement: ${sql}`
+            if (sql.includes('INDEX')) return 'SQLite error: out of memory'
+            if (sql.includes('private')) return 'UNIQUE constraint failed: v'
+            if (sql.includes('stat1')) return 'no such table: sqlite_stat1'
+            return undefined
+          },
+        ),
+      )
+      assertEqual(outcome.failed, false, 'not a total failure')
+      assertEqual(outcome.status, 'completed_with_errors', 'status')
+      assertEqual(
+        outcome.diagnostics.restoreErrors.join('\n'),
+        'Statement 3 (INSERT INTO FATAL_LOG): libSQL query error: UNIQUE constraint failed: v\n' +
+          'Statement 5 (CREATE UNIQUE INDEX by_v ON FATAL_LOG): libSQL query error: SQLite error: out of memory',
+        'what failed',
+      )
+    })
+
+    it('fails when not one statement worked', async () => {
+      await rejects(
+        restoreSql('PRAGMA user_version=1; CREATE TABLE t (v);', (sql) =>
+          sql.startsWith('PRAGMA') ? undefined : 'database is locked',
+        ),
+        /Nothing was restored: all 1 statement\(s\) failed.*database is locked/,
       )
     })
   })

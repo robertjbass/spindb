@@ -1,6 +1,8 @@
 import { describe, it } from 'node:test'
 import {
   buildSqldArgs,
+  sqldEnv,
+  sqldHeapLimitMb,
   SQLD_CHECKPOINT_INTERVAL_SECONDS,
   SQLD_MAX_RESPONSE_SIZE,
   SQLD_MAX_TOTAL_RESPONSE_SIZE,
@@ -95,5 +97,38 @@ describe('buildSqldArgs', () => {
       '/c/jwt-key.pem',
       'key flag with a key',
     )
+  })
+})
+
+describe('sqldHeapLimitMb', () => {
+  it('leaves room for responses, at most a quarter of the budget', () => {
+    assertEqual(sqldHeapLimitMb(256), 192, 'small budget keeps a quarter')
+    assertEqual(sqldHeapLimitMb(1280), 960, 'just under the fixed overhead')
+    assertEqual(sqldHeapLimitMb(4096), 3766, 'large budget keeps 330 MB')
+  })
+
+  it('leaves sqld alone without a budget', () => {
+    for (const budget of [undefined, 0]) {
+      assertEqual(sqldHeapLimitMb(budget), null, 'no limit')
+      assertEqual(sqldEnv(budget), undefined, 'no allocator setting')
+      const args = buildSqldArgs({
+        bindAddress: '127.0.0.1',
+        port: 8080,
+        dbPath: '/data/data.db',
+        memoryBudgetMb: budget,
+      })
+      assertEqual(flagValue(args, '--hard-heap-limit-mb'), undefined, 'no flag')
+    }
+  })
+
+  it('passes the limit to sqld together with one malloc arena', () => {
+    const args = buildSqldArgs({
+      bindAddress: '127.0.0.1',
+      port: 8080,
+      dbPath: '/data/data.db',
+      memoryBudgetMb: 1280,
+    })
+    assertEqual(flagValue(args, '--hard-heap-limit-mb'), '960', 'limit flag')
+    assertEqual(sqldEnv(1280)?.MALLOC_ARENA_MAX, '1', 'one arena')
   })
 })
