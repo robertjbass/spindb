@@ -321,6 +321,74 @@ describe('collation names in quoted text', () => {
   }
 })
 
+describe('quoted text and comments that span lines', () => {
+  const NAME = 'utf8mb4_uca1400_ai_ci'
+  const MAPPED = 'utf8mb4_0900_ai_ci'
+
+  function convert(lines: string[]): string {
+    const normalizer = createMariaDbDumpNormalizer()
+    return lines.map((line) => normalizer.next(line).line).join('\n')
+  }
+  // Every collation in these lines is text, except the ones written as REAL.
+  function check(lines: string[]): void {
+    assertEqual(
+      convert(lines.map((line) => line.replaceAll('REAL', NAME))),
+      lines.join('\n').replaceAll('REAL', MAPPED),
+      'only real collations should change',
+    )
+  }
+  const routine = (...body: string[]) => [
+    'DELIMITER ;;',
+    '/*!50003 CREATE*/ /*!50003 TRIGGER `t` BEFORE INSERT ON `a` FOR EACH ROW BEGIN',
+    ...body,
+    'IF NEW.a COLLATE REAL = 1 THEN SET @x = 1; END IF;',
+    'END */;;',
+    'DELIMITER ;',
+    '/*!50003 SET collation_connection = REAL */ ;',
+  ]
+
+  const bodies: Array<[string, string[]]> = [
+    ['a string', ["SET NEW.a = 'one", `${NAME} it''s \\' ${NAME}`, "';"]],
+    ['a line that ends in a backslash', ["SET NEW.a = 'one\\", `${NAME}';`]],
+    ['a double-quoted string', ['SET NEW.a = "it\'s', `INSERT ${NAME}`, '";']],
+    [
+      'a string in an INSERT',
+      ["INSERT INTO log VALUES ('one;", `two ${NAME};`, "');"],
+    ],
+    ['line comments', ["-- it's", "# it's", "SET @a = 1; -- it's"]],
+    ['block comments', ["/* it's */ SET @a = 1;", '/* one', "it's", '*/']],
+    ['a decrement', ["SET @a = 1--1, @b = 'x';"]],
+    [
+      'a collation name on its own line',
+      ["IF NEW.a = 'x' COLLATE", "  -- it's", "  'REAL' THEN", 'END IF;'],
+    ],
+  ]
+  for (const [name, body] of bodies) {
+    it(`follows ${name}`, () => check(routine(...body)))
+  }
+
+  it('follows a routine created with NO_BACKSLASH_ESCAPES', () => {
+    check([
+      "/*!50003 SET sql_mode              = 'NO_BACKSLASH_ESCAPES' */ ;",
+      ...routine("SET NEW.a = '\\';", "SET NEW.a = 'one", `${NAME}';`),
+      '/*!50003 SET sql_mode              = @saved_sql_mode */ ;',
+      ...routine("SET NEW.a = '\\'", `${NAME}';`),
+    ])
+  })
+
+  it('converts the rest of the dump after text it could not follow', () => {
+    check([
+      '`left open',
+      '-- Table structure',
+      'CREATE TABLE `a` (`b` text) COLLATE=REAL;',
+      ...routine().slice(0, 2),
+      "SET NEW.a = 'left open;",
+      'DELIMITER ;',
+      'CREATE TABLE `c` (`b` text) COLLATE=REAL;',
+    ])
+  })
+})
+
 describe('normalizeMariaDbDumpFile', () => {
   it('rewrites a whole dump as a stream and reports what it changed', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'spindb-normalize-'))

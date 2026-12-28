@@ -109,6 +109,9 @@ const UTF8MB3_UCA1400 = /\b(?:utf8mb3|utf8)_uca1400_([a-z0-9_]+)/gi
 // Not `@sql_mode`, a user variable that may hold any text
 const SQL_MODE_ASSIGNMENT = /(?<!(?<!@)@)\bsql_mode\s*=\s*'/i
 const ROW_STATEMENT = /^\s*(?:INSERT|REPLACE)\b/i
+const DELIMITER_LINE = /^DELIMITER\s+(\S+)\s*$/i
+const STATEMENT_START = /^(?:-- |\/\*M?!|(?:CREATE|DROP|INSERT|LOCK|UNLOCK) )/
+const ROUTINE_SQL_MODE = /^\/\*!50003 SET sql_mode\s*=\s*(.*)/i
 const SANDBOX_DIRECTIVE = /^\s*\/\*M!\d+\\?-.*sandbox mode.*\*\/\s*;?\s*$/i
 const NO_AUTO_CREATE_USER = 'NO_AUTO_CREATE_USER'
 const CONVERTED_MARKER = '-- Converted for MySQL by SpinDB'
@@ -156,27 +159,87 @@ function normalizeUca1400Suffix(suffix: string): string {
   return suffix.toLowerCase().replace(/^nopad_/, '')
 }
 
-const QUOTED = /'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|`[^`]*`/g
 const COLLATION_CONTEXT = /\bcollat(?:e|ion\w*)\s*=?\s*$/i
+// `/*!` and `/*M!` are not comments: the server runs what is inside.
+const HIDDEN_START = /['"`]|\/\*(?!M?!)|#|--(?=\s|$)/g
+
+/** Where one line of a dump leaves off, for the line after it. */
+export type QuoteState = {
+  /** What ends the quoted text or comment that is still open, or null. */
+  open: "'" | '"' | '`' | '*/' | null
+  /** The last code was `COLLATE`, so a quoted name is a collation. */
+  afterCollate: boolean
+  /** False under the sql_mode NO_BACKSLASH_ESCAPES. */
+  backslashEscapes: boolean
+}
+
+export function newQuoteState(): QuoteState {
+  return { open: null, afterCollate: false, backslashEscapes: true }
+}
+
+/** The index just past what ends the open text in `line`, or -1. */
+function findEnd(line: string, from: number, state: QuoteState): number {
+  const end = state.open!
+  const canEscape = state.backslashEscapes && (end === "'" || end === '"')
+  for (
+    let at = line.indexOf(end, from);
+    at !== -1;
+    at = line.indexOf(end, at + 1)
+  ) {
+    let slashes = 0
+    if (canEscape) {
+      while (at - slashes > from && line[at - slashes - 1] === '\\') slashes++
+    }
+    if (slashes % 2 === 0) return at + end.length
+  }
+  return -1
+}
 
 /**
- * Apply `rewrite` to the parts of a schema line that are not quoted. A default,
- * a comment or a trigger may hold a collation name as text, and that text must
- * arrive unchanged. `COLLATE 'name'` is still a collation.
+ * Apply `rewrite` to the parts of a schema line that are not quoted and not a
+ * comment. A default, a comment or a trigger may hold a collation name as text,
+ * and that text must arrive unchanged. `COLLATE 'name'` is still a collation.
+ * `state` carries what is open from one line to the next.
  */
 export function replaceOutsideQuotes(
   line: string,
   rewrite: (code: string) => string,
+  state: QuoteState = newQuoteState(),
 ): string {
   let result = ''
-  let copied = 0
-  for (const match of line.matchAll(QUOTED)) {
-    const before = line.slice(copied, match.index)
-    const isCollation = COLLATION_CONTEXT.test(before)
-    result += rewrite(before) + (isCollation ? rewrite(match[0]) : match[0])
-    copied = match.index + match[0].length
+  let at = 0
+  if (state.open) {
+    at = findEnd(line, 0, state)
+    if (at === -1) return line
+    state.open = null
+    result = line.slice(0, at)
   }
-  return result + rewrite(line.slice(copied))
+  for (;;) {
+    HIDDEN_START.lastIndex = at
+    const start = HIDDEN_START.exec(line)
+    const code = line.slice(at, start?.index)
+    result += rewrite(code)
+    if (code.trim() !== '') {
+      // The `=` of `COLLATE = 'name'` can be on a line of its own.
+      state.afterCollate = COLLATION_CONTEXT.test(
+        state.afterCollate ? `collate ${code}` : code,
+      )
+    }
+    if (!start) return result
+    const [opener] = start
+    if (opener === '#' || opener === '--') {
+      return result + line.slice(start.index)
+    }
+    const isComment = opener === '/*'
+    const isCollation = !isComment && state.afterCollate
+    if (!isComment) state.afterCollate = false
+    state.open = isComment ? '*/' : (opener as QuoteState['open'])
+    at = findEnd(line, start.index + opener.length, state)
+    if (at === -1) return result + line.slice(start.index)
+    state.open = null
+    const text = line.slice(start.index, at)
+    result += isCollation ? rewrite(text) : text
+  }
 }
 
 /**
@@ -185,7 +248,10 @@ export function replaceOutsideQuotes(
  * Pure: the whole contract of the conversion lives here, so it is unit tested
  * line by line rather than by diffing a real dump.
  */
-export function normalizeMariaDbDumpForMysql(line: string): NormalizedDumpLine {
+export function normalizeMariaDbDumpForMysql(
+  line: string,
+  state: QuoteState = newQuoteState(),
+): NormalizedDumpLine {
   const counts = emptyNormalizationCounts()
 
   if (SANDBOX_DIRECTIVE.test(line)) {
@@ -204,20 +270,23 @@ export function normalizeMariaDbDumpForMysql(line: string): NormalizedDumpLine {
   // spans many lines and only the first one starts with `INSERT`, so the rest
   // of the statement is protected by `createMariaDbDumpNormalizer`, not here.
   // Call that, not this, to rewrite a real dump.
-  if (ROW_STATEMENT.test(line)) {
+  if (!state.open && ROW_STATEMENT.test(line)) {
     return { line, counts }
   }
 
-  let result = replaceOutsideQuotes(line, (code) =>
-    code
-      .replace(UTF8MB4_UCA1400, (_match, suffix: string) => {
-        counts.collationsMapped++
-        return mapUca1400Collation(suffix)
-      })
-      .replace(UTF8MB3_UCA1400, (_match, suffix: string) => {
-        counts.collationsMapped++
-        return mapUca1400Utf8mb3Collation(suffix)
-      }),
+  let result = replaceOutsideQuotes(
+    line,
+    (code) =>
+      code
+        .replace(UTF8MB4_UCA1400, (_match, suffix: string) => {
+          counts.collationsMapped++
+          return mapUca1400Collation(suffix)
+        })
+        .replace(UTF8MB3_UCA1400, (_match, suffix: string) => {
+          counts.collationsMapped++
+          return mapUca1400Utf8mb3Collation(suffix)
+        }),
+    state,
   )
 
   if (
@@ -271,6 +340,11 @@ export function normalizeMariaDbDumpForMysql(line: string): NormalizedDumpLine {
  * and close the guard early; a dump cannot, and a dump is the only input this
  * converts.
  *
+ * Quoted text and comments that span lines are carried in a `QuoteState`. Only
+ * routine bodies need that, so the rows of the dump itself are not scanned.
+ * Losing track must never leave the rest of the dump unconverted, so the state
+ * starts fresh wherever a dump starts something new.
+ *
  * Deliberately unchanged: `LOAD DATA` and a bare `VALUES` statement are not
  * treated as row statements (`mariadb-dump` emits neither in the output we
  * convert, and the rules do not corrupt them), and `/*!...*\/` versioned
@@ -281,25 +355,44 @@ export function normalizeMariaDbDumpForMysql(line: string): NormalizedDumpLine {
 export function createMariaDbDumpNormalizer(
   normalizeLine: (
     line: string,
+    state: QuoteState,
   ) => NormalizedDumpLine = normalizeMariaDbDumpForMysql,
 ): {
   next: (line: string) => NormalizedDumpLine
 } {
+  const state = newQuoteState()
   let inRowStatement = false
+  let inRoutine = false
 
   return {
     next(line: string): NormalizedDumpLine {
-      const terminates = line.trim().endsWith(';')
-
-      if (inRowStatement) {
-        if (terminates) inRowStatement = false
+      // The rows of the dump, which are nearly all of it.
+      if (inRowStatement && !inRoutine) {
+        inRowStatement = !line.trim().endsWith(';')
         return { line, counts: emptyNormalizationCounts() }
       }
 
-      const normalized = normalizeLine(line)
-      if (ROW_STATEMENT.test(line) && !terminates) inRowStatement = true
+      const delimiter = DELIMITER_LINE.exec(line)
+      if (delimiter) inRoutine = delimiter[1] !== ';'
+      if (
+        delimiter ||
+        (!inRoutine && state.open && STATEMENT_START.test(line))
+      ) {
+        state.open = null
+        state.afterCollate = false
+      }
+      // Each routine is dumped after the sql_mode it was created with.
+      const mode = inRoutine ? null : ROUTINE_SQL_MODE.exec(line)
+      if (mode) {
+        state.backslashEscapes = !mode[1].includes('NO_BACKSLASH_ESCAPES')
+      }
 
-      return normalized
+      const isRow = inRowStatement || (!state.open && ROW_STATEMENT.test(line))
+      if (!isRow) return normalizeLine(line, state)
+
+      if (inRoutine) replaceOutsideQuotes(line, (code) => code, state)
+      inRowStatement = state.open !== null || !line.trim().endsWith(';')
+      return { line, counts: emptyNormalizationCounts() }
     },
   }
 }
@@ -326,7 +419,7 @@ export function createMariaDbDumpNormalizer(
 export async function normalizeMariaDbDumpFile(options: {
   inputPath: string
   outputPath: string
-  normalizeLine?: (line: string) => NormalizedDumpLine
+  normalizeLine?: (line: string, state: QuoteState) => NormalizedDumpLine
   /**
    * The output goes to MySQL: also recalculate generated columns (MariaDB
    * accepts the dumped values) and mark the file as converted.
@@ -355,7 +448,7 @@ export async function normalizeMariaDbDumpFile(options: {
 async function* convertDumpLines(options: {
   input: Readable
   counts: DumpNormalizationCounts
-  normalizeLine?: (line: string) => NormalizedDumpLine
+  normalizeLine?: (line: string, state: QuoteState) => NormalizedDumpLine
   forMysql?: boolean
 }): AsyncGenerator<Buffer> {
   const { input, counts } = options
