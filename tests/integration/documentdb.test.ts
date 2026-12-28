@@ -289,7 +289,7 @@ test(
         backupDirectory,
       )
       assert.equal(typeof archive.path, 'string')
-      await cli(
+      const branch = await cli(
         'branch',
         'create',
         'source',
@@ -297,6 +297,9 @@ test(
         '--port',
         String(await availablePort()),
       )
+      // Branch create succeeds with a warning when the new server did not
+      // start, so check it here instead of at the first query.
+      assert.equal(branch.started, true, String(branch.warning))
       await assertRow('branch')
       await assertPin('branch')
       await cli(
