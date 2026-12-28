@@ -6,8 +6,10 @@
  * the libSQL engine's createJwt() function.
  */
 
+import { rejects } from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { generateKeyPairSync, sign, verify, createPublicKey } from 'crypto'
+import { assertTokenStaysPrivate } from '../../engines/libsql/api-client'
 import { assert, assertEqual, assertTruthy } from '../utils/assertions'
 
 /**
@@ -28,6 +30,36 @@ function createJwt(
   )
   return `${signingInput}.${signature}`
 }
+
+describe('libSQL token over plain http', () => {
+  it('goes to this machine and private networks, or over https', async () => {
+    for (const url of [
+      'http://127.0.0.1:8080',
+      'http://localhost:8080',
+      'http://[::1]:8080',
+      'http://10.1.2.3:8080',
+      'http://172.31.0.2:8080',
+      'http://192.168.1.5:8080',
+      'http://100.64.0.7:8080',
+      'http://[fd00::5]:8080',
+      'http://[::ffff:10.0.0.1]:8080',
+      'https://203.0.113.10',
+    ]) {
+      await assertTokenStaysPrivate(new URL(url))
+    }
+  })
+
+  it('never goes to a public address', async () => {
+    for (const url of [
+      'http://203.0.113.10:8080',
+      'http://172.32.0.1',
+      'http://[2001:db8::1]:8080',
+      'http://[::ffff:203.0.113.10]',
+    ]) {
+      await rejects(assertTokenStaysPrivate(new URL(url)), /https:\/\//)
+    }
+  })
+})
 
 describe('libSQL JWT Authentication', () => {
   describe('JWT token format', () => {
