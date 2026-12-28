@@ -5,6 +5,7 @@ import {
   withoutDatabaseName as cockroachStatement,
 } from '../../engines/cockroachdb/backup'
 import {
+  dumpDatabaseAsSql,
   orderByDependency,
   referencedNames,
   withoutDatabaseName as clickhouseStatement,
@@ -94,6 +95,37 @@ describe('CockroachDB and ClickHouse SQL export', () => {
         ['b', 'CREATE MATERIALIZED VIEW shop.b AS SELECT x FROM shop.a'],
       ),
       ['a', 'b'],
+    )
+  })
+
+  it('does not write the rows of a ClickHouse view that another table keeps', async () => {
+    const tables = [
+      [
+        'mv',
+        'MaterializedView',
+        'CREATE MATERIALIZED VIEW shop.mv TO shop.z AS SELECT x FROM shop.src',
+      ],
+      ['src', 'MergeTree', 'CREATE TABLE shop.src (`x` Int8)'],
+      ['z', 'MergeTree', 'CREATE TABLE shop.z (`x` Int8)'],
+    ].map(([name, engine, create_table_query]) =>
+      JSON.stringify({ name, engine, create_table_query, uuid: name }),
+    )
+    const { sql } = await dumpDatabaseAsSql(
+      async (query) =>
+        query.includes('system.tables')
+          ? tables.join('\n')
+          : 'INSERT INTO table (`x`) VALUES (1);\n',
+      'shop',
+    )
+    assert.deepEqual(
+      sql.match(/^(?:CREATE|INSERT INTO) .*?(?= \()|^CREATE MAT.*/gm),
+      [
+        'CREATE TABLE src',
+        'INSERT INTO `src`',
+        'CREATE TABLE z',
+        'INSERT INTO `z`',
+        'CREATE MATERIALIZED VIEW mv TO z AS SELECT x FROM src;',
+      ],
     )
   })
 })

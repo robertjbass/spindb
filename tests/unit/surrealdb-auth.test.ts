@@ -50,6 +50,23 @@ describe('SurrealDB auth helpers', () => {
 
     assertEqual(parsed.authLevel, 'root', 'Root auth should remain implicit')
   })
+
+  it('never sends a password for a TLS address over plain HTTP', () => {
+    const endpointOf = (url: string) =>
+      parseSurrealConnectionString(url).endpoint
+    assert.equal(
+      endpointOf('https://root:pw@db.example.com/ns/db'),
+      'https://db.example.com:443',
+    )
+    assert.equal(
+      endpointOf('wss://root:pw@db.example.com:8443/ns/db'),
+      'https://db.example.com:8443',
+    )
+    assert.equal(
+      endpointOf('surrealdb://root:pw@127.0.0.1/ns/db'),
+      'http://127.0.0.1:8000',
+    )
+  })
 })
 
 describe('sanitizeBackupContent', () => {
