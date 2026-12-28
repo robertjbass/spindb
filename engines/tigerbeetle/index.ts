@@ -82,7 +82,8 @@ async function readCommandLine(pid: number): Promise<string | null> {
   try {
     if (process.platform === 'linux') {
       const args = await readFile(`/proc/${pid}/cmdline`, 'utf8')
-      return args.split('\0').join(' ').trim() || null
+      // Empty for a process that has exited but was not cleaned up yet.
+      return args.split('\0').join(' ').trim()
     }
     const { stdout } = isWindows()
       ? await spawnAsync(
@@ -109,7 +110,7 @@ async function readCommandLine(pid: number): Promise<string | null> {
 /** True when `pid` is the server start() launched on this data file. */
 async function servesDataFile(pid: number, dataFile: string): Promise<boolean> {
   const command = await readCommandLine(pid)
-  if (!command) {
+  if (command === null) {
     if (!platformService.isProcessRunning(pid)) return false
     throw new StopRefusedError(
       `Could not check whether process ${pid} is this TigerBeetle server, so it was left running. Stop it yourself if it is.`,
