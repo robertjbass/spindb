@@ -18,7 +18,7 @@
 
 import { spawn, type SpawnOptions } from 'child_process'
 import { existsSync, openSync, closeSync } from 'fs'
-import { mkdir, writeFile, readFile, unlink, stat } from 'fs/promises'
+import { mkdir, writeFile, readFile, realpath, unlink, stat } from 'fs/promises'
 import { connect, type Socket } from 'net'
 import { join } from 'path'
 import { BaseEngine } from '../base-engine'
@@ -26,7 +26,12 @@ import { paths } from '../../config/paths'
 import { getEngineDefaults } from '../../config/defaults'
 import { platformService, isWindows } from '../../core/platform-service'
 import { configManager } from '../../core/config-manager'
-import { logDebug, logWarning } from '../../core/error-handler'
+import {
+  logDebug,
+  logWarning,
+  StopRefusedError,
+} from '../../core/error-handler'
+import { normalizeForMatch } from '../../core/kv-shutdown'
 import { processManager } from '../../core/process-manager'
 import { recoverInterruptedDataFolder } from '../../core/instance-swap'
 import { portManager } from '../../core/port-manager'
@@ -71,6 +76,55 @@ const engineDef = getEngineDefaults(ENGINE)
  * Cluster 0 is the standard default for local/single-node usage.
  */
 const DEFAULT_CLUSTER_ID = 0
+
+/** The command line of a process, or null when it cannot be read. */
+async function readCommandLine(pid: number): Promise<string | null> {
+  try {
+    if (process.platform === 'linux') {
+      const args = await readFile(`/proc/${pid}/cmdline`, 'utf8')
+      // Empty for a process that has exited but was not cleaned up yet.
+      return args.split('\0').join(' ').trim()
+    }
+    const { stdout } = isWindows()
+      ? await spawnAsync(
+          'powershell',
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+            `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`,
+          ],
+          { timeout: 15_000 },
+        )
+      : await spawnAsync(
+          '/bin/ps',
+          ['-ww', '-p', String(pid), '-o', 'command='],
+          { timeout: 5_000 },
+        )
+    return stdout.trim() || null
+  } catch {
+    return null
+  }
+}
+
+/** True when `pid` is the server start() launched on this data file. */
+async function servesDataFile(pid: number, dataFile: string): Promise<boolean> {
+  const command = await readCommandLine(pid)
+  if (command === null) {
+    if (!platformService.isProcessRunning(pid)) return false
+    throw new StopRefusedError(
+      `Could not check whether process ${pid} is this TigerBeetle server, so it was left running. Stop it yourself if it is.`,
+    )
+  }
+  const served = command.match(/\sstart\s+--addresses=\S+(?:\s+--\S+)*\s+(.+)$/)
+  if (!served) return false
+  const [theirs, ours] = await Promise.all(
+    [served[1].replace(/^"|"$/g, ''), dataFile].map(async (path) =>
+      normalizeForMatch(await realpath(path).catch(() => path)),
+    ),
+  )
+  return theirs === ours
+}
 
 export class TigerBeetleEngine extends BaseEngine {
   name = ENGINE
@@ -617,6 +671,10 @@ export class TigerBeetleEngine extends BaseEngine {
     const { name, port } = container
     const containerDir = paths.getContainerPath(name, { engine: ENGINE })
     const pidFile = join(containerDir, 'tigerbeetle.pid')
+    const dataFile = join(
+      paths.getContainerDataPath(name, { engine: ENGINE }),
+      '0_0.tigerbeetle',
+    )
 
     logDebug(`Stopping TigerBeetle container "${name}" on port ${port}`)
 
@@ -632,15 +690,25 @@ export class TigerBeetleEngine extends BaseEngine {
       }
     }
 
+    // The PID can belong to another program by now, and so can the port.
+    if (
+      pid &&
+      (!platformService.isProcessRunning(pid) ||
+        !(await servesDataFile(pid, dataFile)))
+    ) {
+      pid = null
+    }
+
     // Fallback: find by port
-    if (!pid || !platformService.isProcessRunning(pid)) {
-      try {
-        const pids = await platformService.findProcessByPort(port)
-        if (pids.length > 0) {
-          pid = pids[0]
+    if (!pid) {
+      const listeners = await platformService
+        .findProcessByPort(port)
+        .catch(() => [] as number[])
+      for (const listener of listeners) {
+        if (await servesDataFile(listener, dataFile)) {
+          pid = listener
+          break
         }
-      } catch {
-        // Ignore
       }
     }
 

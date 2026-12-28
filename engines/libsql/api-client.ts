@@ -5,6 +5,41 @@
  * See: https://github.com/tursodatabase/libsql/blob/main/docs/HRANA_3_SPEC.md
  */
 
+import { lookup } from 'dns/promises'
+import { BlockList } from 'net'
+
+const PRIVATE_NETWORKS = new BlockList()
+for (const [network, prefix] of [
+  ['127.0.0.0', 8],
+  ['10.0.0.0', 8],
+  ['172.16.0.0', 12],
+  ['192.168.0.0', 16],
+  ['169.254.0.0', 16],
+  ['100.64.0.0', 10],
+] as const) {
+  PRIVATE_NETWORKS.addSubnet(network, prefix, 'ipv4')
+}
+PRIVATE_NETWORKS.addAddress('::1', 'ipv6')
+PRIVATE_NETWORKS.addSubnet('fc00::', 7, 'ipv6')
+PRIVATE_NETWORKS.addSubnet('fe80::', 10, 'ipv6')
+
+/** Throw when a token would cross the internet unencrypted. */
+export async function assertTokenStaysPrivate(url: URL): Promise<void> {
+  if (url.protocol !== 'http:') return
+  // A name can also point into a private network, so its addresses decide.
+  const addresses = await lookup(url.hostname.replace(/^\[|\]$/g, ''), {
+    all: true,
+  })
+  const isPrivate = addresses.every(({ address, family }) =>
+    PRIVATE_NETWORKS.check(address, family === 6 ? 'ipv6' : 'ipv4'),
+  )
+  if (!isPrivate) {
+    throw new Error(
+      `Refusing to send the auth token to ${url.host} over http://, because it would not be encrypted. Use https:// or libsql:// instead.`,
+    )
+  }
+}
+
 type HranaValue =
   | { type: 'null'; value?: undefined }
   | { type: 'integer'; value: string }

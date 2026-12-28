@@ -258,6 +258,18 @@ export abstract class BaseEngine {
   }
 
   /**
+   * After a failed restore was undone, remove what it added on an engine where
+   * clearDatabase() removes nothing. Returns the names of tables that are still
+   * there but were not before.
+   */
+  async removeRestoreLeftovers(
+    _container: ContainerConfig,
+    _options: { database: string; copyPath: string; failedPath: string },
+  ): Promise<string[]> {
+    return []
+  }
+
+  /**
    * Rename a database within the container.
    * Only engines with native rename support should override this (PostgreSQL, ClickHouse, CockroachDB, Meilisearch).
    * Other engines use backup/restore strategy handled at the CLI layer.

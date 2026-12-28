@@ -12,6 +12,7 @@ import { configManager } from '../../core/config-manager'
 import { logDebug } from '../../core/error-handler'
 import { type BackupFormat, type RestoreResult } from '../../types'
 import { loadLocalQuestAuth } from './auth'
+import { listTables, queryRows } from './backup'
 
 // Read only the first 8KB for format detection
 const HEADER_SIZE = 8192
@@ -107,11 +108,13 @@ export function parseConnectionString(connectionString: string): {
 }
 
 /**
- * The tables a dump creates without dropping them first. Reads it in pieces: a
- * dump can be larger than the longest string Node can hold.
+ * The tables a dump creates without dropping them first, or with `all` every
+ * table it creates. Reads it in pieces: a dump can be larger than the longest
+ * string Node can hold.
  */
 export async function tablesInDump(
   chunks: AsyncIterable<string> | Iterable<string>,
+  options: { all?: boolean } = {},
 ): Promise<string[]> {
   // Each table's name, or null when the dump drops it before creating it.
   const tables = new Map<string, string | null>()
@@ -130,7 +133,7 @@ export async function tablesInDump(
     const name = match[2] ?? match[3] ?? match[4]
     // QuestDB table names ignore case.
     const key = name.toLowerCase()
-    if (tables.has(key)) return
+    if (tables.get(key) || (tables.has(key) && !options.all)) return
     tables.set(key, match[1].toUpperCase() === 'DROP' ? null : name)
   }
 
@@ -168,6 +171,52 @@ export async function tablesInDump(
   }
   endStatement()
   return [...tables.values()].filter((name) => name !== null)
+}
+
+/**
+ * After a failed restore was undone from the copy at `copyPath`: remove the
+ * tables that only the failed backup created. Returns the tables that are not in
+ * the copy and are still there.
+ */
+export async function removeRestoreLeftovers(options: {
+  containerName: string
+  port: number
+  database: string
+  copyPath: string
+  failedPath: string
+}): Promise<string[]> {
+  const { containerName, port, database, copyPath, failedPath } = options
+  const server = {
+    host: '127.0.0.1',
+    port,
+    database,
+    ...(await loadLocalQuestAuth(containerName)),
+  }
+  const createdBy = async (path: string) =>
+    new Set(
+      (
+        await tablesInDump(createReadStream(path, { encoding: 'utf8' }), {
+          all: true,
+        })
+      ).map((name) => name.toLowerCase()),
+    )
+  const before = await createdBy(copyPath)
+  const created = await createdBy(failedPath)
+  const added = async () =>
+    (await listTables(server)).filter(
+      (table) => !before.has(table.toLowerCase()),
+    )
+
+  for (const table of await added()) {
+    // Another program can have made it since the copy.
+    if (!created.has(table.toLowerCase())) continue
+    try {
+      await queryRows(server, `DROP TABLE IF EXISTS "${table}"`)
+    } catch (error) {
+      logDebug(`Could not remove table "${table}": ${String(error)}`)
+    }
+  }
+  return added()
 }
 
 export type RestoreOptions = {
