@@ -5,7 +5,7 @@
  * QuestDB is compatible with psql for executing SQL statements.
  */
 
-import { createReadStream } from 'fs'
+import { createReadStream, existsSync } from 'fs'
 import { open } from 'fs/promises'
 import { spawn, spawnSync } from 'child_process'
 import { configManager } from '../../core/config-manager'
@@ -201,7 +201,10 @@ export async function removeRestoreLeftovers(options: {
       ).map((name) => name.toLowerCase()),
     )
   const before = await createdBy(copyPath)
-  const created = await createdBy(failedPath)
+  // A pull can have deleted its dump already; then nothing is removed.
+  const created = existsSync(failedPath)
+    ? await createdBy(failedPath)
+    : new Set<string>()
   const added = async () =>
     (await listTables(server)).filter(
       (table) => !before.has(table.toLowerCase()),

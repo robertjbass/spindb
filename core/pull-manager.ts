@@ -404,7 +404,11 @@ export class PullManager {
           keepOriginalCopies = true
           const isBack = await this.putOriginalBack(
             { engine, config, database: targetDatabase },
-            { path: tempOriginalDump, isRecreated },
+            {
+              path: tempOriginalDump,
+              failedPath: tempRemoteDump,
+              isRecreated,
+            },
           )
           keepOriginalCopies = !isBack
           note = isBack
@@ -572,7 +576,11 @@ export class PullManager {
           if (savedCopy) {
             const isBack = await this.putOriginalBack(
               { engine, config, database: targetDatabase },
-              { path: savedCopy, isRecreated: isCreated },
+              {
+                path: savedCopy,
+                failedPath: tempRemoteDump,
+                isRecreated: isCreated,
+              },
             )
             if (isBack) await this.removeSavedCopy(savedCopy)
             note = isBack
@@ -674,7 +682,7 @@ export class PullManager {
    */
   private async putOriginalBack(
     target: { engine: BaseEngine; config: ContainerConfig; database: string },
-    options: { path: string; isRecreated: boolean },
+    options: { path: string; failedPath: string; isRecreated: boolean },
   ): Promise<boolean> {
     if (options.isRecreated) {
       try {
@@ -688,7 +696,12 @@ export class PullManager {
         return false
       }
     }
-    return putCopyBack(target, options.path)
+    const { restored } = await putCopyBack(
+      target,
+      options.path,
+      options.failedPath,
+    )
+    return restored
   }
 
   private async removeSavedCopy(path: string): Promise<void> {
