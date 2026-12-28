@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **"Replace existing database" in the menu's restore did not replace anything.** It loaded the backup on top of the old data, so rows of a table without a primary key were stored twice and newer tables stayed. It now asks first, saves a copy, clears the database and restores, as `spindb restore` does. If the restore fails, the old data is put back. A dump that is cut off or writes to another database is refused before anything changes.
+- **The menu restored a Redis RDB snapshot into a running server**, which wrote its old data over it at the next stop. It now asks you to stop the container first. For a Redis or Valkey text backup, it now asks whether to replace the old data or merge, instead of always merging.
+- **Copying a remote ClickHouse database could store rows twice, without an error.** `restore --from-url`, `pull` and `create --from` did this when a materialized view writes `TO` another table. With a view, a copy under another database name failed. They now use the same export as `spindb backup`. If you copied such a database, check the tables its views write to.
+- **Copying a remote SurrealDB database from an `https://` or `wss://` address sent the password unencrypted.** The connection now uses TLS, on port 443 when the address has no port. If you used such an address, change that password.
+- On a full disk, the first start of an older PostgreSQL database could leave an empty `postgresql.conf`. The file is now replaced in one step.
+
 ## [0.84.9] - 2026-12-28
 
 ### Fixed

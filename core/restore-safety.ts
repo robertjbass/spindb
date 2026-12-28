@@ -20,6 +20,7 @@ import {
   isFileBasedEngine,
   restoreCreatesDatabase,
   type ContainerConfig,
+  type RestoreResult,
 } from '../types'
 import { probeDatabasePresence } from './database-presence'
 import { logDebug } from './error-handler'
@@ -155,5 +156,67 @@ export async function putCopyBack(
   } catch (error) {
     logDebug(`Could not put ${path} back: ${String(error)}`)
     return { restored: false, leftoverTables: [] }
+  }
+}
+
+/**
+ * Replace a database with a backup: save a copy, clear it, then restore. When
+ * that fails, the copy is put back and the error says where it is. Not for an
+ * engine that swaps its own data files.
+ */
+export async function replaceDatabase(
+  target: Target,
+  backupPath: string,
+): Promise<{ result: RestoreResult; previousDataPath?: string }> {
+  const { engine, config, database } = target
+  const copyPath = await saveCopyBeforeRestore(target)
+  let isCleared = false
+  try {
+    if (!isFileBasedEngine(config.engine)) {
+      await engine.prepareRestore(config)
+      await engine.clearDatabase(config, database)
+      isCleared = true
+      if (!restoreCreatesDatabase(config.engine)) {
+        await engine.createDatabase(config, database)
+      }
+      await engine.prepareRestore(config)
+    }
+    const result = await engine.restore(config, backupPath, {
+      database,
+      createDatabase: false,
+      ...(config.engine === Engine.QuestDB ? { clean: true } : {}),
+    })
+    const outcome = classifyRestoreOutcome(result)
+    if (outcome.failed) throw new Error(restoreFailureMessage(result))
+    return {
+      result,
+      // Only a complete restore retires the copies before this one.
+      previousDataPath:
+        copyPath && !outcome.hadObjectErrors
+          ? await finishCopy(copyPath)
+          : copyPath,
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    if (!copyPath) {
+      throw new Error(
+        isCleared
+          ? `${message}\n"${database}" may be incomplete. There was no earlier data to put back.`
+          : message,
+        { cause: error },
+      )
+    }
+    const { restored, leftoverTables } = await putCopyBack(target, copyPath)
+    const added = leftoverTables.length
+      ? ` These tables were added and can be dropped: ${leftoverTables.join(', ')}.`
+      : ''
+    throw new Error(
+      `${message}\n${
+        restored
+          ? 'Your data is as it was before.'
+          : 'Your previous data could not be put back completely.'
+      }${added} A copy of it is at: ${copyPath}`,
+      { cause: error },
+    )
   }
 }

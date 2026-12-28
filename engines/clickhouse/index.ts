@@ -25,7 +25,7 @@ import {
   detectBackupFormat as detectBackupFormatImpl,
   restoreBackup,
 } from './restore'
-import { BACKUP_HEADER, createBackup } from './backup'
+import { createBackup, dumpDatabaseAsSql } from './backup'
 import {
   validateClickHouseIdentifier,
   escapeClickHouseIdentifier,
@@ -1109,10 +1109,6 @@ export class ClickHouseEngine extends BaseEngine {
     const { baseUrl, user, password, database } =
       parseClickHouseConnectionString(connectionString)
 
-    // Validate and escape database identifier for SQL injection prevention
-    validateClickHouseIdentifier(database, 'database')
-    const escapedDatabase = escapeClickHouseIdentifier(database)
-
     logDebug(`Connecting to remote ClickHouse at ${baseUrl} (db: ${database})`)
 
     // Build headers for authentication
@@ -1127,12 +1123,14 @@ export class ClickHouseEngine extends BaseEngine {
     // Helper to execute a query via HTTP API
     const execQuery = async (query: string): Promise<string> => {
       const url = new URL(baseUrl)
-      url.searchParams.set('query', query)
       url.searchParams.set('database', database)
+      // Otherwise a query that fails halfway still answers with status 200.
+      url.searchParams.set('wait_end_of_query', '1')
 
       const response = await fetch(url.toString(), {
-        method: 'GET',
+        method: 'POST',
         headers,
+        body: query,
       })
 
       if (!response.ok) {
@@ -1155,110 +1153,13 @@ export class ClickHouseEngine extends BaseEngine {
       )
     }
 
-    // Get list of tables
-    const tablesResult = await execQuery(
-      `SELECT name FROM system.tables WHERE database = '${database.replace(/'/g, "''")}' ORDER BY name`,
-    )
-    const tables = tablesResult
-      .trim()
-      .split('\n')
-      .filter((t) => t.trim())
-
-    logDebug(`Found ${tables.length} tables in database ${database}`)
-
-    // Build SQL backup
-    const lines: string[] = []
-    lines.push(BACKUP_HEADER)
-    lines.push(`-- Source: ${baseUrl}`)
-    lines.push(`-- Database: ${database}`)
-    lines.push(`-- Date: ${new Date().toISOString()}`)
-    lines.push('')
-
-    for (const table of tables) {
-      // Validate table name
-      validateClickHouseIdentifier(table, 'table')
-      const escapedTable = escapeClickHouseIdentifier(table)
-
-      lines.push(`-- Table: ${table}`)
-      lines.push('')
-
-      // Get CREATE TABLE statement (using TSVRaw for unescaped output)
-      try {
-        const createUrl = new URL(baseUrl)
-        createUrl.searchParams.set(
-          'query',
-          `SHOW CREATE TABLE ${escapedDatabase}.${escapedTable} FORMAT TSVRaw`,
-        )
-
-        const createResponse = await fetch(createUrl.toString(), { headers })
-        if (!createResponse.ok) {
-          throw new Error(
-            `HTTP ${createResponse.status} - ${await createResponse.text()}`,
-          )
-        }
-
-        let createStmt = (await createResponse.text()).trim()
-
-        // Strip database prefix for portability
-        const dbPrefixPattern = new RegExp(
-          `(CREATE TABLE\\s+)\`?${database.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\`?\\.`,
-          'i',
-        )
-        createStmt = createStmt.replace(dbPrefixPattern, '$1')
-
-        lines.push(createStmt + ';')
-        lines.push('')
-      } catch (error) {
-        // A copy without this table would look complete.
-        throw new Error(
-          `Could not read the definition of table "${table}", so nothing was copied: ${error instanceof Error ? error.message : String(error)}`,
-          { cause: error },
-        )
-      }
-
-      // Export data using SQLInsert format
-      try {
-        const dataUrl = new URL(baseUrl)
-        dataUrl.searchParams.set(
-          'query',
-          `SELECT * FROM ${escapedDatabase}.${escapedTable} FORMAT SQLInsert`,
-        )
-
-        const dataResponse = await fetch(dataUrl.toString(), { headers })
-        if (!dataResponse.ok) {
-          const errorText = await dataResponse.text()
-          throw new Error(`HTTP ${dataResponse.status} - ${errorText}`)
-        } else {
-          const data = (await dataResponse.text()).trim()
-          if (data) {
-            // SQLInsert format uses 'table' as placeholder, replace with actual table name
-            // Handle variations: TABLE, `table`, "table", 'table' with optional whitespace
-            const insertData = data.replace(
-              /INSERT\s+INTO\s+[`"']?table[`"']?\s*\(/gi,
-              `INSERT INTO ${escapedTable} (`,
-            )
-            lines.push(insertData)
-            lines.push('')
-          }
-        }
-      } catch (error) {
-        throw new Error(
-          `Could not read the rows of table "${table}", so nothing was copied: ${error instanceof Error ? error.message : String(error)}`,
-          { cause: error },
-        )
-      }
-    }
-
-    // Write to file
-    const content = lines.join('\n')
-    await writeFile(outputPath, content, 'utf-8')
+    const { sql, tableCount } = await dumpDatabaseAsSql(execQuery, database)
+    await writeFile(outputPath, sql, 'utf-8')
 
     return {
       filePath: outputPath,
       warnings:
-        tables.length === 0
-          ? [`Database '${database}' has no tables`]
-          : undefined,
+        tableCount === 0 ? [`Database '${database}' has no tables`] : undefined,
     }
   }
 

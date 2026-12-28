@@ -1,4 +1,4 @@
-import { describe, it, beforeEach, afterEach } from 'node:test'
+import { describe, it, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync } from 'fs'
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'fs/promises'
@@ -8,7 +8,10 @@ import {
   recoverInterruptedSwap,
   swapInstanceData,
 } from '../../core/instance-swap'
-import { finishCopy } from '../../core/restore-safety'
+import { finishCopy, replaceDatabase } from '../../core/restore-safety'
+import { paths } from '../../config/paths'
+import type { BaseEngine } from '../../engines/base-engine'
+import { Engine, type ContainerConfig } from '../../types'
 
 let folder: string
 beforeEach(async () => {
@@ -26,6 +29,63 @@ describe('finishCopy', () => {
     assert.equal(path, join(folder, '4', 'backup.sql'))
     assert.equal(await readFile(path, 'utf-8'), 'unfinished-4')
     assert.deepEqual((await readdir(folder)).sort(), ['4', 'unfinished-3'])
+  })
+})
+
+describe('replaceDatabase', () => {
+  afterEach(() => mock.restoreAll())
+
+  // A server with one database, whose tables are lines of text.
+  async function replaceWith(backup: string) {
+    mock.method(paths, 'getContainerPath', () => folder)
+    let rows: string[] | null = ['old']
+    const engine = {
+      listDatabases: async () => (rows ? ['shop'] : []),
+      prepareRestore: async () => {},
+      findRestoreLeftovers: async () => [],
+      backup: async (_config: unknown, path: string) =>
+        writeFile(path, rows!.join('\n')),
+      clearDatabase: async () => {
+        rows = null
+      },
+      createDatabase: async () => {
+        rows = []
+      },
+      restore: async (_config: unknown, path: string) => {
+        const text = await readFile(path, 'utf-8')
+        rows!.push(...text.split('\n'))
+        return text.includes('damaged')
+          ? { format: 'sql', code: 1, stderr: 'cut off' }
+          : { format: 'sql', code: 0 }
+      },
+    } as unknown as BaseEngine
+    const config = {
+      name: 'c',
+      engine: Engine.PostgreSQL,
+      database: 'shop',
+    } as ContainerConfig
+    const file = join(folder, 'new.sql')
+    await writeFile(file, backup)
+    const outcome = await replaceDatabase(
+      { engine, config, database: 'shop' },
+      file,
+    ).then(
+      ({ previousDataPath }) => ({ previousDataPath, message: '' }),
+      (error: Error) => ({ previousDataPath: '', message: error.message }),
+    )
+    return { rows, ...outcome }
+  }
+
+  it('leaves only the rows of the backup, and keeps a copy', async () => {
+    const { rows, previousDataPath } = await replaceWith('new')
+    assert.deepEqual(rows, ['new'])
+    assert.equal(await readFile(previousDataPath!, 'utf-8'), 'old')
+  })
+
+  it('puts the old rows back when the backup cannot be restored', async () => {
+    const { rows, message } = await replaceWith('half\ndamaged')
+    assert.deepEqual(rows, ['old'])
+    assert.match(message, /cut off\nYour data is as it was before/)
   })
 })
 

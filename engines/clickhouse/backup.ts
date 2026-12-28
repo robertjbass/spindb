@@ -288,24 +288,16 @@ export function orderByDependency<T extends Definition>(
 }
 
 /**
- * Create a SQL backup (DDL + INSERT statements). Views and dictionaries come
- * after the tables and rows they read. Anything that cannot be read fails the
- * backup: one that is missing data must not look like a good one.
+ * A database as SQL (DDL + INSERT statements). `query` runs one statement in
+ * `database`, on a local or a remote server. Views and dictionaries come after
+ * the tables and rows they read. Anything that cannot be read is an error: a
+ * dump that is missing data must not look like a good one.
  */
-async function createSqlBackup(
-  container: ContainerConfig,
-  outputPath: string,
+export async function dumpDatabaseAsSql(
+  query: (sql: string) => Promise<string>,
   database: string,
-): Promise<BackupResult> {
-  const { port, version } = container
-
-  const clickhousePath = await requireClickHousePath(version)
-  const auth = await loadLocalClickHouseAuth(container)
+): Promise<{ sql: string; tableCount: number }> {
   validateClickHouseIdentifier(database, 'database')
-
-  function query(sql: string): Promise<string> {
-    return execClickHouseQuery(clickhousePath, port, database, sql, auth)
-  }
 
   const found = (
     await query(
@@ -350,11 +342,12 @@ async function createSqlBackup(
 
   async function rowsOf(table: string): Promise<string> {
     const name = escapeClickHouseIdentifier(table)
-    const literal = name.replace(/\\/g, '\\\\').replace(/'/g, "\\'")
-    return query(
-      `SELECT * FROM ${name}
-       SETTINGS output_format_sql_insert_table_name = '${literal}'
-       FORMAT SQLInsert`,
+    const rows = await query(`SELECT * FROM ${name} FORMAT SQLInsert`)
+    // Naming the table with a setting fails for a read-only user. A line break
+    // in a value is escaped, so only a statement starts a line.
+    return rows.replace(
+      /^INSERT INTO table \(/gm,
+      () => `INSERT INTO ${name} (`,
     )
   }
 
@@ -394,15 +387,30 @@ async function createSqlBackup(
     }
   }
 
+  return { sql: lines.join('\n'), tableCount: tables.length }
+}
+
+async function createSqlBackup(
+  container: ContainerConfig,
+  outputPath: string,
+  database: string,
+): Promise<BackupResult> {
+  const { port, version } = container
+  const clickhousePath = await requireClickHousePath(version)
+  const auth = await loadLocalClickHouseAuth(container)
+  const { sql } = await dumpDatabaseAsSql(
+    (statement) =>
+      execClickHouseQuery(clickhousePath, port, database, statement, auth),
+    database,
+  )
+
   // Ensure output directory exists
   const outputDir = dirname(outputPath)
   if (!existsSync(outputDir)) {
     await mkdir(outputDir, { recursive: true })
   }
 
-  // Write to file
-  const content = lines.join('\n')
-  await writeFile(outputPath, content, 'utf-8')
+  await writeFile(outputPath, sql, 'utf-8')
 
   const stats = await stat(outputPath)
 
