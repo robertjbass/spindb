@@ -58,7 +58,7 @@ const MARIADB_VERSION = getEngineDefaults('mariadb').defaultVersion
 //   extended insert one row per line, and only the first line carries the
 //   INSERT keyword, so a row guard that reads a single line in isolation
 //   protects the first row and rewrites the rest.
-const MARIADB_SCHEMA = `
+const MARIADB_SCHEMA = String.raw`
 CREATE TABLE catalog_item (
   id INT NOT NULL AUTO_INCREMENT,
   name VARCHAR(120) NOT NULL,
@@ -76,7 +76,37 @@ INSERT INTO catalog_item (name, attributes) VALUES
   ('rosé', '{"color":"pink"}'),
   ('moved the table to utf8mb4_uca1400_ai_ci last week', '{"color":"none"}'),
   ('sql_mode was STRICT_TRANS_TABLES,NO_AUTO_CREATE_USER before', '{"color":"none"}');
+
+CREATE TABLE priced (
+  id INT PRIMARY KEY,
+  label VARCHAR(80) COMMENT 'GENERATED ALWAYS AS (1) STORED',
+  summary VARCHAR(200) GENERATED ALWAYS AS (CONCAT(label, ' (', note, ')\n')) VIRTUAL,
+  price DECIMAL(10,2),
+  tax DECIMAL(10,2) GENERATED ALWAYS AS (price * 0.2) STORED,
+  note TEXT,
+  raw BLOB,
+  KEY by_tax (tax)
+);
+INSERT INTO priced (id, label, price, note, raw) VALUES
+  (1, 'plain', 10, 'x', NULL),
+  (2, 'comma, '' " ),( back\\slash', 20.55, 'line1\nline2\r\n(3,''z''),;', x'00FF80275C2C290A0D'),
+  (3, NULL, NULL, '\\', x'');
+
+CREATE TABLE hidden (
+  id INT PRIMARY KEY,
+  secret INT INVISIBLE DEFAULT 7,
+  doubled INT GENERATED ALWAYS AS (id * 2) STORED
+);
+INSERT INTO hidden (id, secret) VALUES (1, 5), (2, 6);
 `
+
+const GENERATED_ROWS = `
+SELECT id, HEX(label) AS label, HEX(summary) AS summary, price, tax,
+       HEX(note) AS note, HEX(raw) AS raw_hex, NULL AS secret
+FROM priced
+UNION ALL
+SELECT id + 100, NULL, NULL, NULL, doubled, NULL, NULL, secret FROM hidden
+ORDER BY id`
 
 async function startContainer(options: {
   engine: Engine
@@ -218,6 +248,31 @@ describe('MariaDB source -> MySQL target restore', () => {
     assert(
       names.includes('crémant'),
       `non-ASCII data should survive the collation rewrite, got: ${names.join(', ')}`,
+    )
+  })
+
+  it('recreates generated columns and computes the same values', async () => {
+    const source = await executeQuery(mariadbName, GENERATED_ROWS, DATABASE)
+    const target = await executeQuery(mysqlName, GENERATED_ROWS, DATABASE)
+    assertEqual(source.rows.length, 5, 'the source should hold five rows')
+    assertEqual(
+      JSON.stringify(target.rows),
+      JSON.stringify(source.rows),
+      'every value should match the MariaDB source',
+    )
+
+    const columns = await executeQuery(
+      mysqlName,
+      `SELECT CONCAT(column_name, ':', extra) AS col
+       FROM information_schema.columns
+       WHERE table_schema = '${DATABASE}' AND generation_expression <> ''
+       ORDER BY column_name`,
+      DATABASE,
+    )
+    assertEqual(
+      columns.rows.map((row) => String(row.col)).join('|'),
+      'doubled:STORED GENERATED|summary:VIRTUAL GENERATED|tax:STORED GENERATED',
+      'the columns should still be generated on MySQL',
     )
   })
 

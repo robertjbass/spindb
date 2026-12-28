@@ -6,6 +6,12 @@
 
 - **One large libSQL sort or index build could use all the memory of the machine.** The libSQL server sorts in memory only and never spills to disk. A container with `--memory-budget-mb` now fails such a query with "out of memory" and keeps serving everything else. Containers without a budget are unchanged. The limit applies at the next start.
 
+## [0.84.8] - 2026-12-28
+
+### Fixed
+
+- **Copying a MariaDB database into MySQL failed on any table with a generated column**, with "ERROR 3105: The value specified for generated column ... is not allowed". This affected `restore --from-url`, `pull` and `create --from`. Stored and virtual columns are now recreated as generated columns and MySQL computes their values. The output says how many, and `--json` reports it as `generatedColumnsRecalculated` under `remoteSource.rewrites`. All other values are copied unchanged.
+
 ## [0.84.7] - 2026-12-27
 
 ### Fixed

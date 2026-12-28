@@ -10,6 +10,7 @@ import {
   mapUca1400Utf8mb3Collation,
   totalRewrites,
 } from '../../engines/mysql/dump-normalize'
+import { createGeneratedColumnRewriter } from '../../engines/mysql/generated-columns'
 import { assert, assertEqual } from '../utils/assertions'
 
 function rewrite(line: string): string {
@@ -560,5 +561,122 @@ describe('MariaDB dump normalization: multi-line row statements', () => {
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('generated column values', () => {
+  function rewriteDump(lines: string[]): { lines: string[]; columns: number } {
+    const rewriter = createGeneratedColumnRewriter()
+    const results = lines.map((line) => rewriter.next(line))
+    return {
+      lines: results.map((result) => result.line),
+      columns: results.reduce((total, result) => total + result.columns, 0),
+    }
+  }
+
+  const PRODUCTS = [
+    'CREATE TABLE `products` (',
+    '  `id` int(11) NOT NULL,',
+    "  `full, \"na``me` varchar(200) GENERATED ALWAYS AS (concat(`label`,' (',coalesce(`note`,'none;'),')\\n')) VIRTUAL,",
+    "  `label` varchar(80) DEFAULT 'AS (x) STORED' COMMENT 'it''s, GENERATED ALWAYS AS (1) STORED',",
+    "  `tax` decimal(10,2) GENERATED ALWAYS AS (`id` * 0.2) STORED COMMENT 'a, (b',",
+    '  PRIMARY KEY (`id`),',
+    '  KEY `k` (`tax`)',
+    ') ENGINE=InnoDB;',
+  ]
+
+  it('replaces only the generated values, whatever the row text holds', () => {
+    const result = rewriteDump([
+      ...PRODUCTS,
+      'INSERT INTO `products` VALUES',
+      "(1,'a (b),\\'\\n;','plain',2.00),",
+      "(2,NULL,'comma, \\' \\\" ),( back\\\\',-4.11),(3,'x','\\\\',NULL);",
+      "INSERT INTO `products` VALUES (4,'y','z',1.00);",
+    ])
+
+    assertEqual(
+      result.lines.slice(PRODUCTS.length).join('\n'),
+      [
+        'INSERT INTO `products` VALUES',
+        "(1,DEFAULT,'plain',DEFAULT),",
+        "(2,DEFAULT,'comma, \\' \\\" ),( back\\\\',DEFAULT),(3,DEFAULT,'\\\\',DEFAULT);",
+        "INSERT INTO `products` VALUES (4,DEFAULT,'z',DEFAULT);",
+      ].join('\n'),
+      'only the two generated values should change',
+    )
+    assertEqual(
+      result.lines.slice(0, PRODUCTS.length).join('\n'),
+      PRODUCTS.join('\n'),
+      'the table definition should not change',
+    )
+    assertEqual(result.columns, 2, 'each column is counted once')
+  })
+
+  it('follows the column list written for a table with an INVISIBLE column', () => {
+    const result = rewriteDump([
+      ...PRODUCTS,
+      "INSERT INTO `products` (`tax`, `id`, `label`) VALUES (1.00,5,'a'),",
+      "(2.00,6,'b');",
+    ])
+    assertEqual(
+      result.lines.slice(PRODUCTS.length).join('\n'),
+      "INSERT INTO `products` (`tax`, `id`, `label`) VALUES (DEFAULT,5,'a'),\n(DEFAULT,6,'b');",
+      'positions should come from the column list',
+    )
+  })
+
+  it('handles a line break inside a table or column name', () => {
+    const table = [
+      'CREATE TABLE `line',
+      'break` (',
+      '  `id` int(11) NOT NULL,',
+      '  `dou',
+      'bled` int(11) GENERATED ALWAYS AS (`id` * 2) STORED',
+      ');',
+    ]
+    const result = rewriteDump([
+      ...table,
+      'INSERT INTO `line',
+      'break` VALUES (3,6),',
+      '(4,8);',
+      'INSERT INTO `line',
+      'break` (`dou',
+      'bled`, `id`) VALUES (10,5);',
+    ])
+    assertEqual(
+      result.lines.slice(table.length).join('\n'),
+      [
+        'INSERT INTO `line',
+        'break` VALUES (3,DEFAULT),',
+        '(4,DEFAULT);',
+        'INSERT INTO `line',
+        'break` (`dou',
+        'bled`, `id`) VALUES (DEFAULT,5);',
+      ].join('\n'),
+      'both forms should be rewritten',
+    )
+  })
+
+  it('leaves other tables, trigger bodies and unexpected rows alone', () => {
+    const untouched = [
+      'CREATE TABLE `plain` (',
+      "  `a` varchar(80) DEFAULT 'GENERATED ALWAYS AS (1)',",
+      "  `b` int(11) DEFAULT (cast('1' as signed)),",
+      '  CONSTRAINT `c` CHECK (`b` > 0)',
+      ') ENGINE=InnoDB;',
+      "INSERT INTO `plain` VALUES ('x',1);",
+      "INSERT INTO `products` VALUES (1,'one value short','x');",
+      'DELIMITER ;;',
+      'INSERT INTO `products` VALUES (1,2,3,4);',
+      'END */;;',
+      'DELIMITER ;',
+    ]
+    const result = rewriteDump([...PRODUCTS, ...untouched])
+    assertEqual(
+      result.lines.slice(PRODUCTS.length).join('\n'),
+      untouched.join('\n'),
+      'nothing should change',
+    )
+    assertEqual(result.columns, 0, 'nothing counted')
   })
 })
