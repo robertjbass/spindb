@@ -4,7 +4,9 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { randomBytes } from 'crypto'
 import { gzipSync } from 'zlib'
+import { Readable } from 'stream'
 import {
+  createMysqlDumpStream,
   createMariaDbDumpNormalizer,
   normalizeMariaDbDumpForMysql,
   normalizeMariaDbDumpFile,
@@ -864,5 +866,22 @@ describe('needsMysqlConversion', () => {
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('MariaDB dump conversion: memory', () => {
+  it('reads the dump only as fast as MySQL takes it', async () => {
+    const row = `INSERT INTO t VALUES ('${'x'.repeat(200_000)}');\n`
+    let read = 0
+    async function* rows() {
+      for (; read < 500; read++) yield Buffer.from(row)
+    }
+    const { stream } = createMysqlDumpStream(Readable.from(rows()))
+    let taken = 0
+    for await (const _part of stream) {
+      if (++taken === 5) break
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    assert(read < 100, `${read} rows were read for ${taken} parts`)
   })
 })

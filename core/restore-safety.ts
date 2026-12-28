@@ -145,10 +145,12 @@ export async function putCopyBack(
     })
     const outcome = classifyRestoreOutcome(result)
     if (outcome.failed) throw new Error(restoreFailureMessage(result))
-    const leftoverTables = await engine.findRestoreLeftovers(config, {
-      database,
-      copyPath: path,
-    })
+    const leftoverTables = await engine
+      .findRestoreLeftovers(config, { database, copyPath: path })
+      .catch((error: unknown) => {
+        logDebug(`Could not look for added tables: ${String(error)}`)
+        return []
+      })
     return { restored: !outcome.hadObjectErrors, leftoverTables }
   } catch (error) {
     logDebug(`Could not put ${path} back: ${String(error)}`)

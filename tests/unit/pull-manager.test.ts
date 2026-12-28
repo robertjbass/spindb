@@ -253,6 +253,22 @@ describe('PullManager', () => {
         assert.ok(existsSync(path), message)
         if (!path.startsWith(folder)) await rm(path)
       }
+      // The rollback must not drop it either, now without any copy.
+      stubEngine(writeDump)
+      const drop = mock.method(postgresqlEngine, 'dropDatabase', async () => {
+        throw new Error('in use')
+      })
+      mock.method(postgresqlEngine, 'createDatabase', async () => {
+        throw new Error('already exists')
+      })
+      const message = await pullError({
+        fromUrl,
+        asDatabase: 'copy',
+        force: true,
+        noBackup: true,
+      })
+      assert.match(message, /was left as it is/)
+      assert.equal(drop.mock.callCount(), 1)
     })
 
     it('copy without --force: refuses an untracked database on the server', async () => {

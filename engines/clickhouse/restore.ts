@@ -379,8 +379,13 @@ export async function* retargetDictionaries(
       held = ''
     } else {
       held += rest
+      // Not a SpinDB backup, whose first line can be all of its rows.
+      if (isFirst && !BACKUP_HEADER.startsWith(held)) isDone = true
       const mayMatter =
-        isFirst || isAnnounced || held.length < 2 || held.startsWith('--')
+        (isFirst && !isDone) ||
+        isAnnounced ||
+        held.length < 2 ||
+        held.startsWith('--')
       if (!mayMatter) {
         output += held
         held = ''
