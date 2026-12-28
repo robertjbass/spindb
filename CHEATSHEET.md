@@ -639,6 +639,8 @@ See [docs/BRANCHING.md](docs/BRANCHING.md) and [docs/BRANCHING-INTEGRATION.md](d
 
 Pull remote database data into a local container with automatic backup.
 
+If a pull fails, the original data is put back, or the error says where it is kept. SQLite, DuckDB and TypeDB are not supported. Redis, Valkey, QuestDB, libSQL and TigerBeetle cannot hold a backup database, so they need `--no-backup --force`. For all of these, use `spindb restore` instead; the error shows the command.
+
 ```bash
 # Replace mode (default): backs up original, then replaces with remote data
 spindb pull mydb --from "postgresql://user:pass@prod.example.com/db"
