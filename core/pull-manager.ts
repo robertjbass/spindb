@@ -8,16 +8,25 @@
  */
 
 import { tmpdir } from 'os'
-import { join } from 'path'
+import { dirname, join } from 'path'
 import { existsSync } from 'fs'
 import { rm, unlink, writeFile } from 'fs/promises'
 import { spawn } from 'child_process'
 import { withTransaction } from './transaction-manager'
 import { containerManager } from './container-manager'
 import { getEngine } from '../engines'
-import { logDebug } from './error-handler'
+import {
+  canCreateDatabase,
+  canDetectMissingDatabase,
+} from './database-capabilities'
+import {
+  probeDatabasePresence,
+  type DatabasePresence,
+} from './database-presence'
+import { describeThrown, logDebug } from './error-handler'
+import { putCopyBack, saveCopyBeforeRestore } from './restore-safety'
 import { registerTempDump, releaseTempDump } from './temp-dump-cleanup'
-import { Engine, restoreCreatesDatabase } from '../types'
+import { Engine, isFileBasedEngine, restoreCreatesDatabase } from '../types'
 import type {
   ContainerConfig,
   PullOptions,
@@ -153,6 +162,16 @@ function assertDumpExists(path: string): void {
   )
 }
 
+/** Add what happened to the local data to the error that stopped the pull. */
+function withNote(error: unknown, note: string | undefined): unknown {
+  if (!note) return error
+  if (!(error instanceof Error)) {
+    return new Error(`${describeThrown(error).message}\n${note}`)
+  }
+  error.message = `${error.message}\n${note}`
+  return error
+}
+
 /**
  * Context passed to post-pull scripts via SPINDB_CONTEXT env var.
  * Scripts can read this JSON file to get connection strings and metadata.
@@ -197,6 +216,23 @@ export class PullManager {
       )
     }
 
+    // Dropping any database of a file-based engine deletes its one file.
+    if (isFileBasedEngine(config.engine)) {
+      throw new Error(
+        `Pull does not support ${config.engine}. Copy the remote file here, then run: spindb restore ${containerName} <file> --force`,
+      )
+    }
+
+    // These engines have no second database to hold the backup: Redis reads
+    // "0_<timestamp>" as database 0, so dropping the backup empties it.
+    const needsBackupDatabase =
+      !options.asDatabase && (!options.noBackup || !!options.postScript)
+    if (needsBackupDatabase && !canCreateDatabase(config.engine)) {
+      throw new Error(
+        `Pull cannot keep a backup database for ${config.engine}. Run: spindb restore ${containerName} --from-url <url> -d ${options.database || config.database} --force`,
+      )
+    }
+
     // Fail fast if table exclusion or parallel dump was requested on an
     // engine that can't do it
     validateExcludeOptions(config.engine, options)
@@ -217,11 +253,10 @@ export class PullManager {
       }
     } else {
       // Clone mode: target must NOT exist (unless --force)
-      const exists = await this.databaseExists(config, targetDatabase)
-      if (exists && !options.force) {
-        throw new Error(
-          `Database "${targetDatabase}" already exists. Use --force to overwrite.`,
-        )
+      if (!options.force) {
+        const exists = await this.databaseExists(config, targetDatabase)
+        if (exists) throw this.alreadyExistsError(targetDatabase)
+        await this.assertNotOnServer(config, engine, targetDatabase)
       }
     }
 
@@ -277,6 +312,11 @@ export class PullManager {
     // Track whether to keep backup in final result (user didn't specify --no-backup)
     const keepBackup = !options.noBackup
 
+    // Set once the original may be damaged and is not known to be back. The
+    // backup database and the dump are then the only copies, so both stay.
+    let keepOriginalCopies = false
+    let note: string | undefined
+
     const result = await withTransaction(async (tx) => {
       // --- BACKUP ORIGINAL (always if post-script, otherwise if not --no-backup) ---
       if (needsBackup) {
@@ -286,6 +326,7 @@ export class PullManager {
         tx.addRollback({
           description: `Drop backup database "${backupDatabase}"`,
           execute: async () => {
+            if (keepOriginalCopies) return
             try {
               await engine.dropDatabase(config, backupDatabase)
             } catch {
@@ -303,6 +344,7 @@ export class PullManager {
         tx.addRollback({
           description: 'Delete original dump temp file',
           execute: async () => {
+            if (keepOriginalCopies) return
             try {
               await unlink(tempOriginalDump)
             } catch {
@@ -351,29 +393,32 @@ export class PullManager {
       await engine.terminateConnections(config, targetDatabase)
 
       // Step 6: Drop original database
-      logDebug(`Dropping original database: ${targetDatabase}`)
-      await engine.dropDatabase(config, targetDatabase)
+      let isRecreated = false
       tx.addRollback({
         description: `Restore original database "${targetDatabase}" from backup`,
         execute: async () => {
-          if (needsBackup) {
-            // Restore from backup
-            try {
-              await engine.createDatabase(config, targetDatabase)
-              await engine.restore(config, tempOriginalDump, {
-                database: targetDatabase,
-                createDatabase: false,
-              })
-            } catch {
-              // Ignore errors
-            }
+          if (!needsBackup) {
+            note = `"${targetDatabase}" was being replaced with --no-backup, so SpinDB has no copy of its old data.`
+            return
           }
+          keepOriginalCopies = true
+          const isBack = await this.putOriginalBack(
+            { engine, config, database: targetDatabase },
+            { path: tempOriginalDump, isRecreated },
+          )
+          keepOriginalCopies = !isBack
+          note = isBack
+            ? `Rolled back: "${targetDatabase}" has its original data again.`
+            : `"${targetDatabase}" could not be rolled back and may be incomplete. Its original data is in the database "${backupDatabase}" and in the file ${tempOriginalDump}`
         },
       })
+      logDebug(`Dropping original database: ${targetDatabase}`)
+      await engine.dropDatabase(config, targetDatabase)
 
       // Step 7: Create fresh original database
       logDebug(`Creating fresh database: ${targetDatabase}`)
       await engine.createDatabase(config, targetDatabase)
+      isRecreated = true
 
       // Step 8: Restore remote into original
       logDebug(`Restoring remote data into: ${targetDatabase}`)
@@ -387,12 +432,8 @@ export class PullManager {
         `loading remote data into "${targetDatabase}"`,
       )
 
-      // Step 9: Cleanup temp files
-      try {
-        await unlink(tempOriginalDump)
-      } catch {
-        // Ignore errors
-      }
+      // Step 9: Cleanup the remote dump. The original's dump stays until the
+      // post-script is done, because a failing script rolls back too.
       try {
         await rm(tempRemoteDump, { recursive: true, force: true })
       } catch {
@@ -427,6 +468,12 @@ export class PullManager {
         }
       }
 
+      try {
+        await unlink(tempOriginalDump)
+      } catch {
+        // Ignore errors
+      }
+
       return {
         success: true,
         mode: 'replace' as const,
@@ -449,18 +496,15 @@ export class PullManager {
           ? `Pulled remote data into "${targetDatabase}", backup at "${backupDatabase}"`
           : `Pulled remote data into "${targetDatabase}"`,
       }
+    }).catch(async (error: unknown) => {
+      // The kept backup database has to show up in SpinDB.
+      if (keepOriginalCopies) await this.syncRegistry(config)
+      throw withNote(error, note)
     })
 
     // Sync registry with actual databases on server after transaction commits
     // This captures the backup database (if kept) and any other databases
-    // Wrapped in try/catch to avoid affecting the main pull result on transient failures
-    try {
-      await containerManager.syncDatabases(config.name)
-    } catch (error) {
-      logDebug(
-        `Failed to sync databases for "${config.name}": ${error instanceof Error ? error.message : error}`,
-      )
-    }
+    await this.syncRegistry(config)
 
     return result
   }
@@ -476,6 +520,8 @@ export class PullManager {
     // A termination mid-dump skips the transaction rollbacks that delete this
     // file, so it is registered for removal on SIGTERM/SIGINT/SIGHUP too.
     registerTempDump(tempRemoteDump)
+
+    let note: string | undefined
 
     return withTransaction(async (tx) => {
       // Step 1: Dump remote to temp file. This comes before the drop below so an
@@ -499,7 +545,55 @@ export class PullManager {
       })
       assertDumpExists(tempRemoteDump)
 
-      // Step 2: Drop target if exists (--force required)
+      // Step 2: Save, then drop the target if it exists (--force required)
+      let savedCopy: string | undefined
+      let isCreated = false
+      // Without --force, only a database proven absent is ours to drop.
+      let canDropTarget = true
+      if (options.force) {
+        if (!options.noBackup) {
+          savedCopy = await saveCopyBeforeRestore({
+            engine,
+            config,
+            database: targetDatabase,
+          })
+        }
+      } else {
+        const presence = await this.assertNotOnServer(
+          config,
+          engine,
+          targetDatabase,
+        )
+        canDropTarget = presence === false
+      }
+      tx.addRollback({
+        description: `Undo changes to target database "${targetDatabase}"`,
+        execute: async () => {
+          if (savedCopy) {
+            const isBack = await this.putOriginalBack(
+              { engine, config, database: targetDatabase },
+              { path: savedCopy, isRecreated: isCreated },
+            )
+            if (isBack) await this.removeSavedCopy(savedCopy)
+            note = isBack
+              ? `Rolled back: "${targetDatabase}" has its original data again.`
+              : `"${targetDatabase}" could not be rolled back and may be incomplete. Its original data is in the file ${savedCopy}`
+            return
+          }
+          if (!canDropTarget) {
+            note = `"${targetDatabase}" was not removed, because SpinDB could not tell whether it existed before this pull. It may hold part of the remote data.`
+            return
+          }
+          if (options.force && options.noBackup) {
+            note = `"${targetDatabase}" was being replaced with --no-backup, so SpinDB has no copy of any old data in it.`
+          }
+          try {
+            await engine.dropDatabase(config, targetDatabase)
+          } catch {
+            // Ignore errors
+          }
+        },
+      })
       if (options.force) {
         try {
           await engine.terminateConnections(config, targetDatabase)
@@ -512,16 +606,7 @@ export class PullManager {
       // Step 3: Create target database
       logDebug(`Creating target database: ${targetDatabase}`)
       await engine.createDatabase(config, targetDatabase)
-      tx.addRollback({
-        description: `Drop target database "${targetDatabase}"`,
-        execute: async () => {
-          try {
-            await engine.dropDatabase(config, targetDatabase)
-          } catch {
-            // Ignore errors
-          }
-        },
-      })
+      isCreated = true
 
       // Step 4: Restore remote into target
       logDebug(`Restoring remote data into: ${targetDatabase}`)
@@ -559,14 +644,8 @@ export class PullManager {
       }
 
       // Step 7: Sync registry with actual databases on server
-      // Wrapped in try/catch to avoid rolling back a successful clone on transient failures
-      try {
-        await containerManager.syncDatabases(config.name)
-      } catch (error) {
-        logDebug(
-          `Failed to sync databases for "${config.name}": ${error instanceof Error ? error.message : error}`,
-        )
-      }
+      await this.syncRegistry(config)
+      if (savedCopy) await this.removeSavedCopy(savedCopy)
 
       return {
         success: true,
@@ -584,7 +663,51 @@ export class PullManager {
           : undefined,
         message: `Cloned remote data into new database "${targetDatabase}"`,
       }
+    }).catch((error: unknown) => {
+      throw withNote(error, note)
     })
+  }
+
+  /**
+   * Put the original back into a clean database. Returns true only when all of
+   * it is known to be back.
+   */
+  private async putOriginalBack(
+    target: { engine: BaseEngine; config: ContainerConfig; database: string },
+    options: { path: string; isRecreated: boolean },
+  ): Promise<boolean> {
+    if (options.isRecreated) {
+      try {
+        // putCopyBack ignores a failed drop, which would restore the original
+        // on top of the half-loaded remote data.
+        await target.engine.clearDatabase(target.config, target.database)
+      } catch (error) {
+        logDebug(
+          `Could not drop "${target.database}" to roll back: ${describeThrown(error).message}`,
+        )
+        return false
+      }
+    }
+    return putCopyBack(target, options.path)
+  }
+
+  private async removeSavedCopy(path: string): Promise<void> {
+    try {
+      await rm(dirname(path), { recursive: true, force: true })
+    } catch (error) {
+      logDebug(`Could not remove ${path}: ${describeThrown(error).message}`)
+    }
+  }
+
+  /** Never throws: a failed sync must not change the outcome of the pull. */
+  private async syncRegistry(config: ContainerConfig): Promise<void> {
+    try {
+      await containerManager.syncDatabases(config.name)
+    } catch (error) {
+      logDebug(
+        `Failed to sync databases for "${config.name}": ${describeThrown(error).message}`,
+      )
+    }
   }
 
   private async runPostScript(
@@ -678,6 +801,39 @@ export class PullManager {
     if (database === config.database) return true
 
     return false
+  }
+
+  private alreadyExistsError(database: string): Error {
+    return new Error(
+      `Database "${database}" already exists. Use --force to overwrite.`,
+    )
+  }
+
+  /**
+   * Refuse a database that is on the server but not tracked. Returns false when
+   * it is proven absent, or 'unknown'.
+   */
+  private async assertNotOnServer(
+    config: ContainerConfig,
+    engine: BaseEngine,
+    database: string,
+  ): Promise<DatabasePresence> {
+    const { presence } = await probeDatabasePresence({
+      engine,
+      container: config,
+      name: database,
+    })
+    let isListed = presence === true
+    // For the other engines a missing name proves nothing, but a listed one does.
+    if (!canDetectMissingDatabase(config.engine)) {
+      try {
+        isListed = (await engine.listDatabases(config)).includes(database)
+      } catch (error) {
+        logDebug(`Could not list databases: ${describeThrown(error).message}`)
+      }
+    }
+    if (isListed) throw this.alreadyExistsError(database)
+    return presence
   }
 
   private dryRunResult(

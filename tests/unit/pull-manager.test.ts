@@ -8,9 +8,12 @@
  * - Validation logic
  */
 
-import { describe, it, afterEach, mock } from 'node:test'
+import { describe, it, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert'
-import { writeFile } from 'node:fs/promises'
+import { existsSync, readdirSync } from 'node:fs'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   pullManager,
   validateExcludeOptions,
@@ -21,13 +24,22 @@ import {
   PARALLEL_PULL_ENGINES,
   MAX_PULL_JOBS,
 } from '../../core/pull-manager'
+import { paths as spindbPaths } from '../../config/paths'
 import { containerManager } from '../../core/container-manager'
 import { postgresqlEngine } from '../../engines/postgresql'
 import { Engine, type ContainerConfig, type PullOptions } from '../../types'
 
 describe('PullManager', () => {
-  describe('remote dump before local drop', () => {
-    afterEach(() => mock.restoreAll())
+  describe('local data during a pull', () => {
+    let folder: string
+    beforeEach(async () => {
+      folder = await mkdtemp(join(tmpdir(), 'pull-manager-'))
+      mock.method(spindbPaths, 'getContainerPath', () => folder)
+    })
+    afterEach(async () => {
+      mock.restoreAll()
+      await rm(folder, { recursive: true, force: true })
+    })
 
     const fromUrl = 'postgresql://example.invalid/db'
     const paths: Array<{ name: string; options: PullOptions }> = [
@@ -42,11 +54,19 @@ describe('PullManager', () => {
       },
     ]
 
-    function stubEngine(dump: (path: string) => Promise<void>): string[] {
+    function stubEngine(
+      dump: (path: string) => Promise<void>,
+      options: {
+        engine?: Engine
+        onServer?: string[]
+        failRestore?: (call: { database: string; count: number }) => boolean
+      } = {},
+    ): string[] {
       const calls: string[] = []
+      let restores = 0
       const config = {
         name: 'pulltest',
-        engine: Engine.PostgreSQL,
+        engine: options.engine ?? Engine.PostgreSQL,
         version: '18.6.0',
         port: 5999,
         database: 'app',
@@ -68,8 +88,34 @@ describe('PullManager', () => {
           },
         )
       }
-      mock.method(postgresqlEngine, 'backup', async () => ({}))
-      mock.method(postgresqlEngine, 'restore', async () => ({ code: 0 }))
+      mock.method(postgresqlEngine, 'prepareRestore', async () => {})
+      mock.method(
+        postgresqlEngine,
+        'listDatabases',
+        async () => options.onServer ?? ['app', 'copy'],
+      )
+      mock.method(
+        postgresqlEngine,
+        'backup',
+        async (_config: ContainerConfig, path: string) => {
+          await writeFile(path, 'original')
+        },
+      )
+      mock.method(
+        postgresqlEngine,
+        'restore',
+        async (
+          _config: ContainerConfig,
+          path: string,
+          { database }: { database: string },
+        ) => {
+          const kind = path.includes('spindb-remote-') ? 'remote' : 'original'
+          calls.push(`restore ${kind} ${database}`)
+          restores++
+          const fails = options.failRestore?.({ database, count: restores })
+          return fails ? { code: 1, stderr: 'restore broke' } : { code: 0 }
+        },
+      )
       mock.method(
         postgresqlEngine,
         'dumpFromConnectionString',
@@ -109,6 +155,107 @@ describe('PullManager', () => {
         assert.ok(drop > calls.indexOf('dump'), calls.join(', '))
       })
     }
+
+    const writeDump = (path: string) => writeFile(path, 'dump')
+
+    async function pullError(options: PullOptions): Promise<string> {
+      try {
+        await pullManager.pull('pulltest', options)
+      } catch (error) {
+        return (error as Error).message
+      }
+      return assert.fail('The pull should have failed')
+    }
+
+    it('replace: puts the original back into a clean database', async () => {
+      const calls = stubEngine(writeDump, {
+        failRestore: ({ count }) => count === 2,
+      })
+      const message = await pullError({ fromUrl })
+      assert.match(message, /restore broke[^]*Rolled back: "app"/)
+      const after = calls.slice(calls.indexOf('restore remote app') + 1)
+      const back = after.indexOf('restore original app')
+      assert.ok(after.indexOf('dropDatabase app') < back, calls.join(', '))
+      assert.ok(after.includes('dropDatabase app'), calls.join(', '))
+      assert.ok(
+        after.findIndex((call) => /^dropDatabase app_/.test(call)) > back,
+        calls.join(', '),
+      )
+    })
+
+    it('replace: keeps and names both copies when the rollback fails', async () => {
+      const calls = stubEngine(writeDump, {
+        failRestore: ({ count }) => count >= 2,
+      })
+      const message = await pullError({ fromUrl })
+      assert.doesNotMatch(message, /Rolled back/)
+      const [, database, path] =
+        /in the database "(app_\w+)" and in the file (\S+)$/.exec(message) ?? []
+      assert.ok(database && existsSync(path), message)
+      await rm(path)
+      assert.ok(!calls.includes(`dropDatabase ${database}`), calls.join(', '))
+    })
+
+    it('replace: never restores the original on top of the remote data', async () => {
+      const calls = stubEngine(writeDump, {
+        failRestore: ({ count }) => count === 2,
+      })
+      mock.method(postgresqlEngine, 'clearDatabase', async () => {
+        throw new Error('in use')
+      })
+      const message = await pullError({ fromUrl })
+      assert.ok(!calls.includes('restore original app'), calls.join(', '))
+      await rm(/in the file (\S+)$/.exec(message)![1])
+    })
+
+    it('replace with --no-backup: does not claim a copy was kept', async () => {
+      stubEngine(writeDump, { failRestore: () => true })
+      const message = await pullError({ fromUrl, noBackup: true, force: true })
+      assert.match(message, /has no copy/)
+      assert.doesNotMatch(message, /Rolled back|original data is/)
+    })
+
+    it('copy with --force: puts the old copy back, or names its file', async () => {
+      const options = { fromUrl, asDatabase: 'copy', force: true }
+      const calls = stubEngine(writeDump, {
+        failRestore: ({ count }) => count === 1,
+      })
+      assert.match(await pullError(options), /Rolled back: "copy"/)
+      assert.equal(calls.at(-1), 'restore original copy')
+      assert.deepEqual(readdirSync(join(folder, 'before-restore/copy')), [])
+
+      stubEngine(writeDump, { failRestore: () => true })
+      const path = /in the file (\S+)$/.exec(await pullError(options))?.[1]
+      assert.ok(path && existsSync(path))
+    })
+
+    it('copy without --force: refuses an untracked database on the server', async () => {
+      const calls = stubEngine(writeDump, { onServer: ['app', 'untracked'] })
+      const message = await pullError({ fromUrl, asDatabase: 'untracked' })
+      assert.match(message, /already exists/)
+      assert.deepEqual(calls, [])
+    })
+
+    it('copy without --force: drops only a database proven absent', async () => {
+      const calls = stubEngine(writeDump, { failRestore: () => true })
+      await pullError({ fromUrl, asDatabase: 'fresh' })
+      assert.ok(calls.includes('dropDatabase fresh'), calls.join(', '))
+
+      const unknown = stubEngine(writeDump, { failRestore: () => true })
+      mock.method(postgresqlEngine, 'listDatabases', async () => {
+        throw new Error('no answer')
+      })
+      const message = await pullError({ fromUrl, asDatabase: 'fresh' })
+      assert.match(message, /was not removed/)
+      assert.ok(!unknown.includes('dropDatabase fresh'), unknown.join(', '))
+    })
+
+    it('refuses engines where dropping the backup drops the original', async () => {
+      for (const engine of [Engine.Redis, Engine.Valkey, Engine.SQLite]) {
+        stubEngine(writeDump, { engine })
+        assert.match(await pullError({ fromUrl }), /Pull (cannot|does not)/)
+      }
+    })
   })
 
   describe('validateExcludeOptions', () => {
