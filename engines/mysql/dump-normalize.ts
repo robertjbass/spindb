@@ -2,8 +2,8 @@
  * MariaDB -> MySQL Dump Normalization
  *
  * A dump taken from a MariaDB source with `mariadb-dump` is valid SQL for
- * MariaDB, not for MySQL. Three things in it stop a MySQL 8 or 9 target, and
- * all three are mechanical rewrites of statements MySQL has an exact or a
+ * MariaDB, not for MySQL. Four things in it need converting for a MySQL 8 or 9
+ * target, and all four are mechanical rewrites of statements MySQL has an exact or a
  * near-exact equivalent for:
  *
  * 1. **uca1400 collations.** MariaDB 11.4 made `utf8mb4_uca1400_ai_ci` the
@@ -18,6 +18,9 @@
  * 3. **The sandbox directive.** `mariadb-dump` 11.x opens every dump with
  *    `/*M!999999\- enable the sandbox mode *\/`. MySQL reads it as a comment
  *    and is unharmed, but it is MariaDB-only noise in a file we are converting.
+ * 4. **Generated column values.** The rows carry a value for every generated
+ *    column, which MySQL rejects with ERROR 3105. This is the one rule that
+ *    edits rows; it lives in `generated-columns.ts`.
  *
  * What is deliberately NOT rewritten: sequences (`CREATE SEQUENCE`, `nextval()`
  * defaults) and MariaDB-only column types (`UUID`, `INET4`, `INET6`,
@@ -38,6 +41,7 @@
 import { createReadStream, createWriteStream } from 'fs'
 import { createInterface } from 'readline'
 import { pipeline } from 'stream/promises'
+import { createGeneratedColumnRewriter } from './generated-columns'
 
 /**
  * How many times each rule fired. Reported to the user and included in
@@ -47,6 +51,8 @@ export type DumpNormalizationCounts = {
   collationsMapped: number
   sqlModeFlagsRemoved: number
   sandboxDirectivesDropped: number
+  /** Generated columns whose dumped values were left for MySQL to compute. */
+  generatedColumnsRecalculated: number
 }
 
 export type NormalizedDumpLine = {
@@ -60,6 +66,7 @@ export function emptyNormalizationCounts(): DumpNormalizationCounts {
     collationsMapped: 0,
     sqlModeFlagsRemoved: 0,
     sandboxDirectivesDropped: 0,
+    generatedColumnsRecalculated: 0,
   }
 }
 
@@ -67,7 +74,8 @@ export function totalRewrites(counts: DumpNormalizationCounts): number {
   return (
     counts.collationsMapped +
     counts.sqlModeFlagsRemoved +
-    counts.sandboxDirectivesDropped
+    counts.sandboxDirectivesDropped +
+    counts.generatedColumnsRecalculated
   )
 }
 
@@ -286,6 +294,8 @@ export async function normalizeMariaDbDumpFile(options: {
   inputPath: string
   outputPath: string
   normalizeLine?: (line: string) => NormalizedDumpLine
+  /** For a MySQL target only: MariaDB accepts the dumped values. */
+  recalculateGeneratedColumns?: boolean
 }): Promise<DumpNormalizationCounts> {
   const { inputPath, outputPath } = options
   const counts = emptyNormalizationCounts()
@@ -293,9 +303,18 @@ export async function normalizeMariaDbDumpFile(options: {
   const input = createReadStream(inputPath, { encoding: 'latin1' })
   const lines = createInterface({ input, crlfDelay: Infinity })
   const normalizer = createMariaDbDumpNormalizer(options.normalizeLine)
+  const generatedColumns = options.recalculateGeneratedColumns
+    ? createGeneratedColumnRewriter()
+    : null
 
   async function* rewriteLines(): AsyncGenerator<string> {
-    for await (const line of lines) {
+    for await (const dumpLine of lines) {
+      let line = dumpLine
+      if (generatedColumns) {
+        const rewritten = generatedColumns.next(dumpLine)
+        line = rewritten.line
+        counts.generatedColumnsRecalculated += rewritten.columns
+      }
       const normalized = normalizer.next(line)
       counts.collationsMapped += normalized.counts.collationsMapped
       counts.sqlModeFlagsRemoved += normalized.counts.sqlModeFlagsRemoved

@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.84.8] - 2026-12-28
+
+### Fixed
+
+- **Copying a MariaDB database into MySQL failed on any table with a generated column**, with "ERROR 3105: The value specified for generated column ... is not allowed". This affected `restore --from-url`, `pull` and `create --from`. Stored and virtual columns are now recreated as generated columns and MySQL computes their values. The output says how many, and `--json` reports it as `generatedColumnsRecalculated` under `remoteSource.rewrites`. All other values are copied unchanged.
+
 ## [0.84.7] - 2026-12-27
 
 ### Fixed

@@ -1342,6 +1342,7 @@ export class MySQLEngine extends BaseEngine {
       counts = await normalizeMariaDbDumpFile({
         inputPath: rawPath,
         outputPath,
+        recalculateGeneratedColumns: true,
       })
     } finally {
       await rm(rawPath, { force: true })
@@ -1351,7 +1352,8 @@ export class MySQLEngine extends BaseEngine {
       warnings.push(
         `Converted the dump for MySQL: ${counts.collationsMapped} uca1400 collations mapped, ` +
           `${counts.sqlModeFlagsRemoved} NO_AUTO_CREATE_USER sql_mode flags removed, ` +
-          `${counts.sandboxDirectivesDropped} MariaDB sandbox directives dropped`,
+          `${counts.sandboxDirectivesDropped} MariaDB sandbox directives dropped, ` +
+          `${counts.generatedColumnsRecalculated} generated columns recalculated by MySQL`,
       )
     }
     warnings.push(
@@ -1381,6 +1383,7 @@ export class MySQLEngine extends BaseEngine {
           collationsMapped: counts.collationsMapped,
           sqlModeFlagsRemoved: counts.sqlModeFlagsRemoved,
           sandboxDirectivesDropped: counts.sandboxDirectivesDropped,
+          generatedColumnsRecalculated: counts.generatedColumnsRecalculated,
         },
       },
     }
