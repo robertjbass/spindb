@@ -14,7 +14,7 @@
  * column.
  *
  * It relies on two properties of a dump: newlines inside a value are escaped,
- * so a row never spans lines, and strings use backslash escapes, because
+ * so a row never spans lines (a table or column name can), and strings use backslash escapes, because
  * mariadb-dump clears `sql_mode` for its own session.
  */
 
@@ -140,12 +140,15 @@ export function createGeneratedColumnRewriter(): {
   const tables = new Map<string, TableColumns>()
   let createTable: string | null = null
   let insert: OpenInsert | null = null
+  /** An INSERT whose table or column name continues on the next line. */
+  let insertHeader: string | null = null
   let inRoutine = false
 
-  function openInsert(line: string): { from: number } | null {
+  function openInsert(line: string): { from: number } | 'unfinished' | null {
     const match = INSERT_INTO.exec(line)
     if (!match) return null
     const nameEnd = skipQuoted(line, match[0].length)
+    if (nameEnd === -1) return 'unfinished'
     const table = tables.get(line.slice(match[0].length, nameEnd))
     if (!table) return null
 
@@ -155,7 +158,7 @@ export function createGeneratedColumnRewriter(): {
     const listOpen = /^\s*\(/.exec(line.slice(from, from + 16))
     if (listOpen) {
       const list = splitList(line, from + listOpen[0].length - 1)
-      if (!list) return null
+      if (!list) return 'unfinished'
       names = list.items.map(([start, end]) => line.slice(start, end).trim())
       from = list.end
     }
@@ -221,9 +224,14 @@ export function createGeneratedColumnRewriter(): {
 
       let from = 0
       if (!insert) {
-        const opened = openInsert(line)
-        if (!opened) return { line, columns: 0 }
-        from = opened.from
+        const header: string =
+          insertHeader === null ? line : `${insertHeader}\n${line}`
+        const opened = openInsert(header)
+        insertHeader = opened === 'unfinished' ? header : null
+        if (opened === null || opened === 'unfinished') {
+          return { line, columns: 0 }
+        }
+        from = opened.from - (header.length - line.length)
       }
       const open = insert as unknown as OpenInsert
       const rewritten = rewriteRows(line, from, open)

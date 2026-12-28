@@ -625,6 +625,38 @@ describe('generated column values', () => {
     )
   })
 
+  it('handles a line break inside a table or column name', () => {
+    const table = [
+      'CREATE TABLE `line',
+      'break` (',
+      '  `id` int(11) NOT NULL,',
+      '  `dou',
+      'bled` int(11) GENERATED ALWAYS AS (`id` * 2) STORED',
+      ');',
+    ]
+    const result = rewriteDump([
+      ...table,
+      'INSERT INTO `line',
+      'break` VALUES (3,6),',
+      '(4,8);',
+      'INSERT INTO `line',
+      'break` (`dou',
+      'bled`, `id`) VALUES (10,5);',
+    ])
+    assertEqual(
+      result.lines.slice(table.length).join('\n'),
+      [
+        'INSERT INTO `line',
+        'break` VALUES (3,DEFAULT),',
+        '(4,DEFAULT);',
+        'INSERT INTO `line',
+        'break` (`dou',
+        'bled`, `id`) VALUES (DEFAULT,5);',
+      ].join('\n'),
+      'both forms should be rewritten',
+    )
+  })
+
   it('leaves other tables, trigger bodies and unexpected rows alone', () => {
     const untouched = [
       'CREATE TABLE `plain` (',
