@@ -106,7 +106,8 @@ const UTF8MB3_CASE_SENSITIVE = 'utf8mb3_bin'
 
 const UTF8MB4_UCA1400 = /\butf8mb4_uca1400_([a-z0-9_]+)/gi
 const UTF8MB3_UCA1400 = /\b(?:utf8mb3|utf8)_uca1400_([a-z0-9_]+)/gi
-const SQL_MODE_ASSIGNMENT = /\bsql_mode\s*=\s*'/i
+// Not `@sql_mode`, a user variable that may hold any text
+const SQL_MODE_ASSIGNMENT = /(?<!(?<!@)@)\bsql_mode\s*=\s*'/i
 const ROW_STATEMENT = /^\s*(?:INSERT|REPLACE)\b/i
 const SANDBOX_DIRECTIVE = /^\s*\/\*M!\d+\\?-.*sandbox mode.*\*\/\s*;?\s*$/i
 const NO_AUTO_CREATE_USER = 'NO_AUTO_CREATE_USER'

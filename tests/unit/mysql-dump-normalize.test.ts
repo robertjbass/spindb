@@ -184,6 +184,11 @@ describe('MariaDB dump normalization: collations', () => {
 })
 
 describe('MariaDB dump normalization: sql_mode', () => {
+  it('leaves a user variable named sql_mode alone', () => {
+    const line = "SET @sql_mode = 'NO_AUTO_CREATE_USER';"
+    assertEqual(rewrite(line), line, 'user variable text is not a mode list')
+  })
+
   it('removes NO_AUTO_CREATE_USER from the middle of a mode list', () => {
     // MySQL 8 removed the mode and answers ERROR 1231 for it, which is what
     // breaks every trigger and routine in a MariaDB dump.
