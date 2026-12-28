@@ -8,9 +8,11 @@
  * - Validation logic
  */
 
-import { describe, it } from 'node:test'
+import { describe, it, afterEach, mock } from 'node:test'
 import assert from 'node:assert'
+import { writeFile } from 'node:fs/promises'
 import {
+  pullManager,
   validateExcludeOptions,
   validateJobsOption,
   buildRemoteDumpOptions,
@@ -19,9 +21,96 @@ import {
   PARALLEL_PULL_ENGINES,
   MAX_PULL_JOBS,
 } from '../../core/pull-manager'
-import { Engine } from '../../types'
+import { containerManager } from '../../core/container-manager'
+import { postgresqlEngine } from '../../engines/postgresql'
+import { Engine, type ContainerConfig, type PullOptions } from '../../types'
 
 describe('PullManager', () => {
+  describe('remote dump before local drop', () => {
+    afterEach(() => mock.restoreAll())
+
+    const fromUrl = 'postgresql://example.invalid/db'
+    const paths: Array<{ name: string; options: PullOptions }> = [
+      {
+        name: 'copy with --force',
+        options: { fromUrl, asDatabase: 'copy', force: true },
+      },
+      { name: 'replace', options: { fromUrl } },
+      {
+        name: 'replace with --no-backup',
+        options: { fromUrl, noBackup: true, force: true },
+      },
+    ]
+
+    function stubEngine(dump: (path: string) => Promise<void>): string[] {
+      const calls: string[] = []
+      const config = {
+        name: 'pulltest',
+        engine: Engine.PostgreSQL,
+        version: '18.6.0',
+        port: 5999,
+        database: 'app',
+        databases: ['app', 'copy'],
+        status: 'running',
+      } as ContainerConfig
+      mock.method(containerManager, 'getConfig', async () => config)
+      mock.method(containerManager, 'syncDatabases', async () => [])
+      for (const method of [
+        'createDatabase',
+        'dropDatabase',
+        'terminateConnections',
+      ] as const) {
+        mock.method(
+          postgresqlEngine,
+          method,
+          async (_config: ContainerConfig, database: string) => {
+            calls.push(`${method} ${database}`)
+          },
+        )
+      }
+      mock.method(postgresqlEngine, 'backup', async () => ({}))
+      mock.method(postgresqlEngine, 'restore', async () => ({ code: 0 }))
+      mock.method(
+        postgresqlEngine,
+        'dumpFromConnectionString',
+        async (_url: string, path: string) => {
+          calls.push('dump')
+          await dump(path)
+          return { filePath: path }
+        },
+      )
+      return calls
+    }
+
+    for (const { name, options } of paths) {
+      const target = options.asDatabase ?? 'app'
+
+      it(`${name}: a failed dump leaves the local database alone`, async () => {
+        const calls = stubEngine(async () => {
+          throw new Error('remote unreachable')
+        })
+        await assert.rejects(
+          pullManager.pull('pulltest', options),
+          /remote unreachable/,
+        )
+        assert.ok(!calls.includes(`dropDatabase ${target}`), calls.join(', '))
+      })
+
+      it(`${name}: a missing dump file leaves the local database alone`, async () => {
+        const calls = stubEngine(async () => {})
+        await assert.rejects(pullManager.pull('pulltest', options))
+        assert.ok(!calls.includes(`dropDatabase ${target}`), calls.join(', '))
+      })
+
+      it(`${name}: drops the local database once the dump exists`, async () => {
+        const calls = stubEngine((path) => writeFile(path, 'dump'))
+        await pullManager.pull('pulltest', options)
+        const drop = calls.indexOf(`dropDatabase ${target}`)
+        assert.ok(drop > calls.indexOf('dump'), calls.join(', '))
+      })
+    }
+  })
+
   describe('validateExcludeOptions', () => {
     it('allows --exclude-table for every allowlisted engine', () => {
       for (const engine of EXCLUDE_TABLES_ENGINES) {

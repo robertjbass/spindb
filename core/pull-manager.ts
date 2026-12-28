@@ -9,6 +9,7 @@
 
 import { tmpdir } from 'os'
 import { join } from 'path'
+import { existsSync } from 'fs'
 import { rm, unlink, writeFile } from 'fs/promises'
 import { spawn } from 'child_process'
 import { withTransaction } from './transaction-manager'
@@ -142,6 +143,14 @@ function assertRestoreSucceeded(result: RestoreResult, context: string): void {
       `Restore failed while ${context} (exit code ${result.code}).${detail}`,
     )
   }
+}
+
+/** The last check before a local database is dropped. */
+function assertDumpExists(path: string): void {
+  if (existsSync(path)) return
+  throw new Error(
+    `The remote dump was not written to ${path}. Nothing was dropped. Check the remote database and try again.`,
+  )
 }
 
 /**
@@ -335,6 +344,8 @@ export class PullManager {
         },
       })
 
+      assertDumpExists(tempRemoteDump)
+
       // Step 5: Terminate connections to original
       logDebug(`Terminating connections to: ${targetDatabase}`)
       await engine.terminateConnections(config, targetDatabase)
@@ -467,31 +478,8 @@ export class PullManager {
     registerTempDump(tempRemoteDump)
 
     return withTransaction(async (tx) => {
-      // Step 1: Drop target if exists (--force required)
-      if (options.force) {
-        try {
-          await engine.terminateConnections(config, targetDatabase)
-          await engine.dropDatabase(config, targetDatabase)
-        } catch {
-          // Ignore errors
-        }
-      }
-
-      // Step 2: Create target database
-      logDebug(`Creating target database: ${targetDatabase}`)
-      await engine.createDatabase(config, targetDatabase)
-      tx.addRollback({
-        description: `Drop target database "${targetDatabase}"`,
-        execute: async () => {
-          try {
-            await engine.dropDatabase(config, targetDatabase)
-          } catch {
-            // Ignore errors
-          }
-        },
-      })
-
-      // Step 3: Dump remote to temp file
+      // Step 1: Dump remote to temp file. This comes before the drop below so an
+      // unreachable remote or a failed dump leaves the existing copy alone.
       logDebug(`Dumping remote database to: ${tempRemoteDump}`)
       await engine.dumpFromConnectionString(options.fromUrl, tempRemoteDump, {
         ...buildRemoteDumpOptions(options),
@@ -504,6 +492,31 @@ export class PullManager {
         execute: async () => {
           try {
             await rm(tempRemoteDump, { recursive: true, force: true })
+          } catch {
+            // Ignore errors
+          }
+        },
+      })
+      assertDumpExists(tempRemoteDump)
+
+      // Step 2: Drop target if exists (--force required)
+      if (options.force) {
+        try {
+          await engine.terminateConnections(config, targetDatabase)
+          await engine.dropDatabase(config, targetDatabase)
+        } catch {
+          // Ignore errors
+        }
+      }
+
+      // Step 3: Create target database
+      logDebug(`Creating target database: ${targetDatabase}`)
+      await engine.createDatabase(config, targetDatabase)
+      tx.addRollback({
+        description: `Drop target database "${targetDatabase}"`,
+        execute: async () => {
+          try {
+            await engine.dropDatabase(config, targetDatabase)
           } catch {
             // Ignore errors
           }
