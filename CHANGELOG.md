@@ -5,6 +5,7 @@
 ### Fixed
 
 - **One large libSQL sort or index build could use all the memory of the machine.** The libSQL server sorts in memory only and never spills to disk. A container with `--memory-budget-mb` now fails such a query with "out of memory" and keeps serving everything else. Containers without a budget are unchanged. The limit applies at the next start.
+- **Restoring a `.sql` dump into libSQL said "Backup restored successfully" when statements had failed.** It now says that the restore completed with errors and names each statement that failed, also in `--json`. If no statement worked, the restore fails. Settings and planner statistics that libSQL does not accept are still skipped, because nothing is missing without them.
 
 ## [0.84.8] - 2026-12-28
 

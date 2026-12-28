@@ -302,7 +302,7 @@ export type RestoreResult = {
   diagnostics?: PgRestoreDiagnostics
   /**
    * The restore moved SOME data and then hit errors. Set by engines that
-   * restore piecewise (InfluxDB writes table by table) so a partial result is
+   * restore piecewise (InfluxDB table by table, libSQL statement by statement) so a partial result is
    * reported as such instead of being classified as an unexplained failure and
    * rolled back.
    */

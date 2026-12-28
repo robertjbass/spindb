@@ -65,7 +65,9 @@ export function classifyRestoreOutcome(result: RestoreResult): RestoreOutcome {
     !!result.code &&
     stderr.includes('pg_restore: error:') &&
     diagnostics.restoreIgnoredErrors === null
-  const isFatal = stderr.includes('FATAL') || pgRestoreGaveUp
+  // A partial result lists its own errors, where FATAL can be a table's name.
+  const isFatal =
+    (!result.partial && stderr.includes('FATAL')) || pgRestoreGaveUp
   const unexplainedFailure =
     result.code !== undefined &&
     result.code !== 0 &&

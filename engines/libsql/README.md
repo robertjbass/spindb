@@ -266,7 +266,7 @@ sqld supports JWT authentication via Ed25519 key pairs. Tokens include a 10-year
 
 ### 6. SQL Restore Skips Transaction Control
 
-When restoring from SQL dumps, `BEGIN TRANSACTION`, `COMMIT`, and `ROLLBACK` statements are skipped because sqld handles transactions differently via the Hrana protocol.
+When restoring from SQL dumps, `BEGIN TRANSACTION`, `COMMIT`, and `ROLLBACK` statements are skipped because sqld handles transactions differently via the Hrana protocol. A statement that fails does not stop the rest: the restore ends as `completed_with_errors` and names it.
 
 ### 7. Checkpoint Interval (Write Lock-Up in sqld 0.24.32)
 

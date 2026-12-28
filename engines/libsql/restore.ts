@@ -330,9 +330,38 @@ async function restoreBinaryBackup(
   }
 }
 
+/** What a statement does and to what, never the values in it. */
+function describeStatement(statement: string): string {
+  const head = statement
+    .split(/\(|\s(?:VALUES|SELECT|SET|WHERE|AS|DEFAULT|BEGIN)\b/i)[0]
+    .replace(/'[^']*'?/g, "'...'")
+    .replace(/\s+/g, ' ')
+    .trim()
+  return head.length > 120 ? `${head.slice(0, 120)}...` : head
+}
+
+/**
+ * Settings and query planner statistics that a SQLite dump holds and sqld does
+ * not accept. No data or object is missing without them.
+ */
+function isRefusedWithoutLoss(statement: string, error: string): boolean {
+  if (/^(PRAGMA|ANALYZE|VACUUM)\b/i.test(statement)) {
+    return error.includes('unsupported statement')
+  }
+  return (
+    /^INSERT\s+INTO\s+["'`[]?sqlite_stat\d/i.test(statement) &&
+    error.includes('no such table: sqlite_stat')
+  )
+}
+
+const MAX_REPORTED_FAILURES = 200
+
 /**
  * Restore from a SQL dump via the HTTP API
  * Requires the server to be running
+ *
+ * A failed statement does not stop the rest: the result is then `partial` and
+ * names what failed. It throws when not one statement could be run.
  */
 async function restoreSqlBackup(
   backupPath: string,
@@ -363,33 +392,53 @@ async function restoreSqlBackup(
   const statements = splitSqlStatements(content)
 
   let executed = 0
-  const failures: Array<{ statement: string; error: string }> = []
+  let failed = 0
+  const failures: string[] = []
 
-  for (const stmt of statements) {
+  for (const [index, stmt] of statements.entries()) {
     // Skip transaction control statements - sqld handles transactions differently
-    if (/^(BEGIN|COMMIT|ROLLBACK)\b/i.test(stmt)) continue
+    if (/^(BEGIN|COMMIT|END|ROLLBACK)\b/i.test(stmt)) continue
 
     try {
       await libsqlQuery(port, `${stmt};`, { authToken })
-      executed++
+      // A setting alone does not make a restore.
+      if (!/^PRAGMA\b/i.test(stmt)) executed++
     } catch (error) {
-      const message = (error as Error).message
-      const preview = stmt.length > 80 ? `${stmt.slice(0, 80)}...` : stmt
-      failures.push({ statement: preview, error: message })
-      logDebug(`Warning: statement failed during restore: ${message}`)
+      const message = (error as Error).message.replace(/\s+/g, ' ').trim()
+      if (isRefusedWithoutLoss(stmt, message)) {
+        logDebug(`Skipped during restore: ${describeStatement(stmt)}`)
+        continue
+      }
+      failed++
+      if (failures.length < MAX_REPORTED_FAILURES) {
+        failures.push(
+          `Statement ${index + 1} (${describeStatement(stmt)}): ${message}`,
+        )
+      }
     }
   }
 
-  let summary = `Restored ${executed} SQL statements from backup.`
-  if (failures.length > 0) {
-    summary += ` ${failures.length} statement(s) failed.`
-    logDebug(
-      `Restore failures:\n${failures.map((f) => `  ${f.statement}: ${f.error}`).join('\n')}`,
+  if (failed > 0 && executed === 0) {
+    throw new Error(
+      `Nothing was restored: all ${failed} statement(s) failed. ${failures[0]}`,
     )
   }
 
+  const stdout = `Restored ${executed} SQL statements from backup.`
+  if (failed === 0) return { format: 'sql', stdout, code: 0 }
   return {
     format: 'sql',
-    stdout: summary,
+    stdout: `${stdout} ${failed} statement(s) failed.`,
+    stderr: failures.join('\n'),
+    code: 0,
+    partial: true,
+    diagnostics: {
+      restoreErrors: failures,
+      restoreErrorCount: failed,
+      restoreWarnings: [],
+      restoreWarningCount: 0,
+      restoreIgnoredErrors: null,
+      truncated: failed > failures.length,
+    },
   }
 }
