@@ -8,6 +8,7 @@ import { spawn, type SpawnOptions } from 'child_process'
 import { createReadStream, existsSync } from 'fs'
 import { open } from 'fs/promises'
 import { join } from 'path'
+import type { Readable } from 'stream'
 import { createGunzip } from 'zlib'
 import { validateRestoreCompatibility } from './version-validator'
 import { getEngineDefaults } from '../../config/defaults'
@@ -18,6 +19,12 @@ import {
 } from '../../core/credential-manager'
 import { platformService } from '../../core/platform-service'
 import { decodeUrlPart } from '../../core/connection-url'
+import {
+  createMysqlDumpStream,
+  describeMysqlConversion,
+  needsMysqlConversion,
+  totalRewrites,
+} from './dump-normalize'
 import { paths } from '../../config/paths'
 import { normalizeVersion } from './version-maps'
 import { logDebug, SpinDBError, ErrorCodes } from '../../core/error-handler'
@@ -275,6 +282,7 @@ function doRestore(
   password: string | undefined,
   format: BackupFormat,
   withCompatSettings: boolean,
+  convertFromMariaDb: boolean,
 ): Promise<RestoreResult & { rawStderr?: string }> {
   const spawnOptions: SpawnOptions = {
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -336,21 +344,35 @@ function doRestore(
       logDebug('Prepended compatibility settings to restore')
     }
 
+    const stdin = proc.stdin
+    let conversion: ReturnType<typeof createMysqlDumpStream> | null = null
+    const pipeToMysql = (dump: Readable) => {
+      if (!convertFromMariaDb) {
+        dump.pipe(stdin)
+        return
+      }
+      conversion = createMysqlDumpStream(dump)
+      conversion.stream.on('error', (error) => {
+        rejectOnce(new Error(`Failed to convert backup file: ${error.message}`))
+      })
+      conversion.stream.pipe(stdin)
+    }
+
     if (format.format === 'compressed') {
       // Decompress gzipped file before piping to mysql
       const gunzip = createGunzip()
-      fileStream.pipe(gunzip).pipe(proc.stdin)
+      pipeToMysql(fileStream.pipe(gunzip))
 
       // Handle gunzip errors
       gunzip.on('error', (err) => {
         fileStream.unpipe(gunzip)
-        gunzip.unpipe(proc.stdin!)
+        gunzip.unpipe(stdin)
         rejectOnce(
           new Error(`Failed to decompress backup file: ${err.message}`),
         )
       })
     } else {
-      fileStream.pipe(proc.stdin)
+      pipeToMysql(fileStream)
     }
 
     let stdout = ''
@@ -373,6 +395,14 @@ function doRestore(
         stderr,
         rawStderr: stderr,
         code: code ?? undefined,
+        ...(conversion && totalRewrites(conversion.counts) > 0
+          ? {
+              conversion: {
+                rewrites: { ...conversion.counts },
+                summary: describeMysqlConversion(conversion.counts),
+              },
+            }
+          : {}),
       })
     })
 
@@ -439,6 +469,12 @@ export async function restoreBackup(
   logDebug('Detected backup format', { format: format.format })
   assertCompatibleFormat(format)
 
+  // A dump file taken from MariaDB needs the same conversion as `--from-url`
+  const convertFromMariaDb = await needsMysqlConversion({
+    filePath: backupPath,
+    compressed: format.format === 'compressed',
+  })
+
   // First attempt: try without compatibility settings
   const result = await doRestore(
     backupPath,
@@ -449,6 +485,7 @@ export async function restoreBackup(
     password,
     format,
     false,
+    convertFromMariaDb,
   )
 
   // Check if restore succeeded
@@ -475,6 +512,7 @@ export async function restoreBackup(
       password,
       format,
       true,
+      convertFromMariaDb,
     )
 
     if (retryResult.code === 0) {

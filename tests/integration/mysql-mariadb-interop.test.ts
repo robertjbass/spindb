@@ -24,7 +24,8 @@
 import { describe, it, before, after } from 'node:test'
 import { join } from 'path'
 import { tmpdir } from 'os'
-import { rm } from 'fs/promises'
+import { readFile, rm, writeFile } from 'fs/promises'
+import { gzipSync } from 'zlib'
 import {
   cleanupTestContainers,
   findConsecutiveFreePorts,
@@ -365,6 +366,57 @@ describe('MariaDB source -> MySQL target restore', () => {
       'the json_valid CHECK should survive unconverted',
     )
   })
+
+  for (const compressed of [false, true]) {
+    const kind = compressed ? 'gzipped' : 'plain'
+    it(`restores a ${kind} MariaDB dump file into MySQL`, async () => {
+      const target = `filedb_${kind}`
+      const mysqlEngine = getEngine(Engine.MySQL)
+      const mysqlConfig = await containerManager.getConfig(mysqlName)
+      const mariadbConfig = await containerManager.getConfig(mariadbName)
+      assert(
+        mysqlConfig !== null && mariadbConfig !== null,
+        'both configs should exist',
+      )
+      const dumpPath = join(tmpdir(), `interop-file-${kind}-${Date.now()}.sql`)
+      try {
+        await getEngine(Engine.MariaDB).backup(mariadbConfig!, dumpPath, {
+          database: DATABASE,
+          format: 'sql',
+        })
+        const dump = await readFile(dumpPath)
+        const file = compressed ? gzipSync(dump) : dump
+        await writeFile(dumpPath, file)
+
+        const result = await mysqlEngine.restore(mysqlConfig!, dumpPath, {
+          database: target,
+        })
+        assertEqual(
+          result.conversion?.rewrites.generatedColumnsRecalculated,
+          3,
+          'the conversion should be reported',
+        )
+        assert(
+          (await readFile(dumpPath)).equals(file),
+          'the dump file itself should not change',
+        )
+      } finally {
+        await rm(dumpPath, { force: true })
+      }
+
+      const names =
+        'SELECT id, HEX(name) AS name_hex FROM catalog_item ORDER BY id'
+      for (const query of [GENERATED_ROWS, names]) {
+        const source = await executeQuery(mariadbName, query, DATABASE)
+        const restored = await executeQuery(mysqlName, query, target)
+        assertEqual(
+          JSON.stringify(restored.rows),
+          JSON.stringify(source.rows),
+          'every value should match the MariaDB source',
+        )
+      }
+    })
+  }
 
   it('imports a MySQL source that uses its default login into MariaDB', async () => {
     // The reverse direction. The MySQL user has no plugin named, so it gets

@@ -2,12 +2,15 @@ import { describe, it } from 'node:test'
 import { mkdtemp, readFile, rm, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import { randomBytes } from 'crypto'
+import { gzipSync } from 'zlib'
 import {
   createMariaDbDumpNormalizer,
   normalizeMariaDbDumpForMysql,
   normalizeMariaDbDumpFile,
   mapUca1400Collation,
   mapUca1400Utf8mb3Collation,
+  needsMysqlConversion,
   totalRewrites,
 } from '../../engines/mysql/dump-normalize'
 import { createGeneratedColumnRewriter } from '../../engines/mysql/generated-columns'
@@ -657,6 +660,23 @@ describe('generated column values', () => {
     )
   })
 
+  it('does not read DELIMITER inside a quoted name as a directive', () => {
+    const table = [
+      'CREATE TABLE `t` (',
+      '  `id` int(11) NOT NULL,',
+      '  `g',
+      'DELIMITER $$',
+      'x` int(11) GENERATED ALWAYS AS (`id` * 2) STORED',
+      ');',
+    ]
+    const result = rewriteDump([...table, 'INSERT INTO `t` VALUES (1,2);'])
+    assertEqual(
+      result.lines.at(-1),
+      'INSERT INTO `t` VALUES (1,DEFAULT);',
+      'the value should be rewritten',
+    )
+  })
+
   it('leaves other tables, trigger bodies and unexpected rows alone', () => {
     const untouched = [
       'CREATE TABLE `plain` (',
@@ -678,5 +698,71 @@ describe('generated column values', () => {
       'nothing should change',
     )
     assertEqual(result.columns, 0, 'nothing counted')
+  })
+})
+
+describe('needsMysqlConversion', () => {
+  const MARIADB_11 =
+    '/*M!999999\\- enable the sandbox mode */ \n-- MariaDB dump 10.19-11.4.13-MariaDB, for Linux (x86_64)\n--\n'
+  const cases: Array<[string, string | Buffer, boolean]> = [
+    ['a MariaDB 11 dump', MARIADB_11, true],
+    ['a gzipped MariaDB dump', gzipSync(MARIADB_11), true],
+    [
+      'a large gzipped MariaDB dump',
+      // Incompressible, so the reader stops long before the end of the file
+      gzipSync(
+        Buffer.concat([Buffer.from(MARIADB_11), randomBytes(1_000_000)]),
+      ),
+      true,
+    ],
+    [
+      'an old MariaDB client',
+      '-- MySQL dump 10.17  Distrib 10.3.39-MariaDB, for Linux (x86_64)\n',
+      true,
+    ],
+    [
+      'a MySQL dump that only mentions MariaDB',
+      "-- MySQL dump 10.13  Distrib 8.4.11, for Linux (x86_64)\n--\n-- Host: MariaDB    Database: from-MariaDB\n-- Server version\t8.4.11\nINSERT INTO `t` VALUES ('\\n-- MariaDB dump 10.19');\n",
+      false,
+    ],
+    ['a plain SQL file', 'CREATE TABLE t (id INT);\n', false],
+    ['an empty file', '', false],
+  ]
+
+  for (const [name, content, expected] of cases) {
+    it(`${expected ? 'converts' : 'leaves alone'} ${name}`, async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'spindb-header-'))
+      try {
+        const filePath = join(dir, 'dump.sql')
+        await writeFile(filePath, content)
+        assertEqual(
+          await needsMysqlConversion({
+            filePath,
+            compressed: typeof content !== 'string',
+          }),
+          expected,
+          name,
+        )
+      } finally {
+        await rm(dir, { recursive: true, force: true })
+      }
+    })
+  }
+
+  it('does not convert a dump twice', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'spindb-header-'))
+    try {
+      const inputPath = join(dir, 'source.sql')
+      const outputPath = join(dir, 'converted.sql')
+      await writeFile(inputPath, MARIADB_11)
+      await normalizeMariaDbDumpFile({ inputPath, outputPath, forMysql: true })
+      assertEqual(
+        await needsMysqlConversion({ filePath: outputPath, compressed: false }),
+        false,
+        'the converted file should be recognized',
+      )
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 })
