@@ -24,7 +24,8 @@
 import { describe, it, before, after } from 'node:test'
 import { join } from 'path'
 import { tmpdir } from 'os'
-import { rm } from 'fs/promises'
+import { readFile, rm, writeFile } from 'fs/promises'
+import { gzipSync } from 'zlib'
 import {
   cleanupTestContainers,
   findConsecutiveFreePorts,
@@ -58,7 +59,7 @@ const MARIADB_VERSION = getEngineDefaults('mariadb').defaultVersion
 //   extended insert one row per line, and only the first line carries the
 //   INSERT keyword, so a row guard that reads a single line in isolation
 //   protects the first row and rewrites the rest.
-const MARIADB_SCHEMA = `
+const MARIADB_SCHEMA = String.raw`
 CREATE TABLE catalog_item (
   id INT NOT NULL AUTO_INCREMENT,
   name VARCHAR(120) NOT NULL,
@@ -76,7 +77,46 @@ INSERT INTO catalog_item (name, attributes) VALUES
   ('rosé', '{"color":"pink"}'),
   ('moved the table to utf8mb4_uca1400_ai_ci last week', '{"color":"none"}'),
   ('sql_mode was STRICT_TRANS_TABLES,NO_AUTO_CREATE_USER before', '{"color":"none"}');
+
+CREATE TABLE priced (
+  id INT PRIMARY KEY,
+  label VARCHAR(80) COMMENT 'GENERATED ALWAYS AS (1) STORED',
+  summary VARCHAR(200) GENERATED ALWAYS AS (CONCAT(label, ' (', note, ')\n')) VIRTUAL,
+  price DECIMAL(10,2),
+  tax DECIMAL(10,2) GENERATED ALWAYS AS (price * 0.2) STORED,
+  note TEXT,
+  raw BLOB,
+  KEY by_tax (tax)
+);
+INSERT INTO priced (id, label, price, note, raw) VALUES
+  (1, 'plain', 10, 'x', NULL),
+  (2, 'comma, '' " ),( back\\slash', 20.55, 'line1\nline2\r\n(3,''z''),;', x'00FF80275C2C290A0D'),
+  (3, NULL, NULL, '\\', x'');
+
+CREATE TABLE noted (
+  id INT PRIMARY KEY,
+  stamp VARCHAR(64),
+  fallback VARCHAR(64) DEFAULT 'utf8mb4_uca1400_ai_ci'
+);
+CREATE TRIGGER noted_stamp BEFORE INSERT ON noted
+FOR EACH ROW SET NEW.stamp = 'it''s
+utf8mb4_uca1400_ai_ci';
+
+CREATE TABLE hidden (
+  id INT PRIMARY KEY,
+  secret INT INVISIBLE DEFAULT 7,
+  doubled INT GENERATED ALWAYS AS (id * 2) STORED
+);
+INSERT INTO hidden (id, secret) VALUES (1, 5), (2, 6);
 `
+
+const GENERATED_ROWS = `
+SELECT id, HEX(label) AS label, HEX(summary) AS summary, price, tax,
+       HEX(note) AS note, HEX(raw) AS raw_hex, NULL AS secret
+FROM priced
+UNION ALL
+SELECT id + 100, NULL, NULL, NULL, doubled, NULL, NULL, secret FROM hidden
+ORDER BY id`
 
 async function startContainer(options: {
   engine: Engine
@@ -221,6 +261,31 @@ describe('MariaDB source -> MySQL target restore', () => {
     )
   })
 
+  it('recreates generated columns and computes the same values', async () => {
+    const source = await executeQuery(mariadbName, GENERATED_ROWS, DATABASE)
+    const target = await executeQuery(mysqlName, GENERATED_ROWS, DATABASE)
+    assertEqual(source.rows.length, 5, 'the source should hold five rows')
+    assertEqual(
+      JSON.stringify(target.rows),
+      JSON.stringify(source.rows),
+      'every value should match the MariaDB source',
+    )
+
+    const columns = await executeQuery(
+      mysqlName,
+      `SELECT CONCAT(column_name, ':', extra) AS col
+       FROM information_schema.columns
+       WHERE table_schema = '${DATABASE}' AND generation_expression <> ''
+       ORDER BY column_name`,
+      DATABASE,
+    )
+    assertEqual(
+      columns.rows.map((row) => String(row.col)).join('|'),
+      'doubled:STORED GENERATED|summary:VIRTUAL GENERATED|tax:STORED GENERATED',
+      'the columns should still be generated on MySQL',
+    )
+  })
+
   it('leaves row data that names a collation or a sql_mode verbatim', async () => {
     // The conversion rewrites DDL, never data. Both of these are ordinary
     // strings a user is entitled to store (a migration log, a schema-tracking
@@ -298,6 +363,25 @@ describe('MariaDB source -> MySQL target restore', () => {
     )
   })
 
+  it('keeps a collation name that is only text in a trigger or default', async () => {
+    await runScriptSQL(
+      mysqlName,
+      'INSERT INTO noted (id) VALUES (9);',
+      DATABASE,
+    )
+    const result = await executeQuery(
+      mysqlName,
+      'SELECT stamp, fallback FROM noted WHERE id = 9',
+      DATABASE,
+    )
+    assertEqual(
+      `${result.rows[0]?.stamp}|${result.rows[0]?.fallback}`,
+      // The mysql client prints a line break as `\n`.
+      "it's\\nutf8mb4_uca1400_ai_ci|utf8mb4_uca1400_ai_ci",
+      'the text should be what the source schema says',
+    )
+  })
+
   it('keeps the json_valid CHECK constraint, which MySQL also has', async () => {
     const checks = await executeQuery(
       mysqlName,
@@ -310,6 +394,57 @@ describe('MariaDB source -> MySQL target restore', () => {
       'the json_valid CHECK should survive unconverted',
     )
   })
+
+  for (const compressed of [false, true]) {
+    const kind = compressed ? 'gzipped' : 'plain'
+    it(`restores a ${kind} MariaDB dump file into MySQL`, async () => {
+      const target = `filedb_${kind}`
+      const mysqlEngine = getEngine(Engine.MySQL)
+      const mysqlConfig = await containerManager.getConfig(mysqlName)
+      const mariadbConfig = await containerManager.getConfig(mariadbName)
+      assert(
+        mysqlConfig !== null && mariadbConfig !== null,
+        'both configs should exist',
+      )
+      const dumpPath = join(tmpdir(), `interop-file-${kind}-${Date.now()}.sql`)
+      try {
+        await getEngine(Engine.MariaDB).backup(mariadbConfig!, dumpPath, {
+          database: DATABASE,
+          format: 'sql',
+        })
+        const dump = await readFile(dumpPath)
+        const file = compressed ? gzipSync(dump) : dump
+        await writeFile(dumpPath, file)
+
+        const result = await mysqlEngine.restore(mysqlConfig!, dumpPath, {
+          database: target,
+        })
+        assertEqual(
+          result.conversion?.rewrites.generatedColumnsRecalculated,
+          3,
+          'the conversion should be reported',
+        )
+        assert(
+          (await readFile(dumpPath)).equals(file),
+          'the dump file itself should not change',
+        )
+      } finally {
+        await rm(dumpPath, { force: true })
+      }
+
+      const names =
+        'SELECT id, HEX(name) AS name_hex FROM catalog_item ORDER BY id'
+      for (const query of [GENERATED_ROWS, names]) {
+        const source = await executeQuery(mariadbName, query, DATABASE)
+        const restored = await executeQuery(mysqlName, query, target)
+        assertEqual(
+          JSON.stringify(restored.rows),
+          JSON.stringify(source.rows),
+          'every value should match the MariaDB source',
+        )
+      }
+    })
+  }
 
   it('imports a MySQL source that uses its default login into MariaDB', async () => {
     // The reverse direction. The MySQL user has no plugin named, so it gets

@@ -12,6 +12,7 @@ import { configManager } from '../../core/config-manager'
 import { logDebug } from '../../core/error-handler'
 import { type BackupFormat, type RestoreResult } from '../../types'
 import { loadLocalQuestAuth } from './auth'
+import { listTables } from './backup'
 
 // Read only the first 8KB for format detection
 const HEADER_SIZE = 8192
@@ -107,11 +108,13 @@ export function parseConnectionString(connectionString: string): {
 }
 
 /**
- * The tables a dump creates without dropping them first. Reads it in pieces: a
- * dump can be larger than the longest string Node can hold.
+ * The tables a dump creates without dropping them first, or with `all` every
+ * table it creates. Reads it in pieces: a dump can be larger than the longest
+ * string Node can hold.
  */
 export async function tablesInDump(
   chunks: AsyncIterable<string> | Iterable<string>,
+  options: { all?: boolean } = {},
 ): Promise<string[]> {
   // Each table's name, or null when the dump drops it before creating it.
   const tables = new Map<string, string | null>()
@@ -130,7 +133,7 @@ export async function tablesInDump(
     const name = match[2] ?? match[3] ?? match[4]
     // QuestDB table names ignore case.
     const key = name.toLowerCase()
-    if (tables.has(key)) return
+    if (tables.get(key) || (tables.has(key) && !options.all)) return
     tables.set(key, match[1].toUpperCase() === 'DROP' ? null : name)
   }
 
@@ -168,6 +171,28 @@ export async function tablesInDump(
   }
   endStatement()
   return [...tables.values()].filter((name) => name !== null)
+}
+
+/** The tables that are there now but not in the copy at `copyPath`. */
+export async function findRestoreLeftovers(options: {
+  containerName: string
+  port: number
+  database: string
+  copyPath: string
+}): Promise<string[]> {
+  const { containerName, port, database, copyPath } = options
+  const copied = await tablesInDump(
+    createReadStream(copyPath, { encoding: 'utf8' }),
+    { all: true },
+  )
+  const before = new Set(copied.map((name) => name.toLowerCase()))
+  const tables = await listTables({
+    host: '127.0.0.1',
+    port,
+    database,
+    ...(await loadLocalQuestAuth(containerName)),
+  })
+  return tables.filter((table) => !before.has(table.toLowerCase()))
 }
 
 export type RestoreOptions = {

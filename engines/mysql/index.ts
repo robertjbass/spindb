@@ -51,6 +51,7 @@ import {
 } from './restore'
 import { createBackup } from './backup'
 import {
+  describeMysqlConversion,
   normalizeMariaDbDumpFile,
   totalRewrites,
   type DumpNormalizationCounts,
@@ -1342,17 +1343,14 @@ export class MySQLEngine extends BaseEngine {
       counts = await normalizeMariaDbDumpFile({
         inputPath: rawPath,
         outputPath,
+        forMysql: true,
       })
     } finally {
       await rm(rawPath, { force: true })
     }
 
     if (totalRewrites(counts) > 0) {
-      warnings.push(
-        `Converted the dump for MySQL: ${counts.collationsMapped} uca1400 collations mapped, ` +
-          `${counts.sqlModeFlagsRemoved} NO_AUTO_CREATE_USER sql_mode flags removed, ` +
-          `${counts.sandboxDirectivesDropped} MariaDB sandbox directives dropped`,
-      )
+      warnings.push(describeMysqlConversion(counts))
     }
     warnings.push(
       'MariaDB-only objects (sequences, UUID/INET4/INET6/VECTOR columns) are not ' +
@@ -1381,6 +1379,7 @@ export class MySQLEngine extends BaseEngine {
           collationsMapped: counts.collationsMapped,
           sqlModeFlagsRemoved: counts.sqlModeFlagsRemoved,
           sandboxDirectivesDropped: counts.sandboxDirectivesDropped,
+          generatedColumnsRecalculated: counts.generatedColumnsRecalculated,
         },
       },
     }

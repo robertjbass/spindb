@@ -339,11 +339,13 @@ you are restoring into. A `mysql://` URL can reach either MySQL or MariaDB, so
 spindb reads the server's greeting first and dumps a MariaDB source with
 `mariadb-dump` (downloading MariaDB's client tools if you have none), then
 converts the dump for the MySQL target: MariaDB's `uca1400` collations become
-their MySQL `0900` counterparts and the `NO_AUTO_CREATE_USER` sql_mode MySQL 8+
-rejects is dropped. What was converted is printed, and reported under
-`remoteSource` in `--json`. MariaDB-only objects (sequences, `UUID`, `INET4`,
+their MySQL `0900` counterparts, the `NO_AUTO_CREATE_USER` sql_mode MySQL 8+
+rejects is dropped, and generated columns are recalculated by MySQL. What was
+converted is printed, and reported under `remoteSource` in `--json`. MariaDB-only objects (sequences, `UUID`, `INET4`,
 `INET6`, `VECTOR`) have no MySQL equivalent and are left to fail with the
-server's own error rather than silently changed. The other way round, a MySQL
+server's own error rather than silently changed. A dump file taken from MariaDB
+(`.sql` or gzipped) gets the same conversion when you restore it into MySQL, and
+`--json` reports it under `rewrites`. The other way round, a MySQL
 source going into MariaDB is dumped with `mariadb-dump`, and the MySQL `0900`
 collations that the target version does not know become `uca1400` ones. Encode
 special characters in the user name and password (`p@ss` is `p%40ss`).
@@ -636,6 +638,8 @@ See [docs/BRANCHING.md](docs/BRANCHING.md) and [docs/BRANCHING-INTEGRATION.md](d
 ## Pull (Sync from Remote)
 
 Pull remote database data into a local container with automatic backup.
+
+If a pull fails, the original data is put back, or the error says where it is kept. SQLite, DuckDB and TypeDB are not supported. Redis, Valkey, QuestDB, libSQL and TigerBeetle cannot hold a backup database, so they need `--no-backup --force`. For all of these, use `spindb restore` instead; the error shows the command.
 
 ```bash
 # Replace mode (default): backs up original, then replaces with remote data
