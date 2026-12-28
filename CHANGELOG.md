@@ -5,6 +5,8 @@
 ### Fixed
 
 - **Copying a MariaDB database into MySQL failed on any table with a generated column**, with "ERROR 3105: The value specified for generated column ... is not allowed". This affected `restore --from-url`, `pull` and `create --from`. Stored and virtual columns are now recreated as generated columns and MySQL computes their values. The output says how many, and `--json` reports it as `generatedColumnsRecalculated` under `remoteSource.rewrites`. All other values are copied unchanged.
+- **A MariaDB dump file could not be restored into MySQL** if it had generated columns, a trigger, or the default collation of MariaDB 11.4 or newer. `spindb restore <file>` now converts such a file while reading it, as `--from-url` already did, gzipped files included. Your file is not changed. The output says what was converted, and `--json` reports it as `rewrites`. Dumps taken from MySQL are restored exactly as before.
+- Copying between MySQL and MariaDB, in either direction, no longer changes a collation name that is only text, such as a column default, a comment or a string in a trigger.
 
 ## [0.84.7] - 2026-12-27
 

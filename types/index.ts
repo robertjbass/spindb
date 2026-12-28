@@ -308,6 +308,8 @@ export type RestoreResult = {
   partial?: boolean
   /** Where a Redis or Valkey RDB restore kept the data file it replaced. */
   previousDataPath?: string
+  /** What was rewritten in a dump file from another engine, and a summary. */
+  conversion?: { rewrites: Record<string, number>; summary: string }
 }
 
 // Engine-specific backup format types

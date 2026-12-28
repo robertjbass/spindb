@@ -13,6 +13,7 @@
 import { compareVersions } from '../../core/version-utils'
 import {
   emptyNormalizationCounts,
+  replaceOutsideQuotes,
   type NormalizedDumpLine,
 } from '../mysql/dump-normalize'
 
@@ -74,18 +75,20 @@ export function normalizeMysqlDumpForMariaDb(
     targetVersion !== undefined &&
     compareVersions(targetVersion, FIRST_VERSION_WITH_0900_NAMES) >= 0
 
-  const result = line.replace(
-    MYSQL_0900,
-    (name: string, code: string | undefined, suffix: string) => {
-      const language = code?.toLowerCase()
-      if (targetKnows0900 && (!language || LANGUAGES[language])) return name
+  const result = replaceOutsideQuotes(line, (sql) =>
+    sql.replace(
+      MYSQL_0900,
+      (name: string, code: string | undefined, suffix: string) => {
+        const language = code?.toLowerCase()
+        if (targetKnows0900 && (!language || LANGUAGES[language])) return name
 
-      counts.collationsMapped++
-      if (suffix.toLowerCase() === 'bin') return 'utf8mb4_nopad_bin'
-      const mapped =
-        language && (LANGUAGES[language] ?? NEAREST_LANGUAGES[language])
-      return `utf8mb4_uca1400_${mapped ? `${mapped}_` : ''}nopad_${suffix.toLowerCase()}`
-    },
+        counts.collationsMapped++
+        if (suffix.toLowerCase() === 'bin') return 'utf8mb4_nopad_bin'
+        const mapped =
+          language && (LANGUAGES[language] ?? NEAREST_LANGUAGES[language])
+        return `utf8mb4_uca1400_${mapped ? `${mapped}_` : ''}nopad_${suffix.toLowerCase()}`
+      },
+    ),
   )
   return { line: result, counts }
 }

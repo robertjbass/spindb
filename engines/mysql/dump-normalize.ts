@@ -40,7 +40,9 @@
 
 import { createReadStream, createWriteStream } from 'fs'
 import { createInterface } from 'readline'
+import { Readable } from 'stream'
 import { pipeline } from 'stream/promises'
+import { createGunzip } from 'zlib'
 import { createGeneratedColumnRewriter } from './generated-columns'
 
 /**
@@ -108,6 +110,11 @@ const SQL_MODE_ASSIGNMENT = /\bsql_mode\s*=\s*'/i
 const ROW_STATEMENT = /^\s*(?:INSERT|REPLACE)\b/i
 const SANDBOX_DIRECTIVE = /^\s*\/\*M!\d+\\?-.*sandbox mode.*\*\/\s*;?\s*$/i
 const NO_AUTO_CREATE_USER = 'NO_AUTO_CREATE_USER'
+const CONVERTED_MARKER = '-- Converted for MySQL by SpinDB'
+const HEADER_BYTES = 1024
+// Older MariaDB clients call their own output a MySQL dump
+const MARIADB_HEADER =
+  /^-- (?:MariaDB dump |MySQL dump .*-MariaDB|Server version.*-MariaDB)/
 
 /**
  * Map one MariaDB uca1400 collation name to its MySQL counterpart.
@@ -148,6 +155,29 @@ function normalizeUca1400Suffix(suffix: string): string {
   return suffix.toLowerCase().replace(/^nopad_/, '')
 }
 
+const QUOTED = /'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|`[^`]*`/g
+const COLLATION_CONTEXT = /\bcollat(?:e|ion\w*)\s*=?\s*$/i
+
+/**
+ * Apply `rewrite` to the parts of a schema line that are not quoted. A default,
+ * a comment or a trigger may hold a collation name as text, and that text must
+ * arrive unchanged. `COLLATE 'name'` is still a collation.
+ */
+export function replaceOutsideQuotes(
+  line: string,
+  rewrite: (code: string) => string,
+): string {
+  let result = ''
+  let copied = 0
+  for (const match of line.matchAll(QUOTED)) {
+    const before = line.slice(copied, match.index)
+    const isCollation = COLLATION_CONTEXT.test(before)
+    result += rewrite(before) + (isCollation ? rewrite(match[0]) : match[0])
+    copied = match.index + match[0].length
+  }
+  return result + rewrite(line.slice(copied))
+}
+
 /**
  * Rewrite one line of a MariaDB dump so a MySQL server accepts it.
  *
@@ -177,15 +207,17 @@ export function normalizeMariaDbDumpForMysql(line: string): NormalizedDumpLine {
     return { line, counts }
   }
 
-  let result = line.replace(UTF8MB4_UCA1400, (_match, suffix: string) => {
-    counts.collationsMapped++
-    return mapUca1400Collation(suffix)
-  })
-
-  result = result.replace(UTF8MB3_UCA1400, (_match, suffix: string) => {
-    counts.collationsMapped++
-    return mapUca1400Utf8mb3Collation(suffix)
-  })
+  let result = replaceOutsideQuotes(line, (code) =>
+    code
+      .replace(UTF8MB4_UCA1400, (_match, suffix: string) => {
+        counts.collationsMapped++
+        return mapUca1400Collation(suffix)
+      })
+      .replace(UTF8MB3_UCA1400, (_match, suffix: string) => {
+        counts.collationsMapped++
+        return mapUca1400Utf8mb3Collation(suffix)
+      }),
+  )
 
   if (
     result.includes(NO_AUTO_CREATE_USER) &&
@@ -294,20 +326,57 @@ export async function normalizeMariaDbDumpFile(options: {
   inputPath: string
   outputPath: string
   normalizeLine?: (line: string) => NormalizedDumpLine
-  /** For a MySQL target only: MariaDB accepts the dumped values. */
-  recalculateGeneratedColumns?: boolean
+  /**
+   * The output goes to MySQL: also recalculate generated columns (MariaDB
+   * accepts the dumped values) and mark the file as converted.
+   */
+  forMysql?: boolean
 }): Promise<DumpNormalizationCounts> {
-  const { inputPath, outputPath } = options
+  const { inputPath, outputPath, normalizeLine, forMysql } = options
   const counts = emptyNormalizationCounts()
 
-  const input = createReadStream(inputPath, { encoding: 'latin1' })
-  const lines = createInterface({ input, crlfDelay: Infinity })
+  // `pipeline` turns a failed write (a full disk) into a rejection; a bare
+  // stream would raise it as an uncaught exception.
+  await pipeline(
+    convertDumpLines({
+      input: createReadStream(inputPath),
+      counts,
+      normalizeLine,
+      forMysql,
+    }),
+    createWriteStream(outputPath),
+  )
+
+  return counts
+}
+
+/** The conversion itself. `counts` is final once the output has ended. */
+async function* convertDumpLines(options: {
+  input: Readable
+  counts: DumpNormalizationCounts
+  normalizeLine?: (line: string) => NormalizedDumpLine
+  forMysql?: boolean
+}): AsyncGenerator<Buffer> {
+  const { input, counts } = options
   const normalizer = createMariaDbDumpNormalizer(options.normalizeLine)
-  const generatedColumns = options.recalculateGeneratedColumns
+  const generatedColumns = options.forMysql
     ? createGeneratedColumnRewriter()
     : null
+  const lines = createInterface({
+    input: input.setEncoding('latin1'),
+    crlfDelay: Infinity,
+  })
 
-  async function* rewriteLines(): AsyncGenerator<string> {
+  // readline does not pass on a read error, and would end as if the dump were
+  // complete.
+  let readError: Error | null = null
+  input.once('error', (error: Error) => {
+    readError = error
+    lines.close()
+  })
+
+  try {
+    if (options.forMysql) yield Buffer.from(`${CONVERTED_MARKER}\n`)
     for await (const dumpLine of lines) {
       let line = dumpLine
       if (generatedColumns) {
@@ -321,20 +390,74 @@ export async function normalizeMariaDbDumpFile(options: {
       counts.sandboxDirectivesDropped +=
         normalized.counts.sandboxDirectivesDropped
 
-      if (normalized.line !== null) yield `${normalized.line}\n`
+      if (normalized.line !== null) {
+        yield Buffer.from(`${normalized.line}\n`, 'latin1')
+      }
     }
-  }
-
-  try {
-    // `pipeline` turns a failed write (a full disk) into a rejection; a bare
-    // stream would raise it as an uncaught exception.
-    await pipeline(
-      rewriteLines,
-      createWriteStream(outputPath, { encoding: 'latin1' }),
-    )
+    if (readError) throw readError
   } finally {
     lines.close()
+    input.destroy()
+  }
+}
+
+/** Convert a MariaDB dump for MySQL while it is being read. */
+export function createMysqlDumpStream(input: Readable): {
+  stream: Readable
+  counts: DumpNormalizationCounts
+} {
+  const counts = emptyNormalizationCounts()
+  return {
+    stream: Readable.from(convertDumpLines({ input, counts, forMysql: true })),
+    counts,
+  }
+}
+
+/**
+ * Whether a dump file still has to be converted for MySQL: its header comments
+ * name MariaDB, and SpinDB has not converted it already (as it does for
+ * `--from-url`). Reads only the start of the file.
+ */
+export async function needsMysqlConversion(options: {
+  filePath: string
+  compressed: boolean
+}): Promise<boolean> {
+  const file = createReadStream(options.filePath)
+  const input = options.compressed ? file.pipe(createGunzip()) : file
+  // `pipe` does not pass on a read error
+  if (input !== file) file.once('error', (error) => input.destroy(error))
+
+  let header = ''
+  try {
+    for await (const chunk of input) {
+      header += (chunk as Buffer).toString('latin1')
+      if (header.length >= HEADER_BYTES) break
+    }
+  } finally {
+    file.destroy()
   }
 
-  return counts
+  // Only the comments before the first statement: later text can be a value
+  const headerLines = header.slice(0, HEADER_BYTES).split(/\r?\n/)
+  const firstStatement = headerLines.findIndex(
+    (line) => line.trim() !== '' && !/^(?:--|\/\*)/.test(line),
+  )
+  const comments =
+    firstStatement === -1 ? headerLines : headerLines.slice(0, firstStatement)
+  return (
+    !comments.includes(CONVERTED_MARKER) &&
+    comments.some((line) => MARIADB_HEADER.test(line))
+  )
+}
+
+/** What a conversion changed, for the user. */
+export function describeMysqlConversion(
+  counts: DumpNormalizationCounts,
+): string {
+  return (
+    `Converted the dump for MySQL: ${counts.collationsMapped} uca1400 collations mapped, ` +
+    `${counts.sqlModeFlagsRemoved} NO_AUTO_CREATE_USER sql_mode flags removed, ` +
+    `${counts.sandboxDirectivesDropped} MariaDB sandbox directives dropped, ` +
+    `${counts.generatedColumnsRecalculated} generated columns recalculated by MySQL`
+  )
 }

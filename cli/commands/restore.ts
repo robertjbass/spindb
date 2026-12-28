@@ -31,6 +31,7 @@ import {
   restoreCreatesDatabase,
   WHOLE_INSTANCE_RESTORE_ENGINES,
   type RemoteDumpSourceInfo,
+  type RestoreResult,
 } from '../../types'
 import { logDebug, describeThrown, SpinDBError } from '../../core/error-handler'
 import {
@@ -112,6 +113,7 @@ export const restoreCommand = new Command('restore')
       // choose one (a `mysql://` source can be MySQL or MariaDB). Surfaced in
       // --json so a conversion is visible to a script, not just to a reader.
       let remoteSource: RemoteDumpSourceInfo | undefined
+      let conversion: RestoreResult['conversion']
       // Whether --pre-sql ran, and how the restore itself turned out. Both are
       // reported in --json.
       let preSqlApplied = false
@@ -1090,6 +1092,11 @@ export const restoreCommand = new Command('restore')
             restoreSpinner.succeed(outcome.summary)
           }
 
+          conversion = result.conversion
+          if (conversion && !options.json) {
+            console.log(chalk.gray(`  ${conversion.summary}`))
+          }
+
           // Restore succeeded - commit transaction (clear rollback actions)
           tx.commit()
 
@@ -1144,6 +1151,7 @@ export const restoreCommand = new Command('restore')
               format: format.description,
               sourceType: options.fromUrl ? 'remote' : 'file',
               ...(remoteSource ? { remoteSource } : {}),
+              ...(conversion ? { rewrites: conversion.rewrites } : {}),
               ...(preSqlApplied ? { preSqlApplied: true } : {}),
               ...(previousDataPath ? { previousDataPath } : {}),
               ...(options.withPrivileges ? { privilegesRestored: true } : {}),
