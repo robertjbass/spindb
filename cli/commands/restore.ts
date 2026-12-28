@@ -862,7 +862,6 @@ export const restoreCommand = new Command('restore')
                     await putCopyBack(
                       { engine, config, database: databaseName },
                       previousDataPath,
-                      backupPath,
                     )
                   ).restored
                 : undefined
@@ -1126,7 +1125,6 @@ export const restoreCommand = new Command('restore')
             const undone = await putCopyBack(
               { engine, config, database: databaseName },
               previousDataPath,
-              backupPath,
             )
             previousDataRestored = undone.restored
             leftoverTables = undone.leftoverTables

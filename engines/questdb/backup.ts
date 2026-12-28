@@ -35,10 +35,7 @@ export type QuestServer = {
 /**
  * Execute a query against QuestDB using psql (PostgreSQL protocol)
  */
-export async function queryRows(
-  server: QuestServer,
-  query: string,
-): Promise<Row[]> {
+async function queryRows(server: QuestServer, query: string): Promise<Row[]> {
   // Text can hold any character, so the separators are random.
   const id = randomUUID()
   const marks = { field: `<f${id}>`, row: `<r${id}>`, null: `<n${id}>` }

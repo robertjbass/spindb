@@ -13,7 +13,7 @@
 - **A failed `spindb pull` could lose your local data.** If loading the remote data or the post-script failed, the original was not put back, and its backup was deleted. The original is now put back. If that is not possible, the backup is kept and the error says where it is.
 - **`spindb pull --as <database> --force` deleted the existing copy before contacting the remote server**, so an unreachable server lost it. The remote is now copied first, and the old copy is put back if a later step fails.
 - `spindb pull --as <database>` could delete a database of that name that SpinDB did not know about. It is now refused without `--force`.
-- **A failed QuestDB restore left the tables it had added** while saying that everything was put back. They are now removed. Any other table that was not there before is named, also as `leftoverTables` in `--json`.
+- **A failed QuestDB restore left the tables it had added** while saying that everything was put back. It now names them, also as `leftoverTables` in `--json`, so you can drop them.
 - **A ClickHouse dictionary restored under another database name kept reading the original database.** It now reads the restored one. A dictionary whose source is a `QUERY` still reads the database named in the query.
 - SQLite and DuckDB: if replacing a database file failed and could not be undone, the log with the most recent writes was deleted. It is now kept, and the error says where it is.
 - A CockroachDB backup with a sequence that was never used could not be restored. Take a new backup.

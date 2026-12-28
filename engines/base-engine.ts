@@ -258,13 +258,13 @@ export abstract class BaseEngine {
   }
 
   /**
-   * After a failed restore was undone, remove what it added on an engine where
-   * clearDatabase() removes nothing. Returns the names of tables that are still
-   * there but were not before.
+   * After a failed restore was undone, the tables that were not there before, on
+   * an engine where clearDatabase() removes nothing. They are only named: another
+   * program can have made them.
    */
-  async removeRestoreLeftovers(
+  async findRestoreLeftovers(
     _container: ContainerConfig,
-    _options: { database: string; copyPath: string; failedPath: string },
+    _options: { database: string; copyPath: string },
   ): Promise<string[]> {
     return []
   }

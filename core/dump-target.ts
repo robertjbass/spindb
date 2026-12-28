@@ -182,6 +182,8 @@ const OPENERS: Record<Dialect, string> = {
 
 // Far past any verb and object name, and short enough to skip row data.
 const HEAD_LENGTH = 600
+// Its tables and columns come early. A bulk update can be as large as the file.
+const UPDATE_LENGTH = 1_000_000
 
 type Hidden = { end: string; backslash: boolean; isName: boolean }
 
@@ -314,7 +316,9 @@ export async function scanDump(
     return (
       head.length < HEAD_LENGTH ||
       NAMES_A_LIST.test(head) ||
-      (dialect === 'mysql' && /^\s*UPDATE\s/i.test(head)) ||
+      (dialect === 'mysql' &&
+        head.length < UPDATE_LENGTH &&
+        /^\s*UPDATE\s/i.test(head)) ||
       (isPostgres && /^\s*COPY\s/i.test(head))
     )
   }

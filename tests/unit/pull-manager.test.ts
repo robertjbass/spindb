@@ -229,6 +229,32 @@ describe('PullManager', () => {
       assert.ok(path && existsSync(path))
     })
 
+    it('leaves a database that could not be dropped as it is', async () => {
+      for (const options of [
+        { fromUrl },
+        { fromUrl, asDatabase: 'copy', force: true },
+      ]) {
+        const calls = stubEngine(writeDump)
+        const target = options.asDatabase ?? 'app'
+        mock.method(postgresqlEngine, 'dropDatabase', async () => {
+          throw new Error('in use')
+        })
+        mock.method(
+          postgresqlEngine,
+          'createDatabase',
+          async (_config: ContainerConfig, database: string) => {
+            if (database === target) throw new Error('already exists')
+          },
+        )
+        const message = await pullError(options)
+        assert.match(message, /was left as it is/)
+        assert.ok(!calls.includes(`restore original ${target}`), message)
+        const path = /in the file (\S+)$/.exec(message)![1]
+        assert.ok(existsSync(path), message)
+        if (!path.startsWith(folder)) await rm(path)
+      }
+    })
+
     it('copy without --force: refuses an untracked database on the server', async () => {
       const calls = stubEngine(writeDump, { onServer: ['app', 'untracked'] })
       const message = await pullError({ fromUrl, asDatabase: 'untracked' })

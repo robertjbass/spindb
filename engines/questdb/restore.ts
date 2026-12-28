@@ -5,14 +5,14 @@
  * QuestDB is compatible with psql for executing SQL statements.
  */
 
-import { createReadStream, existsSync } from 'fs'
+import { createReadStream } from 'fs'
 import { open } from 'fs/promises'
 import { spawn, spawnSync } from 'child_process'
 import { configManager } from '../../core/config-manager'
 import { logDebug } from '../../core/error-handler'
 import { type BackupFormat, type RestoreResult } from '../../types'
 import { loadLocalQuestAuth } from './auth'
-import { listTables, queryRows } from './backup'
+import { listTables } from './backup'
 
 // Read only the first 8KB for format detection
 const HEADER_SIZE = 8192
@@ -173,53 +173,26 @@ export async function tablesInDump(
   return [...tables.values()].filter((name) => name !== null)
 }
 
-/**
- * After a failed restore was undone from the copy at `copyPath`: remove the
- * tables that only the failed backup created. Returns the tables that are not in
- * the copy and are still there.
- */
-export async function removeRestoreLeftovers(options: {
+/** The tables that are there now but not in the copy at `copyPath`. */
+export async function findRestoreLeftovers(options: {
   containerName: string
   port: number
   database: string
   copyPath: string
-  failedPath: string
 }): Promise<string[]> {
-  const { containerName, port, database, copyPath, failedPath } = options
-  const server = {
+  const { containerName, port, database, copyPath } = options
+  const copied = await tablesInDump(
+    createReadStream(copyPath, { encoding: 'utf8' }),
+    { all: true },
+  )
+  const before = new Set(copied.map((name) => name.toLowerCase()))
+  const tables = await listTables({
     host: '127.0.0.1',
     port,
     database,
     ...(await loadLocalQuestAuth(containerName)),
-  }
-  const createdBy = async (path: string) =>
-    new Set(
-      (
-        await tablesInDump(createReadStream(path, { encoding: 'utf8' }), {
-          all: true,
-        })
-      ).map((name) => name.toLowerCase()),
-    )
-  const before = await createdBy(copyPath)
-  // A pull can have deleted its dump already; then nothing is removed.
-  const created = existsSync(failedPath)
-    ? await createdBy(failedPath)
-    : new Set<string>()
-  const added = async () =>
-    (await listTables(server)).filter(
-      (table) => !before.has(table.toLowerCase()),
-    )
-
-  for (const table of await added()) {
-    // Another program can have made it since the copy.
-    if (!created.has(table.toLowerCase())) continue
-    try {
-      await queryRows(server, `DROP TABLE IF EXISTS "${table}"`)
-    } catch (error) {
-      logDebug(`Could not remove table "${table}": ${String(error)}`)
-    }
-  }
-  return added()
+  })
+  return tables.filter((table) => !before.has(table.toLowerCase()))
 }
 
 export type RestoreOptions = {

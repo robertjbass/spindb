@@ -393,6 +393,7 @@ export class PullManager {
       await engine.terminateConnections(config, targetDatabase)
 
       // Step 6: Drop original database
+      let isDropped = false
       let isRecreated = false
       tx.addRollback({
         description: `Restore original database "${targetDatabase}" from backup`,
@@ -402,13 +403,15 @@ export class PullManager {
             return
           }
           keepOriginalCopies = true
+          // A failed drop mostly leaves everything in place, with writes that
+          // are newer than the backup.
+          if (!isDropped) {
+            note = `"${targetDatabase}" could not be dropped and was left as it is. If anything is missing, its data from before the pull is in the database "${backupDatabase}" and in the file ${tempOriginalDump}`
+            return
+          }
           const isBack = await this.putOriginalBack(
             { engine, config, database: targetDatabase },
-            {
-              path: tempOriginalDump,
-              failedPath: tempRemoteDump,
-              isRecreated,
-            },
+            { path: tempOriginalDump, isRecreated },
           )
           keepOriginalCopies = !isBack
           note = isBack
@@ -418,6 +421,7 @@ export class PullManager {
       })
       logDebug(`Dropping original database: ${targetDatabase}`)
       await engine.dropDatabase(config, targetDatabase)
+      isDropped = true
 
       // Step 7: Create fresh original database
       logDebug(`Creating fresh database: ${targetDatabase}`)
@@ -551,11 +555,15 @@ export class PullManager {
 
       // Step 2: Save, then drop the target if it exists (--force required)
       let savedCopy: string | undefined
+      let isDropped = false
       let isCreated = false
       // Without --force, only a database proven absent is ours to drop.
       let canDropTarget = true
       if (options.force) {
-        if (!options.noBackup) {
+        if (
+          !options.noBackup &&
+          !(await this.isMissingFromListing(config, engine, targetDatabase))
+        ) {
           savedCopy = await saveCopyBeforeRestore({
             engine,
             config,
@@ -573,14 +581,14 @@ export class PullManager {
       tx.addRollback({
         description: `Undo changes to target database "${targetDatabase}"`,
         execute: async () => {
+          if (savedCopy && !isDropped && !isCreated) {
+            note = `"${targetDatabase}" could not be dropped and was left as it is. If anything is missing, its data from before the pull is in the file ${savedCopy}`
+            return
+          }
           if (savedCopy) {
             const isBack = await this.putOriginalBack(
               { engine, config, database: targetDatabase },
-              {
-                path: savedCopy,
-                failedPath: tempRemoteDump,
-                isRecreated: isCreated,
-              },
+              { path: savedCopy, isRecreated: isCreated },
             )
             if (isBack) await this.removeSavedCopy(savedCopy)
             note = isBack
@@ -606,6 +614,7 @@ export class PullManager {
         try {
           await engine.terminateConnections(config, targetDatabase)
           await engine.dropDatabase(config, targetDatabase)
+          isDropped = true
         } catch {
           // Ignore errors
         }
@@ -682,7 +691,7 @@ export class PullManager {
    */
   private async putOriginalBack(
     target: { engine: BaseEngine; config: ContainerConfig; database: string },
-    options: { path: string; failedPath: string; isRecreated: boolean },
+    options: { path: string; isRecreated: boolean },
   ): Promise<boolean> {
     if (options.isRecreated) {
       try {
@@ -696,11 +705,7 @@ export class PullManager {
         return false
       }
     }
-    const { restored } = await putCopyBack(
-      target,
-      options.path,
-      options.failedPath,
-    )
+    const { restored } = await putCopyBack(target, options.path)
     return restored
   }
 
@@ -814,6 +819,24 @@ export class PullManager {
     if (database === config.database) return true
 
     return false
+  }
+
+  /**
+   * Whether there is nothing to save under this name. Only for engines whose
+   * listing shows every database that holds data.
+   */
+  private async isMissingFromListing(
+    config: ContainerConfig,
+    engine: BaseEngine,
+    database: string,
+  ): Promise<boolean> {
+    if (!canCreateDatabase(config.engine)) return false
+    try {
+      return !(await engine.listDatabases(config)).includes(database)
+    } catch (error) {
+      logDebug(`Could not list databases: ${describeThrown(error).message}`)
+      return false
+    }
   }
 
   private alreadyExistsError(database: string): Error {
