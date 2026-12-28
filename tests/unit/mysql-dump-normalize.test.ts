@@ -294,6 +294,28 @@ describe('MariaDB dump normalization: statements left to fail', () => {
   })
 })
 
+describe('collation names in quoted text', () => {
+  const cases: Array<[string, string]> = [
+    [
+      "  `v` varchar(64) COLLATE utf8mb4_uca1400_ai_ci DEFAULT 'it''s utf8mb4_uca1400_ai_ci' COMMENT 'utf8mb3_uca1400_ai_ci',",
+      "  `v` varchar(64) COLLATE utf8mb4_0900_ai_ci DEFAULT 'it''s utf8mb4_uca1400_ai_ci' COMMENT 'utf8mb3_uca1400_ai_ci',",
+    ],
+    [
+      "SET NEW.a = \"utf8mb4_uca1400_ai_ci\", NEW.b = 'x\\' utf8mb4_uca1400_ai_ci';",
+      "SET NEW.a = \"utf8mb4_uca1400_ai_ci\", NEW.b = 'x\\' utf8mb4_uca1400_ai_ci';",
+    ],
+    [
+      "IF NEW.a = 'x' COLLATE 'utf8mb4_uca1400_ai_ci' THEN",
+      "IF NEW.a = 'x' COLLATE 'utf8mb4_0900_ai_ci' THEN",
+    ],
+  ]
+  for (const [line, expected] of cases) {
+    it(`converts only the collation: ${line.trim().slice(0, 40)}`, () => {
+      assertEqual(rewrite(line), expected, 'quoted text should not change')
+    })
+  }
+})
+
 describe('normalizeMariaDbDumpFile', () => {
   it('rewrites a whole dump as a stream and reports what it changed', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'spindb-normalize-'))
@@ -723,6 +745,11 @@ describe('needsMysqlConversion', () => {
     [
       'a MySQL dump that only mentions MariaDB',
       "-- MySQL dump 10.13  Distrib 8.4.11, for Linux (x86_64)\n--\n-- Host: MariaDB    Database: from-MariaDB\n-- Server version\t8.4.11\nINSERT INTO `t` VALUES ('\\n-- MariaDB dump 10.19');\n",
+      false,
+    ],
+    [
+      'a file with a MariaDB header inside a value',
+      "SET @note = 'hello\n-- MariaDB dump 10.19\nworld';\n",
       false,
     ],
     ['a plain SQL file', 'CREATE TABLE t (id INT);\n', false],

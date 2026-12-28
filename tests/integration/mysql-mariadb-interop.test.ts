@@ -93,6 +93,14 @@ INSERT INTO priced (id, label, price, note, raw) VALUES
   (2, 'comma, '' " ),( back\\slash', 20.55, 'line1\nline2\r\n(3,''z''),;', x'00FF80275C2C290A0D'),
   (3, NULL, NULL, '\\', x'');
 
+CREATE TABLE noted (
+  id INT PRIMARY KEY,
+  stamp VARCHAR(64),
+  fallback VARCHAR(64) DEFAULT 'utf8mb4_uca1400_ai_ci'
+);
+CREATE TRIGGER noted_stamp BEFORE INSERT ON noted
+FOR EACH ROW SET NEW.stamp = 'utf8mb4_uca1400_ai_ci';
+
 CREATE TABLE hidden (
   id INT PRIMARY KEY,
   secret INT INVISIBLE DEFAULT 7,
@@ -351,6 +359,24 @@ describe('MariaDB source -> MySQL target restore', () => {
       String(stamped.rows[0]?.stamp ?? ''),
       'trigger',
       'the restored trigger should fire on the MySQL target',
+    )
+  })
+
+  it('keeps a collation name that is only text in a trigger or default', async () => {
+    await runScriptSQL(
+      mysqlName,
+      'INSERT INTO noted (id) VALUES (9);',
+      DATABASE,
+    )
+    const result = await executeQuery(
+      mysqlName,
+      'SELECT stamp, fallback FROM noted WHERE id = 9',
+      DATABASE,
+    )
+    assertEqual(
+      `${result.rows[0]?.stamp}|${result.rows[0]?.fallback}`,
+      'utf8mb4_uca1400_ai_ci|utf8mb4_uca1400_ai_ci',
+      'the text should be what the source schema says',
     )
   })
 

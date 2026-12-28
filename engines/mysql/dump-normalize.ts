@@ -155,6 +155,29 @@ function normalizeUca1400Suffix(suffix: string): string {
   return suffix.toLowerCase().replace(/^nopad_/, '')
 }
 
+const QUOTED = /'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|`[^`]*`/g
+const COLLATION_CONTEXT = /\bcollat(?:e|ion\w*)\s*=?\s*$/i
+
+/**
+ * Apply `rewrite` to the parts of a schema line that are not quoted. A default,
+ * a comment or a trigger may hold a collation name as text, and that text must
+ * arrive unchanged. `COLLATE 'name'` is still a collation.
+ */
+export function replaceOutsideQuotes(
+  line: string,
+  rewrite: (code: string) => string,
+): string {
+  let result = ''
+  let copied = 0
+  for (const match of line.matchAll(QUOTED)) {
+    const before = line.slice(copied, match.index)
+    const isCollation = COLLATION_CONTEXT.test(before)
+    result += rewrite(before) + (isCollation ? rewrite(match[0]) : match[0])
+    copied = match.index + match[0].length
+  }
+  return result + rewrite(line.slice(copied))
+}
+
 /**
  * Rewrite one line of a MariaDB dump so a MySQL server accepts it.
  *
@@ -184,15 +207,17 @@ export function normalizeMariaDbDumpForMysql(line: string): NormalizedDumpLine {
     return { line, counts }
   }
 
-  let result = line.replace(UTF8MB4_UCA1400, (_match, suffix: string) => {
-    counts.collationsMapped++
-    return mapUca1400Collation(suffix)
-  })
-
-  result = result.replace(UTF8MB3_UCA1400, (_match, suffix: string) => {
-    counts.collationsMapped++
-    return mapUca1400Utf8mb3Collation(suffix)
-  })
+  let result = replaceOutsideQuotes(line, (code) =>
+    code
+      .replace(UTF8MB4_UCA1400, (_match, suffix: string) => {
+        counts.collationsMapped++
+        return mapUca1400Collation(suffix)
+      })
+      .replace(UTF8MB3_UCA1400, (_match, suffix: string) => {
+        counts.collationsMapped++
+        return mapUca1400Utf8mb3Collation(suffix)
+      }),
+  )
 
   if (
     result.includes(NO_AUTO_CREATE_USER) &&
@@ -412,10 +437,13 @@ export async function needsMysqlConversion(options: {
     file.destroy()
   }
 
-  const comments = header
-    .slice(0, HEADER_BYTES)
-    .split(/\r?\n/)
-    .filter((line) => line.startsWith('--'))
+  // Only the comments before the first statement: later text can be a value
+  const headerLines = header.slice(0, HEADER_BYTES).split(/\r?\n/)
+  const firstStatement = headerLines.findIndex(
+    (line) => line.trim() !== '' && !/^(?:--|\/\*)/.test(line),
+  )
+  const comments =
+    firstStatement === -1 ? headerLines : headerLines.slice(0, firstStatement)
   return (
     !comments.includes(CONVERTED_MARKER) &&
     comments.some((line) => MARIADB_HEADER.test(line))
