@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.84.9] - 2026-12-28
+
+### Fixed
+
+- **One large libSQL sort or index build could use all the memory of the machine.** The libSQL server sorts in memory only and never spills to disk. A container with `--memory-budget-mb` now fails such a query with "out of memory" and keeps serving everything else. Containers without a budget are unchanged. The limit applies at the next start.
+
 ## [0.84.8] - 2026-12-28
 
 ### Changed

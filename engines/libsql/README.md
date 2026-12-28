@@ -90,7 +90,7 @@ http://127.0.0.1:{port}
 ### Start Command
 
 ```bash
-sqld --http-listen-addr {bind}:{port} --db-path {dataDir}/data.db --checkpoint-interval-s 60 --max-response-size 50MB --max-total-response-size 100MB [--auth-jwt-key-file {containerDir}/jwt-key.pem]
+sqld --http-listen-addr {bind}:{port} --db-path {dataDir}/data.db --checkpoint-interval-s 60 --max-response-size 50MB --max-total-response-size 100MB [--hard-heap-limit-mb {limit}] [--auth-jwt-key-file {containerDir}/jwt-key.pem]
 ```
 
 Arguments are built in `sqld-args.ts`. See "Checkpoint interval" and "Response size limits" below for why those flags are always passed.
@@ -283,6 +283,12 @@ What to expect with it:
 sqld refuses a response larger than `--max-response-size` (default 10 MB) and fails every in-flight response once their combined size passes `--max-total-response-size` (default about 32 MB), with `Response is too large`. spindb passes 50 MB and 100 MB. 50 MB matches the per-query result ceiling Cloudflare D1 enforces from 2026-11-04. The size counted is the serialized result (sqld reads "MB" as 1,000,000 bytes).
 
 sqld holds a response in memory while it sends it. Measured on 0.24.32 (macOS, Apple Silicon): one 50 MB response peaks at about 190 MB RSS from a 26 MB baseline, four concurrent ones at about 580 MB, eight at about 1.2 GB (with the total limit raised to allow them). The 100 MB total keeps one sqld near 330 MB at worst, inside the smallest Layerbase Cloud memory budget (512 MB). Results larger than 50 MB should be paged with `LIMIT` and a keyset `WHERE id > ?`.
+
+### 9. Large Sorts Stay in Memory
+
+The published sqld binaries are compiled with `SQLITE_TEMP_STORE=2` and sqld refuses `PRAGMA temp_store = ...`, so a sort, `CREATE INDEX`, `GROUP BY` or `DISTINCT` never spills to disk. By default nothing bounds it.
+
+With `--memory-budget-mb <n>` spindb starts sqld with `--hard-heap-limit-mb` (the budget minus 330 MB for responses, or minus a quarter when that is less) and `MALLOC_ARENA_MAX=1`. A statement that needs more fails with `out of memory`; the server and other connections keep working. A query that runs at the moment the limit is reached can fail too, so retry it. Inside a transaction, a read that runs out of memory rolls back the whole transaction: stop there and start it again, because statements sent after the error are saved one by one. Building an index needs its keys plus roughly 30-60 bytes per row in memory: 3 million 32-character keys fit under 192 MB, 3 million 272-byte keys need more than 384 MB and fit under 900 MB. If an index does not fit, raise the budget.
 
 ## License
 
