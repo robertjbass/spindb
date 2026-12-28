@@ -31,11 +31,16 @@
  */
 import { describe, it, before, after, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
+import { spawn, type ChildProcess } from 'child_process'
+import { once } from 'events'
 import { createServer, type Server } from 'net'
-import { mkdir, rm, writeFile } from 'fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'fs/promises'
 import { join } from 'path'
 import { tmpdir } from 'os'
+import { paths } from '../../config/paths'
+import { platformService } from '../../core/platform-service'
 import { TigerBeetleEngine } from '../../engines/tigerbeetle/index'
+import { Engine, type ContainerConfig } from '../../types'
 
 const engine = new TigerBeetleEngine()
 
@@ -207,5 +212,68 @@ describe('TigerBeetle waitForReady (BUG-7 regression)', () => {
       true,
       'should accept the listener that binds after the first probe',
     )
+  })
+})
+
+describe('TigerBeetle stop', () => {
+  const children: ChildProcess[] = []
+  let dir: string
+
+  before(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'spindb tb stop '))
+  })
+
+  after(async () => {
+    for (const child of children) child.kill('SIGKILL')
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  async function run(...args: string[]): Promise<ChildProcess> {
+    const child = spawn(
+      process.execPath,
+      ['-e', 'setInterval(()=>{},1000)', '--', ...args],
+      { stdio: 'ignore' },
+    )
+    children.push(child)
+    await once(child, 'spawn')
+    return child
+  }
+
+  const running = (child: ChildProcess) =>
+    platformService.isProcessRunning(child.pid!)
+
+  it('ends only the server of this container', async (context) => {
+    context.mock.method(paths, 'getContainerPath', () => dir)
+    context.mock.method(paths, 'getContainerDataPath', () => join(dir, 'data'))
+    let listeners: number[] = []
+    context.mock.method(
+      platformService,
+      'findProcessByPort',
+      async () => listeners,
+    )
+    const container = {
+      name: 'mine',
+      engine: Engine.TigerBeetle,
+      port: 3000,
+    } as ContainerConfig
+    const pidFile = join(dir, 'tigerbeetle.pid')
+    const start = ['start', '--addresses=127.0.0.1:3000', '--development']
+
+    const program = await run()
+    const otherServer = await run(...start, join(dir, 'x', '0_0.tigerbeetle'))
+    const server = await run(...start, join(dir, 'data', '0_0.tigerbeetle'))
+
+    // A PID that now belongs to another program, and a port others listen on.
+    await writeFile(pidFile, String(program.pid))
+    listeners = [program.pid!, otherServer.pid!]
+    await engine.stop(container)
+    assert.ok(running(program), 'another program keeps running')
+    assert.ok(running(otherServer), 'another TigerBeetle keeps running')
+
+    // No PID file any more, but the server is on the port.
+    listeners = [program.pid!, server.pid!]
+    await engine.stop(container)
+    assert.ok(!running(server), 'its own server is stopped')
+    assert.ok(running(program), 'another program keeps running')
   })
 })
