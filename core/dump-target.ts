@@ -84,8 +84,8 @@ const NOT_AN_ALIAS =
  * qualified column tells which table changes, so a bare one names nothing.
  */
 function databasesUpdated(statement: string): string[] {
-  const tokens = statement.match(UPDATE_TOKEN) ?? []
-  if (!/^UPDATE$/i.test(tokens[0] ?? '')) return []
+  if (!/^UPDATE\s/i.test(statement)) return []
+  const tokens = statement.slice(0, UPDATE_LENGTH).match(UPDATE_TOKEN) ?? []
   const isName = (token: string | undefined) =>
     token !== undefined && /^[`"\w$\u0080-\uffff]/.test(token)
   const unquote = (token: string) => token.replace(/^([`"])(.*)\1$/s, '$2')

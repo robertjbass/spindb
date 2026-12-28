@@ -39,7 +39,6 @@
  */
 
 import { createReadStream, createWriteStream } from 'fs'
-import { createInterface } from 'readline'
 import { Readable } from 'stream'
 import { pipeline } from 'stream/promises'
 import { createGunzip } from 'zlib'
@@ -444,6 +443,21 @@ export async function normalizeMariaDbDumpFile(options: {
   return counts
 }
 
+/**
+ * The lines of a dump, read only as fast as they are used. readline queues about
+ * a thousand lines, and a line of a dump can be megabytes.
+ */
+async function* splitLines(input: Readable): AsyncGenerator<string> {
+  let rest = ''
+  for await (const chunk of input.setEncoding('latin1')) {
+    const parts = (chunk as string).split('\n')
+    parts[0] = rest + parts[0]
+    rest = parts.pop() ?? ''
+    for (const line of parts) yield line.replace(/\r$/, '')
+  }
+  if (rest) yield rest.replace(/\r$/, '')
+}
+
 /** The conversion itself. `counts` is final once the output has ended. */
 async function* convertDumpLines(options: {
   input: Readable
@@ -456,22 +470,12 @@ async function* convertDumpLines(options: {
   const generatedColumns = options.forMysql
     ? createGeneratedColumnRewriter()
     : null
-  const lines = createInterface({
-    input: input.setEncoding('latin1'),
-    crlfDelay: Infinity,
-  })
-
-  // readline does not pass on a read error, and would end as if the dump were
-  // complete.
-  let readError: Error | null = null
-  input.once('error', (error: Error) => {
-    readError = error
-    lines.close()
-  })
+  // The loop below throws a read error, but one can come before it starts.
+  input.on('error', () => {})
 
   try {
     if (options.forMysql) yield Buffer.from(`${CONVERTED_MARKER}\n`)
-    for await (const dumpLine of lines) {
+    for await (const dumpLine of splitLines(input)) {
       let line = dumpLine
       if (generatedColumns) {
         const rewritten = generatedColumns.next(dumpLine)
@@ -488,9 +492,7 @@ async function* convertDumpLines(options: {
         yield Buffer.from(`${normalized.line}\n`, 'latin1')
       }
     }
-    if (readError) throw readError
   } finally {
-    lines.close()
     input.destroy()
   }
 }

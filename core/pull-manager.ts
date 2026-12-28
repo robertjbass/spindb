@@ -600,6 +600,10 @@ export class PullManager {
             note = `"${targetDatabase}" was not removed, because SpinDB could not tell whether it existed before this pull. It may hold part of the remote data.`
             return
           }
+          if (options.force && !isDropped && !isCreated) {
+            note = `"${targetDatabase}" could not be dropped and was left as it is.`
+            return
+          }
           if (options.force && options.noBackup) {
             note = `"${targetDatabase}" was being replaced with --no-backup, so SpinDB has no copy of any old data in it.`
           }
