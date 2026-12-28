@@ -99,7 +99,8 @@ CREATE TABLE noted (
   fallback VARCHAR(64) DEFAULT 'utf8mb4_uca1400_ai_ci'
 );
 CREATE TRIGGER noted_stamp BEFORE INSERT ON noted
-FOR EACH ROW SET NEW.stamp = 'utf8mb4_uca1400_ai_ci';
+FOR EACH ROW SET NEW.stamp = 'it''s
+utf8mb4_uca1400_ai_ci';
 
 CREATE TABLE hidden (
   id INT PRIMARY KEY,
@@ -375,7 +376,8 @@ describe('MariaDB source -> MySQL target restore', () => {
     )
     assertEqual(
       `${result.rows[0]?.stamp}|${result.rows[0]?.fallback}`,
-      'utf8mb4_uca1400_ai_ci|utf8mb4_uca1400_ai_ci',
+      // The mysql client prints a line break as `\n`.
+      "it's\\nutf8mb4_uca1400_ai_ci|utf8mb4_uca1400_ai_ci",
       'the text should be what the source schema says',
     )
   })

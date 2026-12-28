@@ -121,6 +121,7 @@ export const restoreCommand = new Command('restore')
       // Where the replaced data is kept, and what a failed restore did with it.
       let previousDataPath: string | undefined
       let previousDataRestored: boolean | undefined
+      let leftoverTables: string[] = []
 
       try {
         let containerName = name
@@ -857,10 +858,12 @@ export const restoreCommand = new Command('restore')
               const message = `Failed to drop database "${databaseName}": ${thrown.message}`
               // Some engines remove data in steps, so part may be gone already.
               const restored = previousDataPath
-                ? await putCopyBack(
-                    { engine, config, database: databaseName },
-                    previousDataPath,
-                  )
+                ? (
+                    await putCopyBack(
+                      { engine, config, database: databaseName },
+                      previousDataPath,
+                    )
+                  ).restored
                 : undefined
               if (options.json) {
                 console.log(
@@ -1119,10 +1122,12 @@ export const restoreCommand = new Command('restore')
             await tx.rollback()
           }
           if (previousDataPath && !replacesInstance) {
-            previousDataRestored = await putCopyBack(
+            const undone = await putCopyBack(
               { engine, config, database: databaseName },
               previousDataPath,
             )
+            previousDataRestored = undone.restored
+            leftoverTables = undone.leftoverTables
             if (previousDataRestored && !isFileBasedEngine(engineName)) {
               await containerManager.addDatabase(containerName, databaseName)
             }
@@ -1242,6 +1247,7 @@ export const restoreCommand = new Command('restore')
               ...(previousDataRestored === undefined
                 ? {}
                 : { previousDataRestored }),
+              ...(leftoverTables.length > 0 ? { leftoverTables } : {}),
               ...(error instanceof SpinDBError && error.suggestion
                 ? { suggestion: error.suggestion }
                 : {}),
@@ -1260,6 +1266,13 @@ export const restoreCommand = new Command('restore')
                   : chalk.yellow(
                       '  Your previous data could not be put back completely.',
                     ),
+              )
+            }
+            if (leftoverTables.length > 0) {
+              console.error(
+                chalk.yellow(
+                  `  These tables were not there before the restore: ${leftoverTables.join(', ')}`,
+                ),
               )
             }
             console.error(

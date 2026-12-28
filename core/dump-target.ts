@@ -7,6 +7,7 @@
  */
 
 import { assertBackupIncludesAttachments } from '../engines/couchdb/restore'
+import { BACKUP_HEADER } from '../engines/clickhouse/backup'
 import { createReadStream } from 'fs'
 import { StringDecoder } from 'string_decoder'
 import { createGunzip } from 'zlib'
@@ -73,6 +74,102 @@ const STATEMENT_PATTERNS: Record<Dialect, RegExp[]> = {
   clickhouse: [POSTGRES_DATABASE_DDL, USE, TWO_PART],
 }
 
+const UPDATE_TOKEN = /`[^`]*`|"(?:[^"\\]|\\.)*"|[\w$\u0080-\uffff]+|[^\s]/g
+// What can follow a table in a list of tables without being its alias.
+const NOT_AN_ALIAS =
+  /^(?:INNER|CROSS|LEFT|RIGHT|NATURAL|JOIN|STRAIGHT_JOIN|ON|USING|SET|USE|IGNORE|FORCE|PARTITION|FOR)$/i
+
+/**
+ * The databases a MySQL `UPDATE a JOIN other.b ... SET b.x = 1` changes. Only a
+ * qualified column tells which table changes, so a bare one names nothing.
+ */
+function databasesUpdated(statement: string): string[] {
+  const tokens = statement.match(UPDATE_TOKEN) ?? []
+  if (!/^UPDATE$/i.test(tokens[0] ?? '')) return []
+  const isName = (token: string | undefined) =>
+    token !== undefined && /^[`"\w$\u0080-\uffff]/.test(token)
+  const unquote = (token: string) => token.replace(/^([`"])(.*)\1$/s, '$2')
+
+  /** The parts of the dotted name at `from`. */
+  function nameAt(from: number): string[] {
+    const parts: string[] = []
+    for (let i = from; isName(tokens[i]); i += 2) {
+      parts.push(unquote(tokens[i]))
+      if (tokens[i + 1] !== '.') break
+    }
+    return parts
+  }
+
+  // Table or alias to database. Undefined for this database, and for a name
+  // used twice, which cannot be told apart.
+  const databaseOf = new Map<string, string | undefined>()
+  // For each open parenthesis, whether it holds a list of tables.
+  const holdsTables = [true]
+  let expectsTable = true
+  let at = 1
+  while (/^(?:LOW_PRIORITY|IGNORE)$/i.test(tokens[at] ?? '')) at++
+  for (; at < tokens.length; at++) {
+    const token = tokens[at]
+    if (token === '(') {
+      holdsTables.push(expectsTable && !/^SELECT$/i.test(tokens[at + 1] ?? ''))
+      expectsTable = holdsTables[holdsTables.length - 1]
+    } else if (token === ')') {
+      holdsTables.pop()
+      expectsTable = false
+    } else if (token === ',') {
+      expectsTable = holdsTables[holdsTables.length - 1] ?? false
+    } else if (holdsTables.length === 1 && /^SET$/i.test(token)) {
+      break
+    } else if (/^(?:STRAIGHT_)?JOIN$/i.test(token)) {
+      expectsTable = holdsTables[holdsTables.length - 1] ?? false
+    } else if (expectsTable && isName(token)) {
+      expectsTable = false
+      const parts = nameAt(at)
+      at += parts.length * 2 - 2
+      let alias = parts[parts.length - 1]
+      const next = /^AS$/i.test(tokens[at + 1] ?? '') ? at + 2 : at + 1
+      if (isName(tokens[next]) && !NOT_AN_ALIAS.test(tokens[next])) {
+        alias = unquote(tokens[next])
+        at = next
+      }
+      const isRepeated = databaseOf.has(alias)
+      databaseOf.set(
+        alias,
+        isRepeated || parts.length < 2 ? undefined : parts[0],
+      )
+    }
+  }
+
+  const changed: string[] = []
+  let depth = 0
+  let expectsColumn = true
+  for (at++; at < tokens.length; at++) {
+    const token = tokens[at]
+    if (expectsColumn) {
+      expectsColumn = false
+      const parts = nameAt(at)
+      const database =
+        parts.length === 3
+          ? parts[0]
+          : parts.length === 2
+            ? databaseOf.get(parts[0])
+            : undefined
+      if (database) changed.push(database)
+      at += Math.max(parts.length * 2 - 2, 0)
+    } else if (token === '(') depth++
+    else if (token === ')') depth--
+    else if (depth === 0 && token === ',') expectsColumn = true
+    else if (depth === 0 && /^(?:WHERE|ORDER|LIMIT)$/i.test(token)) break
+  }
+  return changed
+}
+
+// What pg_dump, mysqldump and mariadb-dump write first and last. The setting
+// mysqldump puts back at the end counts too: people remove the dated last line.
+const DUMP_START = /^-- (?:PostgreSQL database dump$|(?:MySQL|MariaDB) dump \d)/
+const DUMP_END =
+  /^(?:-- PostgreSQL database dump complete|-- Dump completed|\/\*!40111 SET SQL_NOTES=@OLD_SQL_NOTES \*\/)/
+
 // What can hide text from the server: strings, quoted names, function bodies
 // and comments. MySQL runs the inside of `/*! */` (MariaDB also `/*M! */`), so
 // those are not listed.
@@ -85,6 +182,8 @@ const OPENERS: Record<Dialect, string> = {
 
 // Far past any verb and object name, and short enough to skip row data.
 const HEAD_LENGTH = 600
+// Its tables and columns come early. A bulk update can be as large as the file.
+const UPDATE_LENGTH = 1_000_000
 
 type Hidden = { end: string; backslash: boolean; isName: boolean }
 
@@ -126,7 +225,7 @@ function firstGroup(
 export type DumpScan = {
   /** Another database this dump writes to, or null. */
   otherDatabase: string | null
-  /** False when the file ends inside a string, a comment or a table's rows. */
+  /** False when the file was certainly cut off. */
   isComplete: boolean
 }
 
@@ -146,6 +245,45 @@ export async function scanDump(
   let inCopyRows = false
   // The start of the current statement, without strings and comments.
   let head = ''
+  // Its last words, to see at the end of the file what is still missing.
+  let tail = ''
+  let openParentheses = 0
+  let inVersionComment = false
+  let inDump = false
+  let isSpindbBackup = false
+  let isFirst = true
+
+  function readCode(code: string): void {
+    if (code.trim() !== '') tail = code
+    for (let i = 0; i < code.length; i++) {
+      const char = code.charCodeAt(i)
+      if (char === 40) openParentheses++
+      else if (char === 41 && openParentheses > 0) openParentheses--
+    }
+    if (dialect === 'mysql' && code.includes('*')) {
+      for (const [mark] of code.matchAll(/\/\*M?!|\*\//g)) {
+        inVersionComment = mark !== '*/'
+      }
+    }
+  }
+
+  function startStatement(): void {
+    head = ''
+    tail = ''
+    openParentheses = 0
+  }
+
+  /** Whether the last statement, which has no delimiter, is only half there. */
+  function endsHalfway(): boolean {
+    // ClickHouse accepts a comma at the end, and rows in any format.
+    if (dialect === 'clickhouse') return isSpindbBackup && head.trim() !== ''
+    return (
+      openParentheses > 0 ||
+      /,\s*$/.test(tail) ||
+      (/^\s*(?:INSERT|REPLACE|UPSERT)\s/i.test(head) &&
+        /\bVALUES\s*$/i.test(tail))
+    )
+  }
 
   function otherIn(statement: string): string | null {
     const text = statement
@@ -155,6 +293,12 @@ export async function scanDump(
     for (const pattern of patterns) {
       const name = firstGroup(pattern.exec(text))
       if (name && name !== options.database) return name
+    }
+    if (dialect === 'mysql') {
+      const name = databasesUpdated(text).find(
+        (updated) => updated !== options.database,
+      )
+      if (name) return name
     }
     if (dialect !== 'postgresql' && NAMES_A_LIST.test(text)) {
       const every =
@@ -172,6 +316,9 @@ export async function scanDump(
     return (
       head.length < HEAD_LENGTH ||
       NAMES_A_LIST.test(head) ||
+      (dialect === 'mysql' &&
+        head.length < UPDATE_LENGTH &&
+        /^\s*UPDATE\s/i.test(head)) ||
       (isPostgres && /^\s*COPY\s/i.test(head))
     )
   }
@@ -181,6 +328,14 @@ export async function scanDump(
       inCopyRows = line !== '\\.'
       continue
     }
+    if (isFirst) {
+      isFirst = false
+      isSpindbBackup = line === BACKUP_HEADER
+    }
+    if (!hidden) {
+      if (DUMP_START.test(line)) inDump = true
+      else if (DUMP_END.test(line)) inDump = false
+    }
     if (!hidden && dialect === 'mysql') {
       // mariadb-dump's first line. It is not SQL and has no delimiter.
       if (/^\/\*M!999999\\-.*\*\/\s*;?\s*$/.test(line)) continue
@@ -188,7 +343,7 @@ export async function scanDump(
       if (changed) {
         delimiter = changed[1]
         tokens = tokenPattern(dialect, delimiter)
-        head = ''
+        startStatement()
         continue
       }
     }
@@ -206,9 +361,9 @@ export async function scanDump(
       }
       tokens.lastIndex = at
       const token = tokens.exec(line)
-      if (wantsMore()) {
-        head += line.slice(at, token ? token.index : undefined)
-      }
+      const code = line.slice(at, token ? token.index : undefined)
+      readCode(code)
+      if (wantsMore()) head += code
       if (!token || token[0] === '--' || token[0] === '#') break
       at = tokens.lastIndex
       // Outside a string, a backslash starts a psql command.
@@ -227,7 +382,7 @@ export async function scanDump(
         if (PSQL_RESET.test(command)) {
           const other = otherIn(head)
           if (other) return { otherDatabase: other, isComplete: true }
-          head = ''
+          startStatement()
         }
       }
       if (token[0] === delimiter || (command && PSQL_SEND.test(command))) {
@@ -236,7 +391,7 @@ export async function scanDump(
         if (isPostgres && /^\s*COPY\s[^]*\sFROM\s+stdin/i.test(head)) {
           inCopyRows = true
         }
-        head = ''
+        startStatement()
         if (inCopyRows) break
         if (!command) continue
       }
@@ -247,6 +402,7 @@ export async function scanDump(
         continue
       }
       hidden = hiddenAfter(token[0], isPostgres)
+      if (token[0] !== '/*') tail = ''
       // CockroachDB's `SET database = 'name'` puts the name in a string.
       if (
         dialect === 'cockroachdb' &&
@@ -262,7 +418,8 @@ export async function scanDump(
 
   return {
     otherDatabase: otherIn(head),
-    isComplete: !hidden && !inCopyRows,
+    isComplete:
+      !hidden && !inCopyRows && !inVersionComment && !inDump && !endsHalfway(),
   }
 }
 
@@ -356,7 +513,7 @@ export async function assertDumpFitsDatabase(
   if (!scan.isComplete) {
     throw new SpinDBError(
       ErrorCodes.DUMP_INCOMPLETE,
-      'This file ends in the middle of a statement, so it is not a complete dump. Nothing was changed.',
+      'This file ends before the dump is finished, so it is not a complete dump. Nothing was changed.',
       'error',
       'Create the dump again, or copy the whole file.',
       { database },

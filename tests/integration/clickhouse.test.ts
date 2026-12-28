@@ -611,6 +611,49 @@ describe(
       }
     })
 
+    it('restores a dictionary under another database name', async () => {
+      const engine = getEngine(ENGINE)
+      const config = (await containerManager.getConfig(containerName))!
+      const copy = `${DATABASE}_copy`
+      const { tmpdir } = await import('os')
+      const { rm } = await import('fs/promises')
+      const backupPath = join(tmpdir(), `clickhouse-dict-${Date.now()}.sql`)
+      try {
+        for (const sql of [
+          'CREATE TABLE products (id UInt64, price Int32) ENGINE = MergeTree ORDER BY id',
+          'INSERT INTO products VALUES (1, 10)',
+          `CREATE DICTIONARY prices (id UInt64, price Int32) PRIMARY KEY id SOURCE(CLICKHOUSE(DB '${DATABASE}' TABLE 'products')) LAYOUT(FLAT()) LIFETIME(0)`,
+        ]) {
+          await engine.runScript(config, { sql, database: DATABASE })
+        }
+        await engine.backup(config, backupPath, {
+          database: DATABASE,
+          format: 'sql',
+        })
+        await engine.createDatabase(config, copy)
+        await engine.restore(config, backupPath, { database: copy })
+        await engine.runScript(config, {
+          sql: 'ALTER TABLE products UPDATE price = 20 WHERE id = 1 SETTINGS mutations_sync = 1',
+          database: copy,
+        })
+        const { rows } = await engine.executeQuery(
+          config,
+          "SELECT dictGet('prices', 'price', toUInt64(1)) AS price",
+          { database: copy },
+        )
+        assertEqual(Number(rows[0].price), 20, 'It should read the copy')
+      } finally {
+        await rm(backupPath, { force: true })
+        for (const sql of [
+          `DROP DATABASE IF EXISTS ${copy}`,
+          'DROP DICTIONARY IF EXISTS prices',
+          'DROP TABLE IF EXISTS products',
+        ]) {
+          await engine.runScript(config, { sql, database: DATABASE })
+        }
+      }
+    })
+
     it('should verify restored data matches source', async () => {
       console.log(`\n Verifying restored data...`)
 
