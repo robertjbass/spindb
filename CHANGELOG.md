@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.84.10] - 2026-12-29
+
 ### Fixed
 
 - **"Replace existing database" in the menu's restore did not replace anything.** It loaded the backup on top of the old data, so rows of a table without a primary key were stored twice and newer tables stayed. It now asks first, saves a copy, clears the database and restores, as `spindb restore` does. If the restore fails, the old data is put back. A dump that is cut off or writes to another database is refused before anything changes.
