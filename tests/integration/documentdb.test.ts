@@ -4,6 +4,7 @@ import { spawn } from 'child_process'
 import {
   mkdtemp,
   mkdir,
+  readdir,
   symlink,
   readFile,
   writeFile,
@@ -29,6 +30,20 @@ async function availablePort(): Promise<number> {
   assert.ok(address && typeof address !== 'string')
   await new Promise<void>((resolve) => server.close(() => resolve()))
   return address.port
+}
+
+async function printServerLogs(containersPath: string): Promise<void> {
+  const names = await readdir(containersPath).catch(() => [])
+  for (const name of names) {
+    for (const file of ['documentdb.log', 'postgres.log']) {
+      const log = await readFile(
+        join(containersPath, name, file),
+        'utf8',
+      ).catch((error: Error) => error.message)
+      const tail = log.trimEnd().split('\n').slice(-25).join('\n')
+      console.log(`--- ${name}/${file} (last 25 lines)\n${tail}`)
+    }
+  }
 }
 
 test(
@@ -405,6 +420,8 @@ test(
       await assertRow('source')
       complete = true
     } finally {
+      // The fixture is gone with the CI runner, so print why a server failed.
+      if (!complete) await printServerLogs(join(home, 'containers/documentdb'))
       if (held) await rename(binaryPath + '.held', binaryPath)
       for (const name of ['renamed', 'branch', 'source']) {
         await invoke(['stop', name, '--json']).catch(() => {})
