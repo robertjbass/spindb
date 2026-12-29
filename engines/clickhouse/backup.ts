@@ -193,7 +193,8 @@ async function getCreateTableStatement(
 
 // Engines that keep their rows in this database. The others read them from
 // somewhere else, so writing them on a restore would store them twice.
-const STORES_ROWS = /MergeTree$|Log$|^(?:Memory|Join|EmbeddedRocksDB|File)$/
+const STORES_ROWS =
+  /MergeTree$|Log$|^(?:Memory|Join|EmbeddedRocksDB|KeeperMap|File)$/
 
 /**
  * ClickHouse writes the database's own name into views and dictionaries. Leave

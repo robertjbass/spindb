@@ -8,7 +8,11 @@ import {
   recoverInterruptedSwap,
   swapInstanceData,
 } from '../../core/instance-swap'
-import { finishCopy, replaceDatabase } from '../../core/restore-safety'
+import {
+  finishCopy,
+  replaceDatabase,
+  replaceKeys,
+} from '../../core/restore-safety'
 import { paths } from '../../config/paths'
 import type { BaseEngine } from '../../engines/base-engine'
 import { Engine, type ContainerConfig } from '../../types'
@@ -192,5 +196,33 @@ describe('swapInstanceData', () => {
     assert.ok(aside)
     assert.equal(await read(aside), 'work/staged')
     assert.equal(existsSync(loading), false)
+  })
+})
+
+describe('replaceKeys', () => {
+  afterEach(() => mock.restoreAll())
+
+  it('keeps a copy of the old keys when the backup fails after the flush', async () => {
+    mock.method(paths, 'getContainerPath', () => folder)
+    let keys = 'old'
+    const engine = {
+      listDatabases: async () => ['0'],
+      backup: async (_config: unknown, path: string) => writeFile(path, keys),
+      restore: async (_config: unknown, _path: string, options: object) => {
+        if ('flush' in options) keys = ''
+        throw new Error('cut off')
+      },
+    } as unknown as BaseEngine
+    const config = { name: 'c', engine: Engine.Redis } as ContainerConfig
+    const error = await replaceKeys(
+      { engine, config, database: '0' },
+      'new.redis',
+    ).then(
+      () => assert.fail('should have failed'),
+      (reason: Error) => reason,
+    )
+    assert.equal(keys, '')
+    const copyPath = /A copy of them is at: (.+)/.exec(error.message)?.[1]
+    assert.equal(await readFile(copyPath!, 'utf-8'), 'old')
   })
 })

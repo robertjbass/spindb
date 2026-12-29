@@ -59,7 +59,7 @@ import {
 } from '../../../core/temp-dump-cleanup'
 import { validateConnectionString } from './validators'
 import { assertDumpFitsDatabase } from '../../../core/dump-target'
-import { replaceDatabase } from '../../../core/restore-safety'
+import { replaceDatabase, replaceKeys } from '../../../core/restore-safety'
 
 // Strip surrounding quotes from paths (handles drag-and-drop paths)
 function stripQuotes(path: string): string {
@@ -735,14 +735,18 @@ export async function handleRestoreForContainer(
             },
             backupPath,
           )
-        : {
-            result: await engine.restore(config, backupPath, {
-              database: databaseName,
-              createDatabase: false,
-              flush: flushBeforeRestore,
-            }),
-            previousDataPath: undefined,
-          }
+        : flushBeforeRestore
+          ? await replaceKeys(
+              { engine, config, database: databaseName },
+              backupPath,
+            )
+          : {
+              result: await engine.restore(config, backupPath, {
+                database: databaseName,
+                createDatabase: false,
+              }),
+              previousDataPath: undefined,
+            }
     if (previousDataPath) {
       console.log()
       console.log(chalk.gray(`  Previous data kept at: ${previousDataPath}`))

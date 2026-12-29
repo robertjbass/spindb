@@ -92,7 +92,8 @@ export async function ensurePostgresLogDefaults(
   const { mode } = await stat(confPath)
   // In one step: on a full disk, writing in place would leave it empty.
   await replaceFile(confPath, async (temporaryPath) => {
-    await writeFile(temporaryPath, updated, 'utf8')
+    // Never readable by others, not even until the chmod.
+    await writeFile(temporaryPath, updated, { encoding: 'utf8', mode: 0o600 })
     await chmod(temporaryPath, mode & 0o777)
   })
 }

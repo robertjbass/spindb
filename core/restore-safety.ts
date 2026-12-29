@@ -220,3 +220,40 @@ export async function replaceDatabase(
     )
   }
 }
+
+/**
+ * Redis and Valkey: save a copy, then clear the database and load a text
+ * backup. The keys are gone before the backup is known to load, and the copy is
+ * a snapshot that only a stopped server can take, so a failure says where it is.
+ */
+export async function replaceKeys(
+  target: Target,
+  backupPath: string,
+): Promise<{ result: RestoreResult; previousDataPath?: string }> {
+  const { engine, config, database } = target
+  const copyPath = await saveCopyBeforeRestore(target)
+  try {
+    const result = await engine.restore(config, backupPath, {
+      database,
+      createDatabase: false,
+      flush: true,
+    })
+    const outcome = classifyRestoreOutcome(result)
+    if (outcome.failed) throw new Error(restoreFailureMessage(result))
+    return {
+      result,
+      previousDataPath:
+        copyPath && !outcome.hadObjectErrors
+          ? await finishCopy(copyPath)
+          : copyPath,
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    throw new Error(
+      copyPath
+        ? `${message}\nYour previous keys may be gone. A copy of them is at: ${copyPath}\nTo put it back, stop "${config.name}" and restore that file.`
+        : message,
+      { cause: error },
+    )
+  }
+}
