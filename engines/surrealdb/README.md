@@ -12,7 +12,7 @@ SurrealDB is a multi-model database supporting document, graph, and relational p
 | darwin | arm64 | Supported | Uses hostdb binaries (Apple Silicon) |
 | linux | x64 | Supported | Uses hostdb binaries |
 | linux | arm64 | Supported | Uses hostdb binaries |
-| win32 | x64 | Supported | Uses hostdb binaries |
+| win32 | x64 | Supported, not tested | Uses hostdb binaries |
 
 ## Binary Packaging
 

@@ -1,4 +1,5 @@
 import { describe, it } from 'node:test'
+import { Server } from 'node:net'
 import { PortManager, resolvePreferredPort } from '../../core/port-manager'
 import { getEngineDefaults } from '../../config/engine-defaults'
 import { Engine } from '../../types'
@@ -13,13 +14,19 @@ describe('PortManager', () => {
       assert(typeof available === 'boolean', 'Should return a boolean')
     })
 
-    it('should return false for port 1 (privileged, likely unavailable)', async () => {
-      const portManager = new PortManager()
-      // Port 1 requires root privileges and should fail
-      const available = await portManager.isPortAvailable(1)
-      // On most systems, non-root users can't bind to port 1
-      // but the error handling treats non-EADDRINUSE as available
-      assert(typeof available === 'boolean', 'Should return a boolean')
+    it('should return false for a port the system refuses', async (t) => {
+      t.mock.method(Server.prototype, 'listen', function (this: Server) {
+        const error = Object.assign(new Error('listen EACCES'), {
+          code: 'EACCES',
+        })
+        process.nextTick(() => this.emit('error', error))
+        return this
+      })
+      assertEqual(
+        await new PortManager().isPortAvailable(59999),
+        false,
+        'A refused port is not available',
+      )
     })
   })
 
