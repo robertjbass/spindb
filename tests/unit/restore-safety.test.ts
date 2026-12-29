@@ -199,6 +199,25 @@ describe('swapInstanceData', () => {
   })
 })
 
+describe('built-in databases', () => {
+  it('are refused before anything is copied, cleared or restored', async () => {
+    const engine = new Proxy({} as BaseEngine, {
+      get: () => () => assert.fail('nothing may run'),
+    })
+    for (const [name, database] of [
+      [Engine.ClickHouse, 'default'],
+      [Engine.SurrealDB, 'default'],
+      [Engine.CockroachDB, 'defaultdb'],
+    ] as const) {
+      const config = { name: 'c', engine: name } as ContainerConfig
+      await assert.rejects(
+        replaceDatabase({ engine, config, database }, 'new.sql'),
+        /nothing was changed/,
+      )
+    }
+  })
+})
+
 describe('replaceKeys', () => {
   afterEach(() => mock.restoreAll())
 

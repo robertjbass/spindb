@@ -345,10 +345,11 @@ export async function dumpDatabaseAsSql(
     const name = escapeClickHouseIdentifier(table)
     const rows = await query(`SELECT * FROM ${name} FORMAT SQLInsert`)
     // Naming the table with a setting fails for a read-only user. A line break
-    // in a value is escaped, so only a statement starts a line.
+    // in a value is escaped, so only a statement starts a line. A user's own
+    // settings can change the name, the verb and whether columns are listed.
     return rows.replace(
-      /^INSERT INTO table \(/gm,
-      () => `INSERT INTO ${name} (`,
+      /^(?:INSERT|REPLACE) INTO (?:`(?:[^`\\]|\\.)*`|\S+) (?=\(|VALUES )/gm,
+      () => `INSERT INTO ${name} `,
     )
   }
 

@@ -32,6 +32,13 @@ import {
 const FOLDER = 'before-restore'
 const UNFINISHED = 'unfinished-'
 
+// Built-in databases that their engine's dropDatabase() refuses to remove.
+const CANNOT_CLEAR: Partial<Record<Engine, string[]>> = {
+  [Engine.ClickHouse]: ['default', 'system'],
+  [Engine.CockroachDB]: ['defaultdb', 'postgres', 'system'],
+  [Engine.SurrealDB]: ['default'],
+}
+
 type Target = {
   engine: BaseEngine
   config: ContainerConfig
@@ -54,6 +61,12 @@ export async function saveCopyBeforeRestore(
   target: Target,
 ): Promise<string | undefined> {
   const { engine, config, database } = target
+  // Found out after the copy, the undo would load it on top of the data.
+  if (CANNOT_CLEAR[config.engine]?.includes(database.toLowerCase())) {
+    throw new Error(
+      `"${database}" is a built-in database that cannot be replaced, so nothing was changed. Restore into a new database instead.`,
+    )
+  }
   if (isFileBasedEngine(config.engine)) {
     if (!existsSync(config.database)) return undefined
   } else {

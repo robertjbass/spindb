@@ -128,4 +128,26 @@ describe('CockroachDB and ClickHouse SQL export', () => {
       ],
     )
   })
+
+  it('names the ClickHouse table whatever insert settings the user has', async () => {
+    for (const start of [
+      'INSERT INTO table (`x`) VALUES',
+      'INSERT INTO table VALUES',
+      'REPLACE INTO `my t` VALUES',
+      'INSERT INTO other (x) VALUES',
+    ]) {
+      const { sql } = await dumpDatabaseAsSql(
+        async (query) =>
+          query.includes('system.tables')
+            ? '{"name":"a","engine":"Log","create_table_query":"CREATE TABLE a (`x` String)","uuid":"a"}'
+            : `${start} ('INSERT INTO table (');\n`,
+        'shop',
+      )
+      const insert = sql.split('\n').find((line) => / INTO /.test(line))
+      assert.match(
+        insert!,
+        /^INSERT INTO `a` (\(`?x`?\) )?VALUES \('INSERT INTO table \('\);$/,
+      )
+    }
+  })
 })
