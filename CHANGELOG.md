@@ -9,6 +9,7 @@
 - **Copying a remote ClickHouse database could store rows twice, without an error.** `restore --from-url`, `pull` and `create --from` did this when a materialized view writes `TO` another table. With a view, a copy under another database name failed. They now use the same export as `spindb backup`. If you copied such a database, check the tables its views write to.
 - **Copying a remote SurrealDB database from an `https://` or `wss://` address sent the password unencrypted.** The connection now uses TLS, on port 443 when the address has no port. If you used such an address, change that password.
 - On a full disk, the first start of an older PostgreSQL database could leave an empty `postgresql.conf`. The file is now replaced in one step.
+- **A port that the system refuses counted as free**, such as a port below 1024 or a range that Windows reserves, so the server then failed to start. SpinDB now picks another port, and `spindb create --port` says that the port is blocked.
 
 ## [0.84.9] - 2026-12-28
 

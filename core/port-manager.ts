@@ -37,15 +37,12 @@ export class PortManager {
     return new Promise((resolve) => {
       const server = net.createServer()
 
-      server.once('error', (err: NodeJS.ErrnoException) => {
-        // Always close the server to prevent resource leaks
+      // Any failure means a server could not listen here either: the port is
+      // taken (EADDRINUSE) or the system refuses it (EACCES, for example a
+      // privileged port or a range that Windows reserves).
+      server.once('error', () => {
         server.close()
-        if (err.code === 'EADDRINUSE') {
-          resolve(false)
-        } else {
-          // Other errors - assume port is available
-          resolve(true)
-        }
+        resolve(false)
       })
 
       server.once('listening', () => {

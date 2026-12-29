@@ -850,9 +850,11 @@ export const createCommand = new Command('create')
           port = parseInt(options.port, 10)
           const available = await portManager.isPortAvailable(port)
           if (!available) {
-            portSpinner?.fail(`Port ${port} is already in use`)
+            portSpinner?.fail(
+              `Port ${port} is already in use or blocked by the system`,
+            )
             return exitWithError({
-              message: `Port ${port} is already in use`,
+              message: `Port ${port} is already in use or blocked by the system`,
               json: options.json,
             })
           }

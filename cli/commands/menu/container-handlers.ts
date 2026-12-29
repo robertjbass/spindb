@@ -1935,7 +1935,7 @@ async function handleStartContainer(
 
     const conflictReason = conflictingContainer
       ? `in use by "${conflictingContainer.name}"`
-      : 'in use by another process'
+      : 'in use by another process or blocked by the system'
 
     console.log()
     console.log(uiWarning(`Port ${config.port} is ${conflictReason}`))
