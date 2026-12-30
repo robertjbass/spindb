@@ -529,5 +529,40 @@ describe('MariaDB source -> MySQL target restore', () => {
       '1:Zoë:pet 1|2:utf8mb4_ru_0900_ai_ci:pet 2|3:Zoë:pet 3',
       'rows, view and trigger should match the MySQL source',
     )
+
+    // MariaDB has no `->>`, and MySQL runs an enabled event right away.
+    await runScriptSQL(
+      mysqlName,
+      `CREATE PROCEDURE mysql_only() SELECT prefs->>'$.a' FROM owner;
+       CREATE FUNCTION twice(n INT) RETURNS INT DETERMINISTIC RETURN n * 2;
+       CREATE EVENT tidy ON SCHEDULE EVERY 1 DAY DO DELETE FROM pet;`,
+      reverse,
+    )
+    async function copyAs(login: string): Promise<string[]> {
+      return mariadbEngine.copyRemoteStoredCode(mariadbConfig!, {
+        fromUrl: `mysql://${login}@127.0.0.1:${mysqlPort}/${reverse}`,
+        database: reverse,
+      })
+    }
+    const unread = await copyAs(`${user}:${encodeURIComponent(password)}`)
+    assert(
+      unread.some((warning) => /could not be read.*`twice`/.test(warning)),
+      `a login that may not read a routine should be told: ${unread.join()}`,
+    )
+    const warnings = await copyAs('root')
+    assertEqual(
+      warnings.length,
+      2,
+      `one refused procedure, one event: ${warnings.join()}`,
+    )
+    assert(warnings[0].includes('`mysql_only`'), warnings[0])
+    const copied = await executeQuery(
+      mariadbName,
+      `SELECT twice(4) AS doubled, status FROM information_schema.events
+       WHERE event_schema = '${reverse}' AND event_name = 'tidy'`,
+      reverse,
+    )
+    assertEqual(String(copied.rows[0]?.doubled), '8', 'the function works')
+    assertEqual(copied.rows[0]?.status, 'DISABLED', 'the event is off')
   })
 })

@@ -5,6 +5,10 @@
 
 import { breaksAsArgument, withSqlFile } from '../../core/windows-sql'
 import { normalizeRemoteDumpDefiners } from '../../core/mysql-import-definers'
+import {
+  copyStoredCode,
+  storedCodeNotCopied,
+} from '../../core/mysql-stored-code'
 import { spawn, exec, type SpawnOptions } from 'child_process'
 import { existsSync, createReadStream } from 'fs'
 import { mkdir, mkdtemp, readFile, realpath, rename, rm } from 'fs/promises'
@@ -1040,6 +1044,44 @@ export class MariaDBEngine extends BaseEngine {
         ? result
         : await this.normalizeMysqlSourceDump(result, options?.targetVersion),
     )
+  }
+
+  override async copyRemoteStoredCode(
+    container: ContainerConfig,
+    options: { fromUrl: string; database: string },
+  ): Promise<string[]> {
+    try {
+      const source = parseConnectionString(options.fromUrl)
+      const server = await probeMysqlFamilyServer({
+        host: source.host,
+        port: parseInt(source.port, 10) || engineDef.defaultPort,
+      })
+      const dumpPath = await this.getDumpPath()
+      const pluginDir = findMariaDbClientPluginDir(dumpPath)
+      const auth = await this.getLocalAdminAuth(container.name)
+
+      return await copyStoredCode({
+        source,
+        target: {
+          host: '127.0.0.1',
+          port: String(container.port),
+          user: auth.user,
+          password: auth.password,
+          database: options.database,
+        },
+        dumpPath,
+        sourceClientArgs: pluginDir ? [`--plugin-dir=${pluginDir}`] : [],
+        targetClientPath: await this.getMariadbClientPath(),
+        isMariaDbTarget: true,
+        normalizeLine:
+          server.flavor === 'mariadb'
+            ? undefined
+            : (line, state) =>
+                normalizeMysqlDumpForMariaDb(line, container.version, state),
+      })
+    } catch (error) {
+      return [storedCodeNotCopied(error)]
+    }
   }
 
   /** Rewrite the collation names in a MySQL source's dump for this target. */

@@ -424,6 +424,7 @@ export type PullResult = {
   source: string // Redacted remote URL
   excludedTables?: string[] // Tables/collections excluded entirely from the pull
   excludedTableData?: string[] // Tables whose rows were excluded (schema kept)
+  warnings?: string[] // What the pull could not copy, or copied switched off
   message: string
 }
 

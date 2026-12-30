@@ -577,6 +577,7 @@ export const createCommand = new Command('create')
       // of the JSON object and make stdout unparseable, so it is carried in
       // the payload instead of printed.
       let remoteDumpWarnings: string[] = []
+      let warnings: string[] = []
 
       try {
         let containerName = name
@@ -1355,6 +1356,18 @@ export const createCommand = new Command('create')
           if (result.conversion && !options.json) {
             console.log(chalk.gray(`  ${result.conversion.summary}`))
           }
+
+          if (restoreType === 'connection') {
+            warnings = await dbEngine.copyRemoteStoredCode(config, {
+              fromUrl: restoreLocation,
+              database,
+            })
+            if (!options.json) {
+              for (const warning of warnings) {
+                console.log(chalk.yellow(`  ${warning}`))
+              }
+            }
+          }
         }
 
         tx.commit()
@@ -1381,6 +1394,7 @@ export const createCommand = new Command('create')
                 ...(remoteDumpWarnings.length > 0
                   ? { remoteDumpWarnings }
                   : {}),
+                ...(warnings.length > 0 ? { warnings } : {}),
                 ...restoreDiagnostics,
                 ...metadata,
               }),

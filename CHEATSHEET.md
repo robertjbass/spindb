@@ -367,8 +367,15 @@ export paths built on it) includes stored procedures, functions and scheduled
 events, not only tables, views and triggers. DEFINER clauses are kept as
 written, so restore as an account that may create objects for those owners
 (the local root account does). Restoring an event does not turn the event
-scheduler on: MariaDB starts with it off, MySQL with it on. A dump taken from a
-connection string (`--from-url`) does not add routines or events yet.
+scheduler on: MariaDB starts with it off, MySQL with it on.
+
+`restore --from-url`, `pull` and `create --from` copy them from a MySQL or
+MariaDB source too, one by one, after the tables and rows are in place. Events
+arrive switched off, so that they do not run on two servers at once: switch one
+on with `ALTER EVENT <name> ENABLE`. What cannot be copied never fails the
+import. It is printed, and listed in `warnings` in `--json` (omitted when there
+is nothing to report): an object the target does not accept, or routines and
+events the source login may not read.
 
 On PostgreSQL, MySQL, MariaDB, CockroachDB, and ClickHouse, `spindb backup -d
 <name>` checks that the database exists before dumping. When the server's
@@ -698,7 +705,7 @@ spindb pull mydb --from-env PROD_DB_URL --json
 }
 ```
 
-When exclusions are used, the JSON also carries `excludedTables` / `excludedTableData` arrays (omitted otherwise).
+When exclusions are used, the JSON also carries `excludedTables` / `excludedTableData` arrays (omitted otherwise). A MySQL or MariaDB pull can add a `warnings` array: see `restore --from-url`.
 
 > **vs restore --from-url:** `restore` directly overwrites without backup. `pull` automatically creates a timestamped backup (e.g., `mydb_20260129_143052`) before replacing, so you can always revert.
 

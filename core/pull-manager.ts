@@ -440,6 +440,11 @@ export class PullManager {
         `loading remote data into "${targetDatabase}"`,
       )
 
+      const warnings = await engine.copyRemoteStoredCode(config, {
+        fromUrl: options.fromUrl,
+        database: targetDatabase,
+      })
+
       // Step 9: Cleanup the remote dump. The original's dump stays until the
       // post-script is done, because a failing script rolls back too.
       try {
@@ -500,6 +505,7 @@ export class PullManager {
         excludedTableData: options.excludeTableData?.length
           ? options.excludeTableData
           : undefined,
+        ...(warnings.length > 0 ? { warnings } : {}),
         message: keepBackup
           ? `Pulled remote data into "${targetDatabase}", backup at "${backupDatabase}"`
           : `Pulled remote data into "${targetDatabase}"`,
@@ -641,6 +647,11 @@ export class PullManager {
         `loading remote data into "${targetDatabase}"`,
       )
 
+      const warnings = await engine.copyRemoteStoredCode(config, {
+        fromUrl: options.fromUrl,
+        database: targetDatabase,
+      })
+
       // Step 5: Cleanup
       try {
         await rm(tempRemoteDump, { recursive: true, force: true })
@@ -682,6 +693,7 @@ export class PullManager {
         excludedTableData: options.excludeTableData?.length
           ? options.excludeTableData
           : undefined,
+        ...(warnings.length > 0 ? { warnings } : {}),
         message: `Cloned remote data into new database "${targetDatabase}"`,
       }
     }).catch((error: unknown) => {

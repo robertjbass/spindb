@@ -9,6 +9,11 @@ import {
   MysqlImportDefiners,
   normalizeRemoteDumpDefiners,
 } from '../../core/mysql-import-definers'
+import {
+  buildCreateScript,
+  grantsShowAllRoutines,
+  parseStoredCodeDump,
+} from '../../core/mysql-stored-code'
 
 async function rewrite(input: Buffer | string, chunkSize = 65536) {
   const source = Buffer.isBuffer(input) ? input : Buffer.from(input)
@@ -187,4 +192,85 @@ it('tracks dump SQL_MODE save/restore without treating a literal backslash as an
     )
     assert.equal(result.count, 2)
   }
+})
+
+describe('stored code of a remote MySQL-family source', () => {
+  const event = [
+    "/*!50003 SET sql_mode              = 'ANSI_QUOTES' */ ;;",
+    "/*!50003 SET time_zone             = 'SYSTEM' */ ;;",
+    "/*!50106 CREATE*/ /*!50117 DEFINER=`a`@`%`*/ /*!50106 EVENT `e``1` ON SCHEDULE EVERY 1 DAY STARTS '2026-01-01 00:00:00' ON COMPLETION NOT PRESERVE ENABLE COMMENT 'ENABLE' DO BEGIN",
+    '  /* x */ DELETE FROM t;',
+  ]
+  const routine = [
+    'ALTER DATABASE `src` CHARACTER SET latin1 COLLATE latin1_swedish_ci ;',
+    "/*!50003 SET sql_mode              = 'NO_BACKSLASH_ESCAPES' */ ;",
+    'DELIMITER ;;',
+    'CREATE DEFINER=`a`@`%` PROCEDURE `p`()',
+    'BEGIN',
+    "SELECT '",
+    'DELIMITER ;',
+    "';",
+    'END ;;',
+    'DELIMITER ;',
+    '/*!50003 SET sql_mode              = @saved_sql_mode */ ;',
+  ]
+
+  // mysqldump and older mariadb-dump, then newer mariadb-dump
+  for (const eventEnd of [
+    [
+      'END */ ;;',
+      '/*!50003 SET time_zone             = @saved_time_zone */ ;;',
+    ],
+    [
+      'END ',
+      '*/ ;;',
+      'DELIMITER ;',
+      '/*!50003 SET time_zone             = @saved_time_zone */ ;',
+    ],
+  ]) {
+    it(`takes a dump apart and switches events off (${eventEnd.length} lines)`, async () => {
+      const objects = parseStoredCodeDump(
+        [...event, ...eventEnd, ...routine].join('\n'),
+      )
+      assert.deepEqual(
+        objects.map(({ kind, name, wasEnabled }) => [kind, name, wasEnabled]),
+        [
+          ['event', 'e`1', true],
+          ['procedure', 'p', false],
+        ],
+      )
+      assert.equal(
+        (await buildCreateScript(objects[0])).toString(),
+        [
+          "/*!50003 SET sql_mode = 'ANSI_QUOTES' */ ;",
+          "/*!50003 SET time_zone = 'SYSTEM' */ ;",
+          'DELIMITER ;;',
+          "CREATE DEFINER=CURRENT_USER EVENT `e``1` ON SCHEDULE EVERY 1 DAY STARTS '2026-01-01 00:00:00' ON COMPLETION NOT PRESERVE DISABLE COMMENT 'ENABLE' DO BEGIN",
+          '  /* x */ DELETE FROM t;',
+          'END',
+          ';;',
+          'DELIMITER ;',
+          '',
+        ].join('\n'),
+      )
+      const script = (await buildCreateScript(objects[1])).toString()
+      assert.ok(script.includes("SELECT '\nDELIMITER ;\n';\nEND\n;;"))
+      assert.ok(!script.includes('ALTER DATABASE'))
+    })
+  }
+
+  it('trusts an empty routine list only when the grants prove it', () => {
+    const cases: Array<[string, boolean]> = [
+      ['GRANT SELECT, SHOW VIEW ON `my_app`.* TO `u`@`%`', false],
+      ['GRANT SELECT ON *.* TO `u`@`%`', true],
+      ['GRANT USAGE ON *.* TO `u`@`%`', false],
+      ['GRANT ALL PRIVILEGES ON `my\\_app`.* TO `u`@`%`', true],
+      ['GRANT EXECUTE ON `my%`.* TO `u`@`%`', true],
+      ['GRANT EXECUTE ON `other`.* TO `u`@`%`', false],
+      ['GRANT EXECUTE ON PROCEDURE `my_app`.`p` TO `u`@`%`', false],
+    ]
+    for (const [grant, expected] of cases) {
+      assert.equal(grantsShowAllRoutines([grant], 'my_app'), expected, grant)
+    }
+  })
 })

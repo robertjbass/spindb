@@ -361,6 +361,19 @@ export abstract class BaseEngine {
   ): Promise<DumpResult>
 
   /**
+   * Copy the stored procedures, functions and scheduled events of a remote
+   * source into a database that its remote dump was just restored into. For
+   * engines whose remote dump leaves them out. Never throws: returns one
+   * warning for everything that could not be copied.
+   */
+  async copyRemoteStoredCode(
+    _container: ContainerConfig,
+    _options: { fromUrl: string; database: string },
+  ): Promise<string[]> {
+    return []
+  }
+
+  /**
    * Get the size of a database in bytes
    * Returns null if the container is not running or size cannot be determined
    */
