@@ -170,14 +170,20 @@ export class DocumentDBEngine extends MongoDBEngine {
           }),
         { timeoutMs: 30000 },
       )
+      let lastPingError = ''
       const ready =
         listening &&
         (await pollUntilReady(
           async () => {
-            await this.runLocalMongosh(container, 'admin', {
-              eval: 'if (db.runCommand({ping: 1}).ok !== 1) quit(1)',
-              timeoutMs: 5000,
-            })
+            try {
+              await this.runLocalMongosh(container, 'admin', {
+                eval: 'if (db.runCommand({ping: 1}).ok !== 1) quit(1)',
+                timeoutMs: 5000,
+              })
+            } catch (error) {
+              lastPingError = (error as Error).message
+              throw error
+            }
             return true
           },
           { timeoutMs: Math.max(0, deadline - Date.now()) },
@@ -189,7 +195,11 @@ export class DocumentDBEngine extends MongoDBEngine {
         }
       }
       throw new Error(
-        'DocumentDB did not accept authenticated queries; inspect its container log',
+        describeFailedStart({
+          port: container.port,
+          listening,
+          lastPingError,
+        }),
       )
     } catch (error) {
       await runtime.stop()
@@ -275,6 +285,28 @@ export class DocumentDBEngine extends MongoDBEngine {
     })
   }
 }
+
+/**
+ * Why a start gave up. The poll drops each failed check, so without this a
+ * gateway that never listened, a rejected login and a hung client all read
+ * the same. The reason is one line, without the credentials of a URI.
+ */
+export function describeFailedStart(options: {
+  port: number
+  listening: boolean
+  lastPingError: string
+}): string {
+  if (!options.listening) {
+    return `DocumentDB did not open port ${options.port}; inspect its container log`
+  }
+  const reason = options.lastPingError
+    .replace(/(mongodb(?:\+srv)?:\/\/)[^\s@]*@/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 300)
+  return `DocumentDB did not accept authenticated queries${reason ? ` (last check: ${reason})` : ''}; inspect its container log`
+}
+
 const MONGO_SYSTEM_DATABASES = ['admin', 'config', 'local']
 
 export function parseCreateDatabaseAndListOutput(
