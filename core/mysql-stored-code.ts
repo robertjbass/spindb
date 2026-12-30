@@ -30,6 +30,8 @@ const TOTAL_TIMEOUT_MS = 180_000
 const LIST_TIMEOUT_MS = 30_000
 const DUMP_TIMEOUT_MS = 60_000
 const CREATE_TIMEOUT_MS = 30_000
+// Not part of the total: a routine that must go is removed even when time is up.
+const REMOVE_TIMEOUT_MS = 15_000
 
 const MAX_NAMES = 20
 const MAX_REASON = 300
@@ -201,6 +203,37 @@ export function parseStoredCodeDump(dump: string): StoredObject[] {
 }
 
 /**
+ * SQL `LIKE`. Not a RegExp: the pattern comes from the source server, and one
+ * with many `%` would make a RegExp run for minutes.
+ */
+function matchesLike(text: string, pattern: string): boolean {
+  const tokens = pattern.match(/\\[%_\\]|[\s\S]/g) ?? []
+  let at = 0
+  let token = 0
+  let lastPercent = -1
+  let retryAt = 0
+  while (at < text.length) {
+    const wanted = tokens[token]
+    if (wanted === '%') {
+      lastPercent = token++
+      retryAt = at
+    } else if (
+      wanted !== undefined &&
+      (wanted === '_' || wanted.at(-1) === text[at])
+    ) {
+      token++
+      at++
+    } else if (lastPercent !== -1) {
+      token = lastPercent + 1
+      at = ++retryAt
+    } else {
+      return false
+    }
+  }
+  return tokens.slice(token).every((rest) => rest === '%')
+}
+
+/**
  * Whether these `SHOW GRANTS` lines let the login see every routine of a
  * database. The server leaves out the ones it may not see without an error.
  */
@@ -232,20 +265,11 @@ export function grantsShowAllRoutines(
       backticked?.replaceAll('``', '`') ??
       doubleQuoted?.replaceAll('""', '"') ??
       ''
-    const source = pattern.replace(
-      /\\([%_\\])|([%_])|[.*+?^${}()|[\]\\]/g,
-      (char: string, escaped?: string, wildcard?: string) =>
-        escaped
-          ? escaped.replace('\\', '\\\\')
-          : wildcard
-            ? wildcard === '%'
-              ? '.*'
-              : '.'
-            : `\\${char}`,
-    )
-    return new RegExp(`^${source}$`, 's').test(database)
+    return matchesLike(database, pattern)
   })
 }
+
+class ClientTimeout extends Error {}
 
 type ClientResult = { code: number | null; stdout: string; stderr: string }
 
@@ -289,7 +313,11 @@ function runClient(options: {
       clearTimeout(timer)
       untrack()
       if (timedOut) {
-        reject(new Error(`No answer within ${Math.ceil(timeoutMs / 1000)} s`))
+        reject(
+          new ClientTimeout(
+            `No answer within ${Math.ceil(timeoutMs / 1000)} s`,
+          ),
+        )
         return
       }
       resolve({
@@ -316,6 +344,18 @@ function serverError(result: ClientResult): string {
     text?.replace(/ at line \d+(?=(?: in file: '[^']*')?:)/, '') ??
       `the client exited with code ${result.code}`,
   )
+}
+
+/** Why a statement failed, or null when it worked. */
+async function problemOf(
+  run: () => Promise<ClientResult>,
+): Promise<string | null> {
+  try {
+    const result = await run()
+    return result.code === 0 ? null : serverError(result)
+  } catch (error) {
+    return shorten(describeThrown(error).message)
+  }
 }
 
 function loginArgs(login: MysqlServerLogin): string[] {
@@ -596,7 +636,7 @@ export async function copyStoredCode(copy: StoredCodeCopy): Promise<string[]> {
 
   const enabledEvents: StoredObject[] = []
   for (const object of objects) {
-    const run = (input: Buffer) =>
+    const run = (input: Buffer, timeoutMs = timeLeft(CREATE_TIMEOUT_MS)) =>
       runClient({
         path: copy.targetClientPath,
         args: [
@@ -608,7 +648,7 @@ export async function copyStoredCode(copy: StoredCodeCopy): Promise<string[]> {
         ],
         password: copy.target.password,
         input,
-        timeoutMs: timeLeft(CREATE_TIMEOUT_MS),
+        timeoutMs,
       })
     const fail = (reason: string) => failures.push({ ...object, reason })
     try {
@@ -638,15 +678,28 @@ export async function copyStoredCode(copy: StoredCodeCopy): Promise<string[]> {
         continue
       }
       const target = `${object.kind.toUpperCase()} ${quoteName(object.name)}`
-      const secured = await run(
-        Buffer.from(`ALTER ${target} SQL SECURITY INVOKER;`),
+      const problem = await problemOf(() =>
+        run(Buffer.from(`ALTER ${target} SQL SECURITY INVOKER;`)),
       )
-      if (secured.code !== 0) {
-        await run(Buffer.from(`DROP ${target};`))
-        fail(serverError(secured))
+      if (problem) {
+        // It would run with the administrator's rights for whoever calls it.
+        const drop = `DROP ${target};`
+        const left = await problemOf(() =>
+          run(Buffer.from(drop), REMOVE_TIMEOUT_MS),
+        )
+        fail(
+          left
+            ? `${problem}; it may still be on the target with administrator rights, so remove it with ${drop}`
+            : problem,
+        )
       }
     } catch (error) {
-      fail(shorten(describeThrown(error).message))
+      const reason = shorten(describeThrown(error).message)
+      fail(
+        error instanceof ClientTimeout
+          ? `${reason}; check whether the target has it, because it would run with administrator rights`
+          : reason,
+      )
     }
   }
 
