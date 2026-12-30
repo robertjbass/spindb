@@ -279,10 +279,16 @@ describe('stored code of a remote MySQL-family source', () => {
       ['GRANT ALL PRIVILEGES ON `my\\_app`.* TO `u`@`%`', true],
       ['GRANT EXECUTE ON `my%`.* TO `u`@`%`', true],
       ['GRANT EXECUTE ON `other`.* TO `u`@`%`', false],
+      ['GRANT EXECUTE ON `%a%`.* TO `u`@`%`', true],
+      ['GRANT EXECUTE ON `my_ap`.* TO `u`@`%`', false],
+      ['GRANT EXECUTE ON `my\\%app`.* TO `u`@`%`', false],
       ['GRANT EXECUTE ON PROCEDURE `my_app`.`p` TO `u`@`%`', false],
     ]
     for (const [grant, expected] of cases) {
       assert.equal(grantsShowAllRoutines([grant], 'my_app'), expected, grant)
     }
+    // A RegExp made from this pattern would not finish.
+    const slow = `GRANT EXECUTE ON \`${'%a'.repeat(20)}Z\`.* TO \`u\`@\`%\``
+    assert.equal(grantsShowAllRoutines([slow], 'a'.repeat(60)), false)
   })
 })

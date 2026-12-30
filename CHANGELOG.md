@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.84.13] - 2026-12-30
+
+### Fixed
+
+- **A copied stored procedure or function could keep administrator rights when the target stopped answering at the wrong moment.** SpinDB creates it and then switches it to the rights of the caller. If the switch timed out, the procedure stayed as it was. SpinDB now removes it, and if that fails too, it tells you the statement to run.
+- A remote source with an unusual grant could make the copy of its procedures hang.
+
 ## [0.84.12] - 2026-12-30
 
 ### Fixed
