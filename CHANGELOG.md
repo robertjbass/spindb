@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- When a DocumentDB server does not become ready, `spindb start` and `spindb branch` now say why: the port never opened, or the error of the last check, such as a refused login or a timeout.
+
 ## [0.84.10] - 2026-12-29
 
 ### Fixed
