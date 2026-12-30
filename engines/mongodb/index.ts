@@ -39,6 +39,7 @@ import {
   normalizeMongoHost,
   type MongoWireAuth,
 } from '../mongo-uri'
+import { mongoshScriptEnv } from '../mongosh-env'
 import {
   Engine,
   Platform,
@@ -520,6 +521,7 @@ export class MongoDBEngine extends BaseEngine {
 
     return new Promise((resolve, reject) => {
       const proc = spawn(mongosh, args, {
+        env: mongoshScriptEnv(),
         stdio: ['ignore', 'pipe', 'pipe'],
       })
 
@@ -1077,6 +1079,7 @@ export class MongoDBEngine extends BaseEngine {
       stderr: string
     }>((resolve, reject) => {
       const proc = spawn(mongosh, args, {
+        env: mongoshScriptEnv(),
         stdio: ['ignore', 'pipe', 'pipe'],
       })
 
@@ -1147,6 +1150,7 @@ export class MongoDBEngine extends BaseEngine {
         })
         args.push('--eval', script)
         const proc = spawn(mongosh, args, {
+          env: mongoshScriptEnv(),
           stdio: ['ignore', 'pipe', 'pipe'],
         })
 
@@ -1209,6 +1213,7 @@ export class MongoDBEngine extends BaseEngine {
     const runMongoshViaStdin = (js: string): Promise<void> =>
       new Promise((resolve, reject) => {
         const proc = spawn(mongosh, mongoshArgs, {
+          env: mongoshScriptEnv(),
           stdio: ['pipe', 'pipe', 'pipe'],
         })
 

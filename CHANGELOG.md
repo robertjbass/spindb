@@ -6,6 +6,10 @@
 
 - When a DocumentDB server does not become ready, `spindb start` and `spindb branch` now say why: the port never opened, or the error of the last check, such as a refused login or a timeout.
 
+### Fixed
+
+- **`mongosh` telemetry could delay SpinDB by over 10 seconds.** On about 1 in 100 launches, `mongosh` sends usage data before it exits. A MongoDB, FerretDB or DocumentDB start could then take longer, and a status check could report a running server as down. SpinDB now turns this off for the commands it runs itself. Your own `mongosh` settings are not changed, and `spindb connect` still follows them.
+
 ## [0.84.10] - 2026-12-29
 
 ### Fixed
