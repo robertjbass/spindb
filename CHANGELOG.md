@@ -6,7 +6,8 @@
 
 ### Fixed
 
-- **Copying a remote MySQL or MariaDB database lost its stored procedures, functions and scheduled events, without a word.** `restore --from-url`, `create --from`, `pull` and the menu now copy them after the tables and rows. One that the target does not accept no longer matters to the rest: SpinDB names it and the import still succeeds. If the source login may not read them, SpinDB says so. In `--json` these messages are in a new `warnings` list. Events arrive switched off, so that they do not run on two servers at once. Switch one on with `ALTER EVENT <name> ENABLE`.
+- **Copying a remote MySQL or MariaDB database lost its stored procedures, functions and scheduled events, without a word.** `restore --from-url`, `create --from`, `pull` and the menu now copy them after the tables and rows. One that the target does not accept no longer matters to the rest: SpinDB names it and the import still succeeds. If the source login may not read them, SpinDB says so. In `--json` these messages are in a new `warnings` list. Events arrive switched off, so that they do not run on two servers at once. Switch one on with `ALTER EVENT <name> ENABLE`. Copied procedures and functions run with the rights of the user who calls them (`SQL SECURITY INVOKER`). One that the target already has is kept.
+- **Two imports started at the same moment could use the same temporary file, and both failed.** Each now has its own.
 
 ## [0.84.11] - 2026-12-30
 

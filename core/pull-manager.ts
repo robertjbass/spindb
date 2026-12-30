@@ -7,6 +7,7 @@
  * - Clone mode (--as flag): Creates a new database with remote data
  */
 
+import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
 import { existsSync } from 'fs'
@@ -294,8 +295,14 @@ export class PullManager {
     options: PullOptions,
   ): Promise<PullResult> {
     const backupDatabase = `${targetDatabase}_${timestamp}`
-    const tempOriginalDump = join(tmpdir(), `spindb-orig-${timestamp}.dump`)
-    const tempRemoteDump = join(tmpdir(), `spindb-remote-${timestamp}.dump`)
+    const tempOriginalDump = join(
+      tmpdir(),
+      `spindb-orig-${timestamp}-${randomUUID()}.dump`,
+    )
+    const tempRemoteDump = join(
+      tmpdir(),
+      `spindb-remote-${timestamp}-${randomUUID()}.dump`,
+    )
     // A termination mid-dump skips the transaction rollbacks that delete this
     // file, so it is registered for removal on SIGTERM/SIGINT/SIGHUP too.
     //
@@ -530,7 +537,10 @@ export class PullManager {
     options: PullOptions,
   ): Promise<PullResult> {
     const timestamp = this.generateTimestamp()
-    const tempRemoteDump = join(tmpdir(), `spindb-remote-${timestamp}.dump`)
+    const tempRemoteDump = join(
+      tmpdir(),
+      `spindb-remote-${timestamp}-${randomUUID()}.dump`,
+    )
     // A termination mid-dump skips the transaction rollbacks that delete this
     // file, so it is registered for removal on SIGTERM/SIGINT/SIGHUP too.
     registerTempDump(tempRemoteDump)

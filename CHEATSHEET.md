@@ -372,7 +372,9 @@ scheduler on: MariaDB starts with it off, MySQL with it on.
 `restore --from-url`, `pull` and `create --from` copy them from a MySQL or
 MariaDB source too, one by one, after the tables and rows are in place. Events
 arrive switched off, so that they do not run on two servers at once: switch one
-on with `ALTER EVENT <name> ENABLE`. What cannot be copied never fails the
+on with `ALTER EVENT <name> ENABLE`. Procedures and functions get
+`SQL SECURITY INVOKER`, so they run with the rights of the user who calls them.
+One that the target already has is kept. What cannot be copied never fails the
 import. It is printed, and listed in `warnings` in `--json` (omitted when there
 is nothing to report): an object the target does not accept, or routines and
 events the source login may not read.

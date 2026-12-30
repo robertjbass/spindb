@@ -12,6 +12,7 @@
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { Readable } from 'node:stream'
 import { describeThrown, logDebug } from './error-handler'
 import { MysqlImportDefiners } from './mysql-import-definers'
@@ -89,7 +90,7 @@ type Failure = Listed & { reason: string }
 const NO_TABLE = '__spindb_no_table__'
 
 const SETTING =
-  /^\/\*!50003 SET (sql_mode|character_set_client|collation_connection|time_zone)\s*=\s*(?!@)(.+?)\s*\*\/ ;;?$/
+  /^\/\*!50003 SET (sql_mode|character_set_client|collation_connection|time_zone)\s*=\s*(\w+|'[\w,:+/ -]*')\s*\*\/ ;;?$/
 const ROUTINE_START = /^CREATE /
 const EVENT_START = /^\/\*!50106 CREATE\*\//
 const ROUTINE_END = /^\/\*!50003 SET sql_mode\s*=\s*@saved_sql_mode \*\/ ;$/
@@ -441,24 +442,34 @@ async function dumpSource(
   }
 }
 
-/** The script that creates one object, converted like the main dump. */
+/**
+ * The script that creates one object, converted like the main dump. Null when
+ * its text cannot be sent as exactly one statement.
+ *
+ * The text comes from the source server and runs here as the administrator:
+ * - The delimiter is random, so nothing in the text can end the statement.
+ * - The client also obeys the word `delimiter` in the middle of a statement,
+ *   so text that has it is refused. Callers run the client in binary mode,
+ *   which turns off its other commands (`\\!`, `source`).
+ *
+ * A `;` can still start a second statement, because the client allows several
+ * in one query. No real server stores such a routine, and a fake one already
+ * writes the main dump.
+ */
 export async function buildCreateScript(
   object: StoredObject,
-  options: {
-    replace?: boolean
-    normalizeLine?: StoredCodeCopy['normalizeLine']
-  } = {},
-): Promise<Buffer> {
-  const { replace, normalizeLine } = options
-  const drop = Buffer.from(
-    `DROP ${object.kind.toUpperCase()} IF EXISTS ${quoteName(object.name)};`,
-  ).toString('latin1')
+  options: { normalizeLine?: StoredCodeCopy['normalizeLine'] } = {},
+): Promise<Buffer | null> {
+  const { normalizeLine } = options
+  if (/delimiter\s/i.test([...object.settings, object.create].join('\n')))
+    return null
+  // Clients cut a delimiter off after 16 characters.
+  const mark = `q${randomUUID().replaceAll('-', '').slice(0, 14)}`
   let lines = [
-    ...(replace ? [drop] : []),
     ...object.settings,
-    'DELIMITER ;;',
+    `DELIMITER ${mark}`,
     ...object.create.split('\n'),
-    ';;',
+    mark,
     'DELIMITER ;',
     '',
   ]
@@ -585,37 +596,57 @@ export async function copyStoredCode(copy: StoredCodeCopy): Promise<string[]> {
 
   const enabledEvents: StoredObject[] = []
   for (const object of objects) {
-    const create = async (replace: boolean) =>
+    const run = (input: Buffer) =>
       runClient({
         path: copy.targetClientPath,
         args: [
           ...loginArgs(copy.target),
           '--default-character-set=utf8mb4',
           '--comments', // Else the client strips them from the body
+          '--binary-mode', // No client commands from the text
           `--database=${copy.target.database}`,
         ],
         password: copy.target.password,
-        input: await buildCreateScript(object, {
-          replace,
-          normalizeLine: copy.normalizeLine,
-        }),
+        input,
         timeoutMs: timeLeft(CREATE_TIMEOUT_MS),
       })
+    const fail = (reason: string) => failures.push({ ...object, reason })
     try {
-      // With --into-existing the target can have an older version. Drop it only
-      // once the server has accepted the new one's syntax.
-      let result = await create(false)
-      if (result.code !== 0 && ALREADY_EXISTS.test(result.stderr)) {
-        result = await create(true)
+      // Its owner is now the administrator, so it must run with the rights of
+      // whoever calls it. Packages have no ALTER to say so. An event gets the
+      // user who switches it on as its owner.
+      if (object.kind === 'package' || object.kind === 'package body') {
+        fail('create it on the target yourself')
+        continue
+      }
+      const script = await buildCreateScript(object, copy)
+      if (!script) {
+        fail('its text contains the word DELIMITER')
+        continue
+      }
+      const result = await run(script)
+      if (ALREADY_EXISTS.test(result.stderr)) {
+        fail('the target already has one, which was kept')
+        continue
       }
       if (result.code !== 0) {
-        failures.push({ ...object, reason: serverError(result) })
-      } else if (object.wasEnabled) enabledEvents.push(object)
+        fail(serverError(result))
+        continue
+      }
+      if (object.kind === 'event') {
+        if (object.wasEnabled) enabledEvents.push(object)
+        continue
+      }
+      const target = `${object.kind.toUpperCase()} ${quoteName(object.name)}`
+      const secured = await run(
+        Buffer.from(`ALTER ${target} SQL SECURITY INVOKER;`),
+      )
+      if (secured.code !== 0) {
+        await run(Buffer.from(`DROP ${target};`))
+        fail(serverError(secured))
+      }
     } catch (error) {
-      failures.push({
-        ...object,
-        reason: shorten(describeThrown(error).message),
-      })
+      fail(shorten(describeThrown(error).message))
     }
   }
 

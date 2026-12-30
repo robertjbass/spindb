@@ -239,25 +239,37 @@ describe('stored code of a remote MySQL-family source', () => {
           ['procedure', 'p', false],
         ],
       )
+      const script = String(await buildCreateScript(objects[0]))
+      const mark = /^DELIMITER (\w{15})$/m.exec(script)?.[1]
+      assert.ok(mark)
       assert.equal(
-        (await buildCreateScript(objects[0])).toString(),
+        script,
         [
           "/*!50003 SET sql_mode = 'ANSI_QUOTES' */ ;",
           "/*!50003 SET time_zone = 'SYSTEM' */ ;",
-          'DELIMITER ;;',
+          `DELIMITER ${mark}`,
           "CREATE DEFINER=CURRENT_USER EVENT `e``1` ON SCHEDULE EVERY 1 DAY STARTS '2026-01-01 00:00:00' ON COMPLETION NOT PRESERVE DISABLE COMMENT 'ENABLE' DO BEGIN",
           '  /* x */ DELETE FROM t;',
           'END',
-          ';;',
+          mark,
           'DELIMITER ;',
           '',
         ].join('\n'),
       )
-      const script = (await buildCreateScript(objects[1])).toString()
-      assert.ok(script.includes("SELECT '\nDELIMITER ;\n';\nEND\n;;"))
-      assert.ok(!script.includes('ALTER DATABASE'))
+      // The parser keeps the whole body, but the client would obey this word.
+      assert.ok(objects[1].create.includes("SELECT '\nDELIMITER ;\n';\nEND"))
+      assert.equal(await buildCreateScript(objects[1]), null)
     })
   }
+
+  it('drops a session setting that is more than one value', () => {
+    const [object] = parseStoredCodeDump(
+      ["/*!50003 SET sql_mode = '' */; DROP TABLE t; /* */ ;", ...routine].join(
+        '\n',
+      ),
+    )
+    assert.ok(!object.settings.join().includes('DROP'))
+  })
 
   it('trusts an empty routine list only when the grants prove it', () => {
     const cases: Array<[string, boolean]> = [
