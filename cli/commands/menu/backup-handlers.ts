@@ -409,6 +409,7 @@ export async function handleRestoreForContainer(
 
   let backupPath = ''
   let isTempFile = false
+  let fromUrl: string | undefined
 
   if (restoreSource === 'connection') {
     const connectionString = await promptConnectionString(config.engine)
@@ -443,6 +444,7 @@ export async function handleRestoreForContainer(
       }
       backupPath = tempDumpPath
       isTempFile = true
+      fromUrl = connectionString
     } catch (error) {
       const e = error as Error
       dumpSpinner.fail('Failed to create dump')
@@ -747,12 +749,19 @@ export async function handleRestoreForContainer(
               }),
               previousDataPath: undefined,
             }
+    const outcome = classifyRestoreOutcome(result)
+    const warnings =
+      fromUrl && !outcome.failed
+        ? await engine.copyRemoteStoredCode(config, {
+            fromUrl,
+            database: databaseName,
+          })
+        : []
     if (previousDataPath) {
       console.log()
       console.log(chalk.gray(`  Previous data kept at: ${previousDataPath}`))
     }
 
-    const outcome = classifyRestoreOutcome(result)
     if (!outcome.failed && !outcome.hadObjectErrors) {
       restoreSpinner.succeed('Restore completed successfully')
 
@@ -799,6 +808,7 @@ export async function handleRestoreForContainer(
         }
       }
     }
+    for (const warning of warnings) console.log(chalk.yellow(`  ${warning}`))
   } catch (error) {
     const e = error as Error
     restoreSpinner.fail('Restore failed')

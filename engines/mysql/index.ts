@@ -6,6 +6,10 @@
 import { assertLibrariesPresent } from '../../core/library-env'
 import { breaksAsArgument, withSqlFile } from '../../core/windows-sql'
 import { normalizeRemoteDumpDefiners } from '../../core/mysql-import-definers'
+import {
+  copyStoredCode,
+  storedCodeNotCopied,
+} from '../../core/mysql-stored-code'
 import { spawn, exec, execFile, type SpawnOptions } from 'child_process'
 import { promisify } from 'util'
 import { existsSync, createReadStream } from 'fs'
@@ -53,6 +57,7 @@ import { createBackup } from './backup'
 import {
   describeMysqlConversion,
   normalizeMariaDbDumpFile,
+  normalizeMariaDbDumpForMysql,
   totalRewrites,
   type DumpNormalizationCounts,
 } from './dump-normalize'
@@ -1206,6 +1211,48 @@ export class MySQLEngine extends BaseEngine {
       options,
     )
     return normalizeRemoteDumpDefiners(result)
+  }
+
+  override async copyRemoteStoredCode(
+    container: ContainerConfig,
+    options: { fromUrl: string; database: string },
+  ): Promise<string[]> {
+    try {
+      const source = parseConnectionString(options.fromUrl)
+      const server = await probeMysqlFamilyServer({
+        host: source.host,
+        port: parseInt(source.port, 10) || 3306,
+      })
+      const isMariaDbSource = server.flavor === 'mariadb'
+      const dumpPath = isMariaDbSource
+        ? (await this.resolveMariaDbDumpPath(server)).path
+        : await this.getDumpPath(container.version)
+      const pluginDir = isMariaDbSource
+        ? findMariaDbClientPluginDir(dumpPath)
+        : undefined
+      const auth = await this.getLocalAdminAuth(container.name)
+
+      return await copyStoredCode({
+        source,
+        target: {
+          host: '127.0.0.1',
+          port: String(container.port),
+          user: auth.user,
+          password: auth.password,
+          database: options.database,
+        },
+        dumpPath,
+        sourceClientArgs: pluginDir ? [`--plugin-dir=${pluginDir}`] : [],
+        dumpArgs: isMariaDbSource
+          ? []
+          : ['--set-gtid-purged=OFF', '--column-statistics=0'],
+        targetClientPath: await this.getContainerClientPath(container),
+        isMariaDbTarget: false,
+        normalizeLine: normalizeMariaDbDumpForMysql,
+      })
+    } catch (error) {
+      return [storedCodeNotCopied(error)]
+    }
   }
 
   private async dumpForRemoteImport(
