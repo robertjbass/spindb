@@ -20,6 +20,7 @@ import {
   isFileBasedEngine,
   restoreCreatesDatabase,
   type ContainerConfig,
+  type RestoreResult,
 } from '../types'
 import { probeDatabasePresence } from './database-presence'
 import { logDebug } from './error-handler'
@@ -30,6 +31,13 @@ import {
 
 const FOLDER = 'before-restore'
 const UNFINISHED = 'unfinished-'
+
+// Built-in databases that their engine's dropDatabase() refuses to remove.
+const CANNOT_CLEAR: Partial<Record<Engine, string[]>> = {
+  [Engine.ClickHouse]: ['default', 'system'],
+  [Engine.CockroachDB]: ['defaultdb', 'postgres', 'system'],
+  [Engine.SurrealDB]: ['default'],
+}
 
 type Target = {
   engine: BaseEngine
@@ -53,6 +61,12 @@ export async function saveCopyBeforeRestore(
   target: Target,
 ): Promise<string | undefined> {
   const { engine, config, database } = target
+  // Found out after the copy, the undo would load it on top of the data.
+  if (CANNOT_CLEAR[config.engine]?.includes(database.toLowerCase())) {
+    throw new Error(
+      `"${database}" is a built-in database that cannot be replaced, so nothing was changed. Restore into a new database instead.`,
+    )
+  }
   if (isFileBasedEngine(config.engine)) {
     if (!existsSync(config.database)) return undefined
   } else {
@@ -155,5 +169,104 @@ export async function putCopyBack(
   } catch (error) {
     logDebug(`Could not put ${path} back: ${String(error)}`)
     return { restored: false, leftoverTables: [] }
+  }
+}
+
+/**
+ * Replace a database with a backup: save a copy, clear it, then restore. When
+ * that fails, the copy is put back and the error says where it is. Not for an
+ * engine that swaps its own data files.
+ */
+export async function replaceDatabase(
+  target: Target,
+  backupPath: string,
+): Promise<{ result: RestoreResult; previousDataPath?: string }> {
+  const { engine, config, database } = target
+  const copyPath = await saveCopyBeforeRestore(target)
+  let isCleared = false
+  try {
+    if (!isFileBasedEngine(config.engine)) {
+      await engine.prepareRestore(config)
+      await engine.clearDatabase(config, database)
+      isCleared = true
+      if (!restoreCreatesDatabase(config.engine)) {
+        await engine.createDatabase(config, database)
+      }
+      await engine.prepareRestore(config)
+    }
+    const result = await engine.restore(config, backupPath, {
+      database,
+      createDatabase: false,
+      ...(config.engine === Engine.QuestDB ? { clean: true } : {}),
+    })
+    const outcome = classifyRestoreOutcome(result)
+    if (outcome.failed) throw new Error(restoreFailureMessage(result))
+    return {
+      result,
+      // Only a complete restore retires the copies before this one.
+      previousDataPath:
+        copyPath && !outcome.hadObjectErrors
+          ? await finishCopy(copyPath)
+          : copyPath,
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    if (!copyPath) {
+      throw new Error(
+        isCleared
+          ? `${message}\n"${database}" may be incomplete. There was no earlier data to put back.`
+          : message,
+        { cause: error },
+      )
+    }
+    const { restored, leftoverTables } = await putCopyBack(target, copyPath)
+    const added = leftoverTables.length
+      ? ` These tables were added and can be dropped: ${leftoverTables.join(', ')}.`
+      : ''
+    throw new Error(
+      `${message}\n${
+        restored
+          ? 'Your data is as it was before.'
+          : 'Your previous data could not be put back completely.'
+      }${added} A copy of it is at: ${copyPath}`,
+      { cause: error },
+    )
+  }
+}
+
+/**
+ * Redis and Valkey: save a copy, then clear the database and load a text
+ * backup. The keys are gone before the backup is known to load, and the copy is
+ * a snapshot that only a stopped server can take, so a failure says where it is.
+ */
+export async function replaceKeys(
+  target: Target,
+  backupPath: string,
+): Promise<{ result: RestoreResult; previousDataPath?: string }> {
+  const { engine, config, database } = target
+  const copyPath = await saveCopyBeforeRestore(target)
+  try {
+    const result = await engine.restore(config, backupPath, {
+      database,
+      createDatabase: false,
+      flush: true,
+    })
+    const outcome = classifyRestoreOutcome(result)
+    if (outcome.failed) throw new Error(restoreFailureMessage(result))
+    return {
+      result,
+      previousDataPath:
+        copyPath && !outcome.hadObjectErrors
+          ? await finishCopy(copyPath)
+          : copyPath,
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    throw new Error(
+      copyPath
+        ? `${message}\nYour previous keys may be gone. A copy of them is at: ${copyPath}\nTo put it back, stop "${config.name}" and restore that file.`
+        : message,
+      { cause: error },
+    )
   }
 }

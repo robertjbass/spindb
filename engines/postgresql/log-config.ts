@@ -1,6 +1,7 @@
 import { existsSync } from 'fs'
-import { readFile, writeFile } from 'fs/promises'
+import { chmod, readFile, stat, writeFile } from 'fs/promises'
 import { join } from 'path'
+import { replaceFile } from '../../core/replace-file'
 
 /**
  * Server log defaults SpinDB applies to every PostgreSQL data directory.
@@ -87,5 +88,12 @@ export async function ensurePostgresLogDefaults(
     POSTGRES_LOG_DEFAULTS,
     alsoSet,
   )
-  if (updated !== original) await writeFile(confPath, updated, 'utf8')
+  if (updated === original) return
+  const { mode } = await stat(confPath)
+  // In one step: on a full disk, writing in place would leave it empty.
+  await replaceFile(confPath, async (temporaryPath) => {
+    // Never readable by others, not even until the chmod.
+    await writeFile(temporaryPath, updated, { encoding: 'utf8', mode: 0o600 })
+    await chmod(temporaryPath, mode & 0o777)
+  })
 }

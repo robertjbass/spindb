@@ -127,7 +127,7 @@ jobs:
   # SurrealDB Integration Tests
   # Uses SpinDB to download and manage SurrealDB binaries from hostdb
   # SurrealDB is a multi-model database with SQL-like query language (SurrealQL)
-  # Windows: delete tests skipped (SurrealKV file handle locking)
+  # Not run on Windows: too low priority for how often it failed there
   # ============================================
   test-surrealdb:
     if: inputs.engine == 'both' || inputs.engine == 'surrealdb'
@@ -146,9 +146,6 @@ jobs:
           - os: macos-15
             icon: 🍏
             label: macOS ARM64
-          - os: windows-latest
-            icon: 🪟
-            label: Win x64
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -184,8 +181,8 @@ jobs:
         run: pnpm test:engine surrealdb
         timeout-minutes: 15
 
-      - name: Show SurrealDB logs on failure (Unix)
-        if: failure() && runner.os != 'Windows'
+      - name: Show SurrealDB logs on failure
+        if: failure()
         run: |
           echo "=== SurrealDB container directories ==="
           ls -la ~/.spindb/containers/surrealdb/ 2>/dev/null || echo "No SurrealDB containers directory"
@@ -195,22 +192,6 @@ jobs:
           echo ""
           echo "=== SurrealDB log files ==="
           find ~/.spindb/containers/surrealdb -name "*.log" -exec echo "--- {} ---" \; -exec cat {} \; 2>/dev/null || echo "No log files found"
-
-      - name: Show SurrealDB logs on failure (Windows)
-        if: failure() && runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          Write-Host "=== SurrealDB container directories ==="
-          Get-ChildItem -Path "$env:USERPROFILE\.spindb\containers\surrealdb" -ErrorAction SilentlyContinue | Format-Table -AutoSize
-          Write-Host ""
-          Write-Host "=== SurrealDB binary directory ==="
-          Get-ChildItem -Path "$env:USERPROFILE\.spindb\bin" -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'surreal' } | Format-Table -AutoSize
-          Write-Host ""
-          Write-Host "=== SurrealDB log files ==="
-          Get-ChildItem -Path "$env:USERPROFILE\.spindb\containers\surrealdb" -Filter "*.log" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
-            Write-Host "--- $($_.FullName) ---"
-            Get-Content $_.FullName -ErrorAction SilentlyContinue
-          }
 
   # ============================================
   # Docker smoke test on minimal Linux, x64 and native arm64

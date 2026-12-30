@@ -6,6 +6,7 @@ import { join } from 'path'
 import { containerManager } from '../../../core/container-manager'
 import { getMissingDependencies } from '../../../core/dependency-manager'
 import { platformService } from '../../../core/platform-service'
+import { processManager } from '../../../core/process-manager'
 import { previousDataLines } from '../../../engines/redis/cli-common'
 import { getEngine } from '../../../engines'
 import {
@@ -43,7 +44,9 @@ import {
   formatBytes,
 } from '../../ui/theme'
 import {
-  type Engine,
+  Engine,
+  isFileBasedEngine,
+  restoreCreatesDatabase,
   WHOLE_INSTANCE_RESTORE_ENGINES,
   type ContainerConfig,
 } from '../../../types'
@@ -55,6 +58,8 @@ import {
   tempDumpPathFor,
 } from '../../../core/temp-dump-cleanup'
 import { validateConnectionString } from './validators'
+import { assertDumpFitsDatabase } from '../../../core/dump-target'
+import { replaceDatabase, replaceKeys } from '../../../core/restore-safety'
 
 // Strip surrounding quotes from paths (handles drag-and-drop paths)
 function stripQuotes(path: string): string {
@@ -505,13 +510,35 @@ export async function handleRestoreForContainer(
   // Get existing databases in this container
   const existingDatabases = config.databases || [config.database]
 
-  // Redis uses numbered databases 0-15, so "create new" doesn't apply
-  const isRedis = config.engine === 'redis'
+  // They use numbered databases 0-15, so "create new" doesn't apply
+  const isRedis =
+    config.engine === Engine.Redis || config.engine === Engine.Valkey
   // One database per instance: nothing to choose, drop or create
   const isSingleDatabase =
     isRedis ||
     config.engine === 'libsql' ||
     WHOLE_INSTANCE_RESTORE_ENGINES.has(config.engine)
+
+  const engineName = config.engine
+  /** Refuse, before anything changes, a file that cannot or must not be used. */
+  async function checkRestoreFile(target: string): Promise<boolean> {
+    try {
+      engine.assertCompatibleBackup(format)
+      if (!isTempFile) {
+        await assertDumpFitsDatabase(backupPath, {
+          database: target,
+          engine: engineName,
+          format: format.format,
+        })
+      }
+      return true
+    } catch (error) {
+      console.log(uiError((error as Error).message))
+      if (isTempFile) removeTempDump(backupPath)
+      await pressEnterToContinue()
+      return false
+    }
+  }
 
   // Restore mode selection
   type RestoreMode = 'new' | 'replace' | '__back__'
@@ -579,6 +606,7 @@ export async function handleRestoreForContainer(
       return
     }
     databaseName = result
+    if (!(await checkRestoreFile(databaseName))) return
 
     // Create the new database
     const createDbSpinner = createSpinner(
@@ -586,7 +614,9 @@ export async function handleRestoreForContainer(
     )
     createDbSpinner.start()
     try {
-      await engine.createDatabase(config, databaseName)
+      if (!restoreCreatesDatabase(config.engine)) {
+        await engine.createDatabase(config, databaseName)
+      }
       createDbSpinner.succeed(`Database "${databaseName}" created`)
 
       // Update container config with new database
@@ -626,16 +656,28 @@ export async function handleRestoreForContainer(
       ])
       databaseName = selectedDb
     }
+    if (!(await checkRestoreFile(databaseName))) return
   }
 
   if (config.engine === 'libsql' && format.format !== 'binary') {
     await refuseLibsqlSqlDump(backupPath)
     return
   }
+  // A running server writes its old data over the snapshot when it stops.
   if (
-    config.engine === 'libsql' ||
-    WHOLE_INSTANCE_RESTORE_ENGINES.has(config.engine)
+    isRedis &&
+    format.format === 'rdb' &&
+    (await processManager.isRunning(containerName, { engine: config.engine }))
   ) {
+    console.log(
+      uiError(
+        `"${containerName}" must be stopped to restore an RDB snapshot. Run: spindb stop ${containerName}, then: spindb restore ${containerName} "${backupPath}"`,
+      ),
+    )
+    await pressEnterToContinue()
+    return
+  }
+  if (restoreMode === 'replace' && !(isRedis && format.format === 'text')) {
     const confirmed = await promptConfirm(
       overwriteQuestion(config, databaseName),
       false,
@@ -650,7 +692,7 @@ export async function handleRestoreForContainer(
 
   // For Redis .redis text files, ask about merge vs replace behavior
   let flushBeforeRestore = false
-  if (isRedis && format.format === 'redis') {
+  if (isRedis && format.format === 'text') {
     const { restoreBehavior } = await escapeablePrompt<{
       restoreBehavior: 'replace' | 'merge'
     }>([
@@ -680,12 +722,38 @@ export async function handleRestoreForContainer(
   restoreSpinner.start()
 
   try {
-    const result = await engine.restore(config, backupPath, {
-      database: databaseName,
-      flush: flushBeforeRestore,
-    })
+    const { result, previousDataPath } =
+      restoreMode === 'replace' && !isSingleDatabase
+        ? await replaceDatabase(
+            {
+              engine,
+              config,
+              // A file's own path is too long for the name of a folder.
+              database: isFileBasedEngine(config.engine)
+                ? containerName
+                : databaseName,
+            },
+            backupPath,
+          )
+        : flushBeforeRestore
+          ? await replaceKeys(
+              { engine, config, database: databaseName },
+              backupPath,
+            )
+          : {
+              result: await engine.restore(config, backupPath, {
+                database: databaseName,
+                createDatabase: false,
+              }),
+              previousDataPath: undefined,
+            }
+    if (previousDataPath) {
+      console.log()
+      console.log(chalk.gray(`  Previous data kept at: ${previousDataPath}`))
+    }
 
-    if (result.code === 0) {
+    const outcome = classifyRestoreOutcome(result)
+    if (!outcome.failed && !outcome.hadObjectErrors) {
       restoreSpinner.succeed('Restore completed successfully')
 
       const connectionString = engine.getConnectionString(config, databaseName)
@@ -708,7 +776,6 @@ export async function handleRestoreForContainer(
       }
       console.log()
     } else {
-      const outcome = classifyRestoreOutcome(result)
       restoreSpinner.warn(outcome.summary)
       const reportLines = outcome.hadObjectErrors
         ? restoreErrorReportLines(outcome.diagnostics, 10)
@@ -739,6 +806,7 @@ export async function handleRestoreForContainer(
     console.log(uiError(e.message))
     console.log()
   }
+  if (isTempFile) removeTempDump(backupPath)
 
   await pressEnterToContinue()
 }

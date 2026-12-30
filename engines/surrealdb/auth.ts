@@ -126,6 +126,8 @@ export function buildSurrealUserConnectionString(options: {
 }
 
 export function parseSurrealConnectionString(connectionString: string): {
+  /** What the `surreal` command connects to. Keeps TLS when the URL asks for it. */
+  endpoint: string
   host: string
   port: number
   username: string
@@ -148,9 +150,14 @@ export function parseSurrealConnectionString(connectionString: string): {
       ? decodeURIComponent(pathParts[1])
       : url.searchParams.get('db') || 'test'
 
+  const isSecure = url.protocol === 'https:' || url.protocol === 'wss:'
+  const host = url.hostname || '127.0.0.1'
+  const port = parseInt(url.port, 10) || (isSecure ? 443 : 8000)
+
   return {
-    host: url.hostname || '127.0.0.1',
-    port: parseInt(url.port, 10) || 8000,
+    endpoint: `${isSecure ? 'https' : 'http'}://${host}:${port}`,
+    host,
+    port,
     username,
     password,
     namespace,

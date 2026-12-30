@@ -48,16 +48,29 @@ FROM ubuntu:22.04
 # Prevent interactive prompts during apt install
 ENV DEBIAN_FRONTEND=noninteractive
 
+# apt-get update that waits out an archive mirror sync: until the sync ends the
+# mirror serves package lists that do not match their signed index, and apt
+# refuses them ("File has unexpected size"). Acquire::Retries does not cover it.
+RUN printf '%s\n' \
+    '#!/bin/sh' \
+    'for attempt in 1 2 3 4 5 6 7 8; do' \
+    '  apt-get update -o Acquire::Retries=3 -o APT::Update::Error-Mode=any && exit 0' \
+    '  rm -rf /var/lib/apt/lists/*' \
+    '  sleep 15' \
+    'done' \
+    'echo "The package lists were still inconsistent after 8 attempts" >&2' \
+    'exit 1' \
+    > /usr/local/bin/apt-update && chmod +x /usr/local/bin/apt-update
+
 # Install Node.js 22.x LTS and basic tools
-# Note: Acquire::Retries handles transient mirror sync failures
-RUN apt-get update -o Acquire::Retries=3 && apt-get install -y \
+RUN apt-update && apt-get install -y \
     curl \
     ca-certificates \
     gnupg \
     && mkdir -p /etc/apt/keyrings \
     && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg \
     && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" | tee /etc/apt/sources.list.d/nodesource.list \
-    && apt-get update -o Acquire::Retries=3 \
+    && apt-update \
     && apt-get install -y nodejs \
     && rm -rf /var/lib/apt/lists/*
 
@@ -72,7 +85,7 @@ RUN apt-get update -o Acquire::Retries=3 && apt-get install -y \
 # locales: needed for PostgreSQL locale configuration (en_US.UTF-8)
 # sudo: needed for non-root user to run privileged commands
 # lsof: needed by SpinDB's findProcessByPort() to detect running database processes
-RUN apt-get update -o Acquire::Retries=3 && apt-get install -y \
+RUN apt-update && apt-get install -y \
     git \
     procps \
     jq \

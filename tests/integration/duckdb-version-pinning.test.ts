@@ -3,10 +3,10 @@ import assert from 'node:assert/strict'
 import { constants, existsSync } from 'fs'
 import {
   copyFile,
+  cp,
   mkdir,
   mkdtemp,
   readFile,
-  rename,
   rm,
   writeFile,
 } from 'fs/promises'
@@ -88,6 +88,7 @@ for (const [oldVersion, newVersion] of [
           await writeFile(configPath, JSON.stringify(config))
         }
 
+        let spindbHome = root
         async function cli(
           ...args: string[]
         ): Promise<Record<string, unknown>> {
@@ -96,7 +97,7 @@ for (const [oldVersion, newVersion] of [
             ['--import', 'tsx', 'cli/bin.ts', ...args, '--json'],
             {
               cwd: repo,
-              env: { ...process.env, SPINDB_HOME: root },
+              env: { ...process.env, SPINDB_HOME: spindbHome },
               timeout: 60_000,
             },
           )
@@ -213,8 +214,27 @@ for (const [oldVersion, newVersion] of [
           /42/,
         )
 
-        const oldInstall = join(root, 'bin', installs[0].directory)
-        await rename(oldInstall, `${oldInstall}-unavailable`)
+        // The same containers in a home where the old version was never
+        // installed. Renaming the install away instead races Windows, which
+        // can still hold a handle on the binary that just ran.
+        const homeWithoutOld = join(root, 'home-without-old')
+        const newBinary = join('bin', installs[1].directory, 'bin', executable)
+        await mkdir(dirname(join(homeWithoutOld, newBinary)), {
+          recursive: true,
+        })
+        await copyFile(
+          join(root, newBinary),
+          join(homeWithoutOld, newBinary),
+          constants.COPYFILE_FICLONE,
+        )
+        await copyFile(
+          join(root, 'config.json'),
+          join(homeWithoutOld, 'config.json'),
+        )
+        await cp(join(root, 'containers'), join(homeWithoutOld, 'containers'), {
+          recursive: true,
+        })
+        spindbHome = homeWithoutOld
         await assert.rejects(
           () => cli('query', 'old', 'SELECT 1'),
           (error: unknown) => {
@@ -237,7 +257,13 @@ for (const [oldVersion, newVersion] of [
         )
         await assertRuntime('new', newVersion)
       } finally {
-        await rm(root, { recursive: true, force: true })
+        // Windows can keep a binary locked briefly after its process exits.
+        // Node retries only lock errors here, and still throws if they last.
+        await rm(root, {
+          recursive: true,
+          force: true,
+          maxRetries: platform === 'win32' ? 10 : 0,
+        })
       }
     },
   )

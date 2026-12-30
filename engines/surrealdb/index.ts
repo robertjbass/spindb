@@ -893,11 +893,11 @@ export class SurrealDBEngine extends BaseEngine {
       )
     }
 
-    const { host, port, username, password, namespace, database, authLevel } =
+    const { endpoint, username, password, namespace, database, authLevel } =
       parsed
 
     logDebug(
-      `Connecting to remote SurrealDB at ${host}:${port} (ns: ${namespace}, db: ${database}, authLevel: ${authLevel})`,
+      `Connecting to remote SurrealDB at ${endpoint} (ns: ${namespace}, db: ${database}, authLevel: ${authLevel})`,
     )
 
     // For remote dump, we need a local surreal binary
@@ -919,7 +919,7 @@ export class SurrealDBEngine extends BaseEngine {
         [
           'export',
           '--endpoint',
-          `http://${host}:${port}`,
+          endpoint,
           '--ns',
           namespace,
           '--db',

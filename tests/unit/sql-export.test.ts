@@ -5,6 +5,7 @@ import {
   withoutDatabaseName as cockroachStatement,
 } from '../../engines/cockroachdb/backup'
 import {
+  dumpDatabaseAsSql,
   orderByDependency,
   referencedNames,
   withoutDatabaseName as clickhouseStatement,
@@ -95,5 +96,58 @@ describe('CockroachDB and ClickHouse SQL export', () => {
       ),
       ['a', 'b'],
     )
+  })
+
+  it('does not write the rows of a ClickHouse view that another table keeps', async () => {
+    const tables = [
+      [
+        'mv',
+        'MaterializedView',
+        'CREATE MATERIALIZED VIEW shop.mv TO shop.z AS SELECT x FROM shop.src',
+      ],
+      ['src', 'MergeTree', 'CREATE TABLE shop.src (`x` Int8)'],
+      ['z', 'MergeTree', 'CREATE TABLE shop.z (`x` Int8)'],
+    ].map(([name, engine, create_table_query]) =>
+      JSON.stringify({ name, engine, create_table_query, uuid: name }),
+    )
+    const { sql } = await dumpDatabaseAsSql(
+      async (query) =>
+        query.includes('system.tables')
+          ? tables.join('\n')
+          : 'INSERT INTO table (`x`) VALUES (1);\n',
+      'shop',
+    )
+    assert.deepEqual(
+      sql.match(/^(?:CREATE|INSERT INTO) .*?(?= \()|^CREATE MAT.*/gm),
+      [
+        'CREATE TABLE src',
+        'INSERT INTO `src`',
+        'CREATE TABLE z',
+        'INSERT INTO `z`',
+        'CREATE MATERIALIZED VIEW mv TO z AS SELECT x FROM src;',
+      ],
+    )
+  })
+
+  it('names the ClickHouse table whatever insert settings the user has', async () => {
+    for (const start of [
+      'INSERT INTO table (`x`) VALUES',
+      'INSERT INTO table VALUES',
+      'REPLACE INTO `my t` VALUES',
+      'INSERT INTO other (x) VALUES',
+    ]) {
+      const { sql } = await dumpDatabaseAsSql(
+        async (query) =>
+          query.includes('system.tables')
+            ? '{"name":"a","engine":"Log","create_table_query":"CREATE TABLE a (`x` String)","uuid":"a"}'
+            : `${start} ('INSERT INTO table (');\n`,
+        'shop',
+      )
+      const insert = sql.split('\n').find((line) => / INTO /.test(line))
+      assert.match(
+        insert!,
+        /^INSERT INTO `a` (\(`?x`?\) )?VALUES \('INSERT INTO table \('\);$/,
+      )
+    }
   })
 })
