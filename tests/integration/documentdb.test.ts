@@ -110,10 +110,14 @@ test(
     }
     async function cli(...args: string[]): Promise<Record<string, unknown>> {
       const result = await invoke([...args, '--json'])
+      const reported = result.stdout
+        .replace(/(mongodb:\/\/)[^\s@]*@/g, '$1')
+        .trim()
+        .slice(0, 1000)
       assert.equal(
         result.code,
         0,
-        `${args[0]} failed; inspect the disposable fixture at ${home}`,
+        `${args[0]} failed (fixture ${home}): ${reported}`,
       )
       const output = JSON.parse(result.stdout) as Record<string, unknown>
       assert.notEqual(output.success, false, `${args[0]} returned failure`)
@@ -323,7 +327,8 @@ test(
         'db.rows.updateOne({_id:"persisted"},{$set:{value:99}})',
       )
       await assertRow('source')
-      await cli('branch', 'reset', 'branch', '--force')
+      const reset = await cli('branch', 'reset', 'branch', '--force')
+      assert.equal(reset.started, true, String(reset.warning))
       await assertRow('branch')
       await cli(
         'query',

@@ -14,10 +14,27 @@ import { getEngine, listEngines } from '../../engines'
 import { platformService } from '../../core/platform-service'
 import { supportsDocumentDBPlatform } from '../../engines/documentdb/binary-urls'
 import { Arch, Engine, Platform } from '../../types'
+import { describeFailedStart } from '../../engines/documentdb'
 import {
   DocumentDBNativeRuntime,
   verifyDocumentDBBundle,
 } from '../../engines/documentdb/native-runtime'
+
+describe('DocumentDB failed start message', () => {
+  it('gives the reason without the credentials of the client URI', () => {
+    const message = describeFailedStart({
+      port: 27020,
+      listening: true,
+      lastPingError:
+        'connect failed:\n mongodb://spindb:s3cret@127.0.0.1:27020/admin refused',
+    })
+    assert.match(
+      message,
+      /last check: connect failed: mongodb:\/\/127\.0\.0\.1/,
+    )
+    assert.doesNotMatch(message, /s3cret/)
+  })
+})
 
 describe('DocumentDB exact bundle validation', () => {
   it('refuses absent provenance instead of assigning the current default', async () => {
