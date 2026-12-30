@@ -7,6 +7,7 @@
  * - Clone mode (--as flag): Creates a new database with remote data
  */
 
+import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
 import { existsSync } from 'fs'
@@ -294,8 +295,14 @@ export class PullManager {
     options: PullOptions,
   ): Promise<PullResult> {
     const backupDatabase = `${targetDatabase}_${timestamp}`
-    const tempOriginalDump = join(tmpdir(), `spindb-orig-${timestamp}.dump`)
-    const tempRemoteDump = join(tmpdir(), `spindb-remote-${timestamp}.dump`)
+    const tempOriginalDump = join(
+      tmpdir(),
+      `spindb-orig-${timestamp}-${randomUUID()}.dump`,
+    )
+    const tempRemoteDump = join(
+      tmpdir(),
+      `spindb-remote-${timestamp}-${randomUUID()}.dump`,
+    )
     // A termination mid-dump skips the transaction rollbacks that delete this
     // file, so it is registered for removal on SIGTERM/SIGINT/SIGHUP too.
     //
@@ -440,6 +447,11 @@ export class PullManager {
         `loading remote data into "${targetDatabase}"`,
       )
 
+      const warnings = await engine.copyRemoteStoredCode(config, {
+        fromUrl: options.fromUrl,
+        database: targetDatabase,
+      })
+
       // Step 9: Cleanup the remote dump. The original's dump stays until the
       // post-script is done, because a failing script rolls back too.
       try {
@@ -500,6 +512,7 @@ export class PullManager {
         excludedTableData: options.excludeTableData?.length
           ? options.excludeTableData
           : undefined,
+        ...(warnings.length > 0 ? { warnings } : {}),
         message: keepBackup
           ? `Pulled remote data into "${targetDatabase}", backup at "${backupDatabase}"`
           : `Pulled remote data into "${targetDatabase}"`,
@@ -524,7 +537,10 @@ export class PullManager {
     options: PullOptions,
   ): Promise<PullResult> {
     const timestamp = this.generateTimestamp()
-    const tempRemoteDump = join(tmpdir(), `spindb-remote-${timestamp}.dump`)
+    const tempRemoteDump = join(
+      tmpdir(),
+      `spindb-remote-${timestamp}-${randomUUID()}.dump`,
+    )
     // A termination mid-dump skips the transaction rollbacks that delete this
     // file, so it is registered for removal on SIGTERM/SIGINT/SIGHUP too.
     registerTempDump(tempRemoteDump)
@@ -641,6 +657,11 @@ export class PullManager {
         `loading remote data into "${targetDatabase}"`,
       )
 
+      const warnings = await engine.copyRemoteStoredCode(config, {
+        fromUrl: options.fromUrl,
+        database: targetDatabase,
+      })
+
       // Step 5: Cleanup
       try {
         await rm(tempRemoteDump, { recursive: true, force: true })
@@ -682,6 +703,7 @@ export class PullManager {
         excludedTableData: options.excludeTableData?.length
           ? options.excludeTableData
           : undefined,
+        ...(warnings.length > 0 ? { warnings } : {}),
         message: `Cloned remote data into new database "${targetDatabase}"`,
       }
     }).catch((error: unknown) => {

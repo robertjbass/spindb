@@ -1,4 +1,5 @@
 import type { ChildProcess } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
@@ -51,7 +52,10 @@ const DUMP_PREFIX = 'spindb-dump-'
  */
 export function tempDumpPathFor(extension: string): string {
   const suffix = extension === '.dump' ? '' : extension
-  return join(tmpdir(), `${DUMP_PREFIX}${Date.now()}.dump${suffix}`)
+  return join(
+    tmpdir(),
+    `${DUMP_PREFIX}${Date.now()}-${randomUUID().slice(0, 8)}.dump${suffix}`,
+  )
 }
 
 /** The dump and the files engines write beside it (libSQL, TypeDB). */

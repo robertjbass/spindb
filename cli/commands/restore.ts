@@ -113,6 +113,7 @@ export const restoreCommand = new Command('restore')
       // choose one (a `mysql://` source can be MySQL or MariaDB). Surfaced in
       // --json so a conversion is visible to a script, not just to a reader.
       let remoteSource: RemoteDumpSourceInfo | undefined
+      let warnings: string[] = []
       let conversion: RestoreResult['conversion']
       // Whether --pre-sql ran, and how the restore itself turned out. Both are
       // reported in --json.
@@ -1103,6 +1104,18 @@ export const restoreCommand = new Command('restore')
           // Restore succeeded - commit transaction (clear rollback actions)
           tx.commit()
 
+          if (options.fromUrl) {
+            warnings = await engine.copyRemoteStoredCode(config, {
+              fromUrl: options.fromUrl,
+              database: databaseName,
+            })
+            if (!options.json) {
+              for (const warning of warnings) {
+                console.log(chalk.yellow(`  ${warning}`))
+              }
+            }
+          }
+
           // Only a complete restore retires the copies before this one.
           if (
             previousDataPath &&
@@ -1156,6 +1169,7 @@ export const restoreCommand = new Command('restore')
               format: format.description,
               sourceType: options.fromUrl ? 'remote' : 'file',
               ...(remoteSource ? { remoteSource } : {}),
+              ...(warnings.length > 0 ? { warnings } : {}),
               ...(conversion ? { rewrites: conversion.rewrites } : {}),
               ...(preSqlApplied ? { preSqlApplied: true } : {}),
               ...(previousDataPath ? { previousDataPath } : {}),

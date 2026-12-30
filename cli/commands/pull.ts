@@ -210,6 +210,9 @@ export const pullCommand = new Command('pull')
               `  ${chalk.dim('Schema-only:')} ${result.excludedTableData.join(', ')}`,
             )
           }
+          for (const warning of result.warnings ?? []) {
+            console.log(chalk.yellow(`  ${warning}`))
+          }
           console.log('')
 
           if (result.mode === 'replace') {
