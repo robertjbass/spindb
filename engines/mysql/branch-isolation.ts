@@ -11,7 +11,7 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join, resolve, sep } from 'node:path'
 
 type PersistedVariable = {
@@ -90,55 +90,165 @@ export function isExternalFile(file: string, dataDir: string): boolean {
   return !path.startsWith(resolve(dataDir) + sep)
 }
 
+// InnoDB's page format, from its fil0types.h, fsp0fsp.h and page0types.h.
+const PAGE_TYPE = 24
+const PAGE_TYPE_INDEX = 17855
+const SPACE_FLAGS = 54
+const ENCRYPTED = 1 << 13
+const EXTENT_LIST = 150
+const RECORD_FORMAT = 42
+const PAGE_LEVEL = 64
+const INDEX_ID = 66
+const INFIMUM = 99
+const SUPREMUM = 112
+const OWN_NAME = 'mysql.ibd'
+
 /**
- * The InnoDB file names in the data dictionary (`mysql.ibd`), read from the
- * records of the unique index on `tablespace_files.file_name`. Such a record is
- * - the name's length: one byte, or two (low byte first) from 128 on
- * - flags: 0x20 is a deleted record, the low four bits are at most 8
- * - two bytes of position and type: the first is below 0x20, since a page holds
- *   at most 8191 records, and the type (the low three bits) is 0 for a row
- * - a two-byte pointer, the name, and an eight-byte tablespace id
+ * The tablespace files that MySQL's data dictionary (`mysql.ibd`) lists, or
+ * null when it cannot be read this way: it is encrypted, or not in the format
+ * of MySQL 8.0 to 9.x.
  *
- * No byte of a name is below 0x20, so nothing inside a name passes as the
- * position and a name has exactly one possible length.
+ * They come from the unique index on `tablespace_files (file_name, id)`. Its
+ * pages are read record by record along the chain that InnoDB follows, so what
+ * a dropped table leaves in free space or on a freed page is never seen.
  */
-export function dictionaryFileNames(dictionary: Buffer): string[] {
-  const names: string[] = []
-  const HEADER = 5
-  const MAX_LENGTH = 512 * 3
-  for (
-    let dot = dictionary.indexOf('.ib');
-    dot !== -1;
-    dot = dictionary.indexOf('.ib', dot + 1)
-  ) {
-    const end = dot + 4
-    // The high half of the id is zero, which rules out most other text.
-    if (end + 8 > dictionary.length || dictionary.readUInt32BE(end) !== 0) {
+export function dictionaryFileNames(dictionary: Buffer): string[] | null {
+  if (dictionary.length < SPACE_FLAGS + 4) return null
+  const flags = dictionary.readUInt32BE(SPACE_FLAGS)
+  const sizeCode = (flags >> 6) & 0xf
+  const pageSize = sizeCode === 0 ? 16384 : 512 << sizeCode
+  if (flags & ENCRYPTED || pageSize < 4096 || pageSize > 65536) return null
+  const extentPages = Math.max(64, (1024 * 1024) / pageSize)
+  const extentBytes = 24 + extentPages / 4
+
+  // Two bits for every page, kept in the first page of each `pageSize` pages.
+  const isFree = (page: number): boolean => {
+    const inGroup = page % pageSize
+    const bit = (inGroup % extentPages) * 2
+    const extent =
+      (page - inGroup) * pageSize +
+      EXTENT_LIST +
+      Math.floor(inGroup / extentPages) * extentBytes
+    return (dictionary[extent + 24 + (bit >> 3)] & (1 << (bit & 7))) !== 0
+  }
+
+  const indexes = new Map<string, string[]>()
+  const pages = Math.floor(dictionary.length / pageSize)
+  for (let number = 0; number < pages; number++) {
+    const start = number * pageSize
+    const page = dictionary.subarray(start, start + pageSize)
+    if (
+      page.readUInt16BE(PAGE_TYPE) !== PAGE_TYPE_INDEX ||
+      page.readUInt16BE(PAGE_LEVEL) !== 0 ||
+      (page.readUInt16BE(RECORD_FORMAT) & 0x8000) === 0 ||
+      isFree(number)
+    ) {
       continue
     }
-    let start = dot
-    while (start > 0 && dictionary[start - 1] >= 0x20) start--
-    // The pointer before the name can hold any byte, so the name may start
-    // after the first byte found above, never before it.
-    for (let at = start; at < dot && at < start + HEADER; at++) {
-      const length = end - at
-      const flags = at - HEADER
-      if (flags < 2 || length > MAX_LENGTH) continue
-      const isLength =
-        length < 128
-          ? dictionary[flags - 1] === length
-          : dictionary[flags - 1] === (0x80 | (length >> 8)) &&
-            dictionary[flags - 2] === (length & 0xff)
-      const isRow =
-        (dictionary[flags] & 0xd0) === 0 &&
-        (dictionary[flags] & 0x0f) <= 8 &&
-        dictionary[flags + 1] < 0x20 &&
-        (dictionary[flags + 2] & 0x07) === 0
-      if (!isLength || !isRow || dictionary[flags] & 0x20) continue
-      names.push(dictionary.toString('utf8', at, end))
+    const index = page.toString('hex', INDEX_ID, INDEX_ID + 8)
+    const names = indexes.get(index) ?? []
+    indexes.set(index, names)
+
+    // Every record holds the distance to the next one, modulo 64 KiB. The
+    // chain ends at the supremum; the page's record count bounds a damaged one.
+    let at = INFIMUM
+    let left = page.readUInt16BE(RECORD_FORMAT) & 0x7fff
+    for (;;) {
+      at = (at + page.readUInt16BE(at - 2)) % 65536
+      if (at === SUPREMUM) break
+      if (at < SUPREMUM || at >= pageSize || --left < 0) return null
+      if (page[at - 5] & 0x20) continue // deleted
+      const low = page[at - 6]
+      const length = low < 128 ? low : ((low & 0x3f) << 8) | page[at - 7]
+      names.push(page.toString('utf8', at, Math.min(at + length, pageSize)))
     }
   }
-  return names
+  return [...indexes.values()].find((names) => names.includes(OWN_NAME)) ?? null
+}
+
+const LOG_BLOCK = 512
+const LOG_FILE_HEADER = 4 * LOG_BLOCK
+const LOG_BLOCK_START = 12
+
+/** The redo log: `#innodb_redo/#ib_redoN` from 8.0.30 on, `ib_logfileN` before. */
+async function redoLogFiles(dataDir: string): Promise<string[]> {
+  for (const [folder, pattern] of [
+    [join(dataDir, '#innodb_redo'), /^#ib_redo\d+$/],
+    [dataDir, /^ib_logfile\d+$/],
+  ] as const) {
+    const entries = await readdir(folder).catch((): string[] => [])
+    const files = entries.filter((name) => pattern.test(name))
+    if (files.length > 0) return files.map((name) => join(folder, name))
+  }
+  return []
+}
+
+/**
+ * Whether a stopped server shut down cleanly: nothing was logged after the
+ * newest checkpoint. That is what InnoDB looks for to decide on a recovery.
+ * False when it cannot be told.
+ */
+export async function wasShutDownCleanly(dataDir: string): Promise<boolean> {
+  let checkpoint = 0n
+  const blockEnds = new Map<number, number>()
+  for (const path of await redoLogFiles(dataDir)) {
+    const log = await readFile(path)
+    if (log.length < LOG_FILE_HEADER) return false
+    for (const block of [1, 3]) {
+      const position = log.readBigUInt64BE(block * LOG_BLOCK + 8)
+      if (position > checkpoint) checkpoint = position
+    }
+    for (
+      let block = LOG_FILE_HEADER;
+      block + LOG_BLOCK <= log.length;
+      block += LOG_BLOCK
+    ) {
+      const number = log.readUInt32BE(block) & 0x3fffffff
+      blockEnds.set(number, log.readUInt16BE(block + 4) & 0x7fff)
+    }
+  }
+  if (checkpoint === 0n) return false
+  // A block's number comes from its log position, and wraps at 2^30.
+  const number = (offset: bigint) =>
+    Number((checkpoint / 512n + offset) % (1n << 30n)) + 1
+  const end = blockEnds.get(number(0n)) ?? LOG_BLOCK_START
+  return (
+    end <= Math.max(Number(checkpoint % 512n), LOG_BLOCK_START) &&
+    !blockEnds.has(number(1n))
+  )
+}
+
+/**
+ * The tablespace files that a redo log names, or null when it is encrypted or
+ * compressed. Creating a file logs a two-byte length, the name and a zero byte.
+ */
+export function redoLogFileNames(log: Buffer): string[] | null {
+  // Each block has a 12-byte header and a 4-byte trailer around its content.
+  const content: Buffer[] = []
+  for (
+    let block = LOG_FILE_HEADER;
+    block + LOG_BLOCK <= log.length;
+    block += LOG_BLOCK
+  ) {
+    if (log.readUInt16BE(block + 4) & 0x8000) return null
+    content.push(log.subarray(block + LOG_BLOCK_START, block + LOG_BLOCK - 4))
+  }
+  const records = Buffer.concat(content)
+  const names = new Set<string>()
+  for (
+    let dot = records.indexOf('.ib');
+    dot !== -1;
+    dot = records.indexOf('.ib', dot + 1)
+  ) {
+    const end = dot + 4
+    if (records[end] !== 0) continue
+    for (let at = dot - 1; at >= 2 && dot - at < 4096; at--) {
+      if (records.readUInt16BE(at - 2) === end - at + 1) {
+        names.add(records.toString('utf8', at, end))
+      }
+    }
+  }
+  return [...names]
 }
 
 /**
@@ -150,17 +260,41 @@ export function dictionaryFileNames(dictionary: Buffer): string[] {
 export async function findExternalFile(
   dataDir: string,
 ): Promise<string | null> {
+  const path = join(dataDir, 'mysql.ibd')
+  let dictionary: Buffer
   try {
-    const dictionary = await readFile(join(dataDir, 'mysql.ibd'))
-    return (
-      dictionaryFileNames(dictionary).find((name) =>
-        isExternalFile(name, dataDir),
-      ) ?? null
-    )
+    dictionary = await readFile(path)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
     throw error
   }
+  const names = dictionaryFileNames(dictionary)
+  const isOutside = (name: string) => isExternalFile(name, dataDir)
+  const external = names?.find(isOutside)
+  if (external) return external
+
+  const clean = await wasShutDownCleanly(dataDir)
+  const stopOnce =
+    'Start the database and stop it normally once, then try again.'
+  if (!names) {
+    throw new Error(
+      `Cannot tell whether this database keeps files outside its data directory, which a copy would share with the original: ${path} is encrypted, damaged or in an unknown format. ${clean ? 'Nothing was copied.' : stopOnce}`,
+    )
+  }
+  if (clean) return null
+
+  // After a crash the newest tables can be in the redo log only, and the copy
+  // would open their files when it recovers. The whole log is read: a
+  // checkpoint can fall between a file's creation and its dictionary entry.
+  for (const log of await redoLogFiles(dataDir)) {
+    const logged = redoLogFileNames(await readFile(log))
+    const file = logged?.find(isOutside)
+    if (logged && !file) continue
+    throw new Error(
+      `This database did not shut down cleanly, and its redo log ${file ? `names ${file}, which is outside its data directory` : 'is encrypted or compressed, so its files are not known'}. A copy could change the original's files. ${stopOnce}`,
+    )
+  }
+  return null
 }
 
 /** Throws when a copy of this data directory could not be isolated. */

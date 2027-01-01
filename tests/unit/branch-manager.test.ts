@@ -404,70 +404,142 @@ describe('copied MySQL-family data directories', () => {
     }
   })
 
+  // A mysql.ibd of two pages in the format of mysqld 8.0 to 9.x: the file
+  // header, then one index page. `linked: false` leaves a record's bytes in
+  // the page but out of its chain, as InnoDB does with a dropped table.
+  const mysqlDictionary = (
+    records: Array<{ name: string; deleted?: boolean; linked?: boolean }>,
+    options: { freed?: boolean; encrypted?: boolean } = {},
+  ): Buffer => {
+    const PAGE = 16384
+    const file = Buffer.alloc(2 * PAGE)
+    file.writeUInt32BE(options.encrypted ? 1 << 13 : 0, 54)
+    file[150 + 24] = options.freed ? 0b0100 : 0
+    const page = file.subarray(PAGE)
+    page.writeUInt16BE(17855, 24)
+    page.writeUInt16BE(0x8000 | (2 + records.length), 42)
+    page[73] = 7
+    let previous = 99
+    let free = 120
+    for (const { name, deleted, linked = true } of records) {
+      const text = Buffer.from(name)
+      const at = free + 7
+      page[at - 7] = text.length & 0xff
+      page[at - 6] = text.length < 128 ? text.length : 0x80 | (text.length >> 8)
+      page[at - 5] = deleted ? 0x20 : 0
+      text.copy(page, at)
+      free = at + text.length + 8
+      if (!linked) continue
+      page.writeUInt16BE(at - previous, previous - 2)
+      previous = at
+    }
+    page.writeUInt16BE((112 - previous) & 0xffff, previous - 2)
+    return file
+  }
+  const own = { name: 'mysql.ibd' }
+
   it('finds a MySQL file that the data dictionary places elsewhere', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'spindb-isolation-'))
-    // Records as mysqld 8.0 and 9.7 write them: length, flags, position and
-    // type, pointer, name, tablespace id.
-    const record = (name: string, flags = 0, pointer = [0, 0xda]) => {
-      const { length } = name
-      return Buffer.concat([
-        Buffer.from(
-          length < 128 ? [length] : [length & 0xff, 0x80 | (length >> 8)],
-        ),
-        Buffer.from([flags, 0, 0x48, ...pointer]),
-        Buffer.from(name),
-        Buffer.from([0, 0, 0, 0, 0, 0, 0, 3]),
-      ])
+    const find = async (...args: Parameters<typeof mysqlDictionary>) => {
+      await writeFile(join(dir, 'mysql.ibd'), mysqlDictionary(...args))
+      return findExternalFile(dir)
     }
-    const dictionary = (...records: Buffer[]) =>
-      writeFile(
-        join(dir, 'mysql.ibd'),
-        Buffer.concat([Buffer.alloc(9), ...records]),
-      )
-    const inside = record('./sys/sys_config.ibd')
+    const outside = { name: '/mnt/fast\tdisk/app/t.ibd' }
     try {
       assert.equal(await findExternalFile(dir), null)
-      await dictionary(inside, record('./app/t#p#p0.ibd'))
-      assert.equal(await findExternalFile(dir), null)
-      await dictionary(inside, record('/mnt/old/t.ibd', 0x20))
-      assert.equal(await findExternalFile(dir), null, 'a deleted record')
-      // Dropped tables never count, whatever their names look like.
-      await dictionary(
-        inside,
-        ...Array.from({ length: 400 }, (_, i) =>
-          record(`/mnt/${'x'.repeat(i)}/t.ibd`, 0x20 | (i % 9)),
-        ),
+      assert.equal(await find([own, { name: './app/t#p#p0.ibd' }]), null)
+      assert.equal(await find([own, outside]), outside.name)
+      assert.equal(
+        await find([{ name: '../elsewhere/u.ibu' }, own]),
+        '../elsewhere/u.ibu',
       )
-      assert.equal(await findExternalFile(dir), null, 'many deleted records')
-      await dictionary(inside, record('/mnt/fast disk/app/t.ibd'), inside)
-      assert.equal(await findExternalFile(dir), '/mnt/fast disk/app/t.ibd')
-      await dictionary(inside, record('../elsewhere/u.ibu'), inside)
-      assert.equal(await findExternalFile(dir), '../elsewhere/u.ibu')
+      // A dropped table never counts, wherever its bytes remain.
+      assert.equal(await find([{ ...outside, deleted: true }, own]), null)
+      assert.equal(await find([own, { ...outside, linked: false }]), null)
+      // Nothing can be said about a dictionary that cannot be read.
+      await assert.rejects(find([own], { encrypted: true }), /Cannot tell/)
+      await assert.rejects(find([own], { freed: true }), /Cannot tell/)
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
   })
 
-  it('reads a MySQL file name of any length and any repeated character', () => {
-    for (const fill of [' ', '0', 'P', 'x', '\x7f']) {
-      for (const pointer of [
-        [0, 0xda],
-        [0x78, 0x78],
-      ]) {
-        for (let length = 5; length <= 512; length++) {
-          const name = `/${fill.repeat(length - 5)}.ibd`
-          const header =
-            length < 128 ? [length] : [length & 0xff, 0x80 | (length >> 8)]
-          const row = (flags: number) =>
-            Buffer.concat([
-              Buffer.from([0, 0, ...header, flags, 0, 0x48, ...pointer]),
-              Buffer.from(name),
-              Buffer.from([0, 0, 0, 0, 0, 0, 0, 3]),
-            ])
-          assert.deepEqual(dictionaryFileNames(row(0)), [name])
-          assert.deepEqual(dictionaryFileNames(row(0x20)), [])
-        }
+  it('refuses a MySQL dictionary with a damaged record chain', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'spindb-isolation-'))
+    try {
+      // The last record leads to itself, back to the first, or off the page.
+      for (const next of [0, 0x10000 - 24, 16000]) {
+        const file = mysqlDictionary([own, { name: './app/t.ibd' }])
+        file.writeUInt16BE(next, 16384 + 120 + 7 + 9 + 8 + 7 - 2)
+        assert.equal(dictionaryFileNames(file), null, String(next))
+        await writeFile(join(dir, 'mysql.ibd'), file)
+        await assert.rejects(findExternalFile(dir), /Cannot tell/)
       }
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('finds a MySQL file that only the redo log names after a crash', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'spindb-isolation-'))
+    // One redo log file whose first block starts at log position 8192. The
+    // records after `checkpoint` bytes of it are still to be applied.
+    const redoLog = async (options: {
+      name: string
+      before?: number
+      checkpoint?: number
+      encrypted?: boolean
+    }) => {
+      const { name, before = 0, checkpoint = 0, encrypted } = options
+      const text = Buffer.from(name)
+      const records = Buffer.alloc(before + 2 + text.length + 1)
+      records.writeUInt16BE(text.length + 1, before)
+      text.copy(records, before + 2)
+      const blocks = Math.ceil(records.length / 496)
+      const file = Buffer.alloc(2048 + (blocks + 1) * 512)
+      file.writeBigUInt64BE(BigInt(8192 + 12 + checkpoint), 512 + 8)
+      for (let i = 0; i < blocks; i++) {
+        const content = records.subarray(i * 496, (i + 1) * 496)
+        const block = file.subarray(2048 + i * 512)
+        const length = content.length === 496 ? 512 : 12 + content.length
+        block.writeUInt32BE(17 + i, 0)
+        block.writeUInt16BE(length | (encrypted ? 0x8000 : 0), 4)
+        content.copy(block, 12)
+      }
+      await writeFile(join(dir, '#innodb_redo', '#ib_redo3'), file)
+      return records.length
+    }
+    try {
+      await mkdir(join(dir, '#innodb_redo'))
+      await writeFile(join(dir, 'mysql.ibd'), mysqlDictionary([own]))
+      const name = '/mnt/fast disk/app/t.ibd'
+      // 480: the name continues in the next block.
+      for (const before of [0, 480]) {
+        const end = await redoLog({ name, before })
+        await assert.rejects(
+          findExternalFile(dir),
+          /redo log names \/mnt\/fast/,
+        )
+        if (before > 0) continue
+        await redoLog({ name, checkpoint: end })
+        assert.equal(await findExternalFile(dir), null, 'a clean shutdown')
+      }
+      await redoLog({ name: './app/t.ibd' })
+      assert.equal(await findExternalFile(dir), null, 'an ordinary crash')
+      await redoLog({ name, encrypted: true })
+      await assert.rejects(findExternalFile(dir), /encrypted or compressed/)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('reads a MySQL file name of any length', () => {
+    for (let length = 5; length <= 1536; length++) {
+      const name = `/${'x'.repeat(length - 5)}.ibd`
+      assert.deepEqual(dictionaryFileNames(mysqlDictionary([{ name }, own])), [
+        name,
+        own.name,
+      ])
     }
   })
 
