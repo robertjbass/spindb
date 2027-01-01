@@ -8,6 +8,7 @@ import {
   removeReplicaConnections,
 } from '../../engines/mariadb/branch-isolation'
 import {
+  dictionaryFileNames,
   findExternalFile,
   setPersistedVariables,
 } from '../../engines/mysql/branch-isolation'
@@ -405,14 +406,15 @@ describe('copied MySQL-family data directories', () => {
 
   it('finds a MySQL file that the data dictionary places elsewhere', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'spindb-isolation-'))
-    // Records as mysqld 8.0 and 9.7 write them.
-    const record = (name: string, flags = 0) => {
+    // Records as mysqld 8.0 and 9.7 write them: length, flags, position and
+    // type, pointer, name, tablespace id.
+    const record = (name: string, flags = 0, pointer = [0, 0xda]) => {
       const { length } = name
       return Buffer.concat([
         Buffer.from(
           length < 128 ? [length] : [length & 0xff, 0x80 | (length >> 8)],
         ),
-        Buffer.from([flags, 0, 0x48, 0, 0xda]),
+        Buffer.from([flags, 0, 0x48, ...pointer]),
         Buffer.from(name),
         Buffer.from([0, 0, 0, 0, 0, 0, 0, 3]),
       ])
@@ -429,16 +431,43 @@ describe('copied MySQL-family data directories', () => {
       assert.equal(await findExternalFile(dir), null)
       await dictionary(inside, record('/mnt/old/t.ibd', 0x20))
       assert.equal(await findExternalFile(dir), null, 'a deleted record')
-      for (const name of [
-        '/mnt/fast disk/app/t.ibd',
-        '../elsewhere/u.ibu',
-        `/mnt/${'x'.repeat(290)}/t.ibd`,
-      ]) {
-        await dictionary(inside, record(name), inside)
-        assert.equal(await findExternalFile(dir), name)
-      }
+      // Dropped tables never count, whatever their names look like.
+      await dictionary(
+        inside,
+        ...Array.from({ length: 400 }, (_, i) =>
+          record(`/mnt/${'x'.repeat(i)}/t.ibd`, 0x20 | (i % 9)),
+        ),
+      )
+      assert.equal(await findExternalFile(dir), null, 'many deleted records')
+      await dictionary(inside, record('/mnt/fast disk/app/t.ibd'), inside)
+      assert.equal(await findExternalFile(dir), '/mnt/fast disk/app/t.ibd')
+      await dictionary(inside, record('../elsewhere/u.ibu'), inside)
+      assert.equal(await findExternalFile(dir), '../elsewhere/u.ibu')
     } finally {
       await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('reads a MySQL file name of any length and any repeated character', () => {
+    for (const fill of [' ', '0', 'P', 'x', '\x7f']) {
+      for (const pointer of [
+        [0, 0xda],
+        [0x78, 0x78],
+      ]) {
+        for (let length = 5; length <= 512; length++) {
+          const name = `/${fill.repeat(length - 5)}.ibd`
+          const header =
+            length < 128 ? [length] : [length & 0xff, 0x80 | (length >> 8)]
+          const row = (flags: number) =>
+            Buffer.concat([
+              Buffer.from([0, 0, ...header, flags, 0, 0x48, ...pointer]),
+              Buffer.from(name),
+              Buffer.from([0, 0, 0, 0, 0, 0, 0, 3]),
+            ])
+          assert.deepEqual(dictionaryFileNames(row(0)), [name])
+          assert.deepEqual(dictionaryFileNames(row(0x20)), [])
+        }
+      }
     }
   })
 

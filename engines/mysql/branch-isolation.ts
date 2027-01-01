@@ -93,12 +93,19 @@ export function isExternalFile(file: string, dataDir: string): boolean {
 /**
  * The InnoDB file names in the data dictionary (`mysql.ibd`), read from the
  * records of the unique index on `tablespace_files.file_name`. Such a record is
- * the name's length, three bytes of flags (0x20 in the first: deleted), a
- * two-byte pointer, the name, and an eight-byte tablespace id.
+ * - the name's length: one byte, or two (low byte first) from 128 on
+ * - flags: 0x20 is a deleted record, the low four bits are at most 8
+ * - two bytes of position and type: the first is below 0x20, since a page holds
+ *   at most 8191 records, and the type (the low three bits) is 0 for a row
+ * - a two-byte pointer, the name, and an eight-byte tablespace id
+ *
+ * No byte of a name is below 0x20, so nothing inside a name passes as the
+ * position and a name has exactly one possible length.
  */
 export function dictionaryFileNames(dictionary: Buffer): string[] {
   const names: string[] = []
-  const HEADER = 6
+  const HEADER = 5
+  const MAX_LENGTH = 512 * 3
   for (
     let dot = dictionary.indexOf('.ib');
     dot !== -1;
@@ -109,17 +116,26 @@ export function dictionaryFileNames(dictionary: Buffer): string[] {
     if (end + 8 > dictionary.length || dictionary.readUInt32BE(end) !== 0) {
       continue
     }
-    for (let length = 5; length <= 512 && end - length > HEADER; length++) {
-      const at = end - length - HEADER
-      const matches =
+    let start = dot
+    while (start > 0 && dictionary[start - 1] >= 0x20) start--
+    // The pointer before the name can hold any byte, so the name may start
+    // after the first byte found above, never before it.
+    for (let at = start; at < dot && at < start + HEADER; at++) {
+      const length = end - at
+      const flags = at - HEADER
+      if (flags < 2 || length > MAX_LENGTH) continue
+      const isLength =
         length < 128
-          ? dictionary[at] === length
-          : dictionary[at] === (0x80 | (length >> 8)) &&
-            dictionary[at - 1] === (length & 0xff)
-      const name = dictionary.subarray(end - length, end)
-      if (!matches || name.some((byte) => byte < 0x20)) continue
-      if (!(dictionary[at + 1] & 0x20)) names.push(name.toString('utf8'))
-      break
+          ? dictionary[flags - 1] === length
+          : dictionary[flags - 1] === (0x80 | (length >> 8)) &&
+            dictionary[flags - 2] === (length & 0xff)
+      const isRow =
+        (dictionary[flags] & 0xd0) === 0 &&
+        (dictionary[flags] & 0x0f) <= 8 &&
+        dictionary[flags + 1] < 0x20 &&
+        (dictionary[flags + 2] & 0x07) === 0
+      if (!isLength || !isRow || dictionary[flags] & 0x20) continue
+      names.push(dictionary.toString('utf8', at, end))
     }
   }
   return names
