@@ -11,7 +11,7 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join, resolve, sep } from 'node:path'
 
 type PersistedVariable = {
@@ -162,11 +162,14 @@ export function dictionaryFileNames(dictionary: Buffer): string[] | null {
     const names = indexes.get(index) ?? []
     indexes.set(index, names)
 
-    // Every record holds the distance to the next one, modulo 64 KiB.
+    // Every record holds the distance to the next one, modulo 64 KiB. The
+    // chain ends at the supremum; the page's record count bounds a damaged one.
     let at = INFIMUM
-    for (let count = 0; count < pageSize / 8; count++) {
+    let left = page.readUInt16BE(RECORD_FORMAT) & 0x7fff
+    for (;;) {
       at = (at + page.readUInt16BE(at - 2)) % 65536
-      if (at <= SUPREMUM || at >= pageSize) break
+      if (at === SUPREMUM) break
+      if (at < SUPREMUM || at >= pageSize || --left < 0) return null
       if (page[at - 5] & 0x20) continue // deleted
       const low = page[at - 6]
       const length = low < 128 ? low : ((low & 0x3f) << 8) | page[at - 7]
@@ -174,6 +177,91 @@ export function dictionaryFileNames(dictionary: Buffer): string[] | null {
     }
   }
   return [...indexes.values()].find((names) => names.includes(OWN_NAME)) ?? null
+}
+
+const LOG_BLOCK = 512
+const LOG_FILE_HEADER = 4 * LOG_BLOCK
+const LOG_BLOCK_START = 12
+
+/** The redo log: `#innodb_redo/#ib_redoN` from 8.0.30 on, `ib_logfileN` before. */
+async function redoLogFiles(dataDir: string): Promise<string[]> {
+  for (const [folder, pattern] of [
+    [join(dataDir, '#innodb_redo'), /^#ib_redo\d+$/],
+    [dataDir, /^ib_logfile\d+$/],
+  ] as const) {
+    const entries = await readdir(folder).catch((): string[] => [])
+    const files = entries.filter((name) => pattern.test(name))
+    if (files.length > 0) return files.map((name) => join(folder, name))
+  }
+  return []
+}
+
+/**
+ * Whether a stopped server shut down cleanly: nothing was logged after the
+ * newest checkpoint. That is what InnoDB looks for to decide on a recovery.
+ * False when it cannot be told.
+ */
+export async function wasShutDownCleanly(dataDir: string): Promise<boolean> {
+  let checkpoint = 0n
+  const blockEnds = new Map<number, number>()
+  for (const path of await redoLogFiles(dataDir)) {
+    const log = await readFile(path)
+    if (log.length < LOG_FILE_HEADER) return false
+    for (const block of [1, 3]) {
+      const position = log.readBigUInt64BE(block * LOG_BLOCK + 8)
+      if (position > checkpoint) checkpoint = position
+    }
+    for (
+      let block = LOG_FILE_HEADER;
+      block + LOG_BLOCK <= log.length;
+      block += LOG_BLOCK
+    ) {
+      const number = log.readUInt32BE(block) & 0x3fffffff
+      blockEnds.set(number, log.readUInt16BE(block + 4) & 0x7fff)
+    }
+  }
+  if (checkpoint === 0n) return false
+  // A block's number comes from its log position, and wraps at 2^30.
+  const number = (offset: bigint) =>
+    Number((checkpoint / 512n + offset) % (1n << 30n)) + 1
+  const end = blockEnds.get(number(0n)) ?? LOG_BLOCK_START
+  return (
+    end <= Math.max(Number(checkpoint % 512n), LOG_BLOCK_START) &&
+    !blockEnds.has(number(1n))
+  )
+}
+
+/**
+ * The tablespace files that a redo log names, or null when it is encrypted or
+ * compressed. Creating a file logs a two-byte length, the name and a zero byte.
+ */
+export function redoLogFileNames(log: Buffer): string[] | null {
+  // Each block has a 12-byte header and a 4-byte trailer around its content.
+  const content: Buffer[] = []
+  for (
+    let block = LOG_FILE_HEADER;
+    block + LOG_BLOCK <= log.length;
+    block += LOG_BLOCK
+  ) {
+    if (log.readUInt16BE(block + 4) & 0x8000) return null
+    content.push(log.subarray(block + LOG_BLOCK_START, block + LOG_BLOCK - 4))
+  }
+  const records = Buffer.concat(content)
+  const names = new Set<string>()
+  for (
+    let dot = records.indexOf('.ib');
+    dot !== -1;
+    dot = records.indexOf('.ib', dot + 1)
+  ) {
+    const end = dot + 4
+    if (records[end] !== 0) continue
+    for (let at = dot - 1; at >= 2 && dot - at < 4096; at--) {
+      if (records.readUInt16BE(at - 2) === end - at + 1) {
+        names.add(records.toString('utf8', at, end))
+      }
+    }
+  }
+  return [...names]
 }
 
 /**
@@ -194,12 +282,32 @@ export async function findExternalFile(
     throw error
   }
   const names = dictionaryFileNames(dictionary)
+  const isOutside = (name: string) => isExternalFile(name, dataDir)
+  const external = names?.find(isOutside)
+  if (external) return external
+
+  const clean = await wasShutDownCleanly(dataDir)
+  const stopOnce =
+    'Start the database and stop it normally once, then try again.'
   if (!names) {
     throw new Error(
-      `Cannot tell whether this database keeps files outside its data directory: ${path} is encrypted or in an unknown format. A copy could change the original's files, so none was made.`,
+      `Cannot tell whether this database keeps files outside its data directory, which a copy would share with the original: ${path} is encrypted, damaged or in an unknown format. ${clean ? 'Nothing was copied.' : stopOnce}`,
     )
   }
-  return names.find((name) => isExternalFile(name, dataDir)) ?? null
+  if (clean) return null
+
+  // After a crash the newest tables can be in the redo log only, and the copy
+  // would open their files when it recovers. The whole log is read: a
+  // checkpoint can fall between a file's creation and its dictionary entry.
+  for (const log of await redoLogFiles(dataDir)) {
+    const logged = redoLogFileNames(await readFile(log))
+    const file = logged?.find(isOutside)
+    if (logged && !file) continue
+    throw new Error(
+      `This database did not shut down cleanly, and its redo log ${file ? `names ${file}, which is outside its data directory` : 'is encrypted or compressed, so its files are not known'}. A copy could change the original's files. ${stopOnce}`,
+    )
+  }
+  return null
 }
 
 /** Throws when a copy of this data directory could not be isolated. */
