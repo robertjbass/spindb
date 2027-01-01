@@ -25,6 +25,7 @@ import {
   executeQuery,
 } from './helpers'
 import { assert, assertEqual, assertDeepEqual } from '../utils/assertions'
+import { branchManager } from '../../core/branch-manager'
 import { containerManager } from '../../core/container-manager'
 import { processManager } from '../../core/process-manager'
 import { getEngine } from '../../engines'
@@ -289,6 +290,42 @@ describe('MySQL Integration Tests', () => {
     })
     assertEqual(creds2.password, 'secondpass456', 'Password should be updated')
     console.log('   ✓ Re-created user with new password (idempotent)')
+  })
+
+  it('starts a branch apart from the replication source and events of its parent', async () => {
+    const branchName = leakGuard.track(generateTestName('mysql-test-branch'))
+    await runScriptSQL(
+      containerName,
+      `CHANGE REPLICATION SOURCE TO SOURCE_HOST='127.0.0.1', SOURCE_PORT=1, SOURCE_USER='nobody'; START REPLICA;`,
+      DATABASE,
+    )
+    await branchManager.createBranch({
+      source: containerName,
+      name: branchName,
+      port: testPorts[2],
+    })
+    const engine = getEngine(ENGINE)
+    const isolated = async () => {
+      const config = await containerManager.getConfig(branchName)
+      const { rows } = await engine.executeQuery(
+        config!,
+        'SELECT @@server_id AS id, @@event_scheduler AS scheduler, (SELECT MAX(service_state) FROM performance_schema.replication_connection_status) AS state',
+      )
+      assertEqual(rows[0].scheduler, 'OFF', 'Events should be off')
+      assertEqual(rows[0].state, 'OFF', 'The replica should not connect')
+      assert(Number(rows[0].id) > 1, 'The branch should have its own server id')
+    }
+    await isolated()
+    const config = await containerManager.getConfig(branchName)
+    await engine.stop(config!)
+    await engine.start(config!)
+    await isolated()
+    await branchManager.deleteBranch(branchName)
+    await runScriptSQL(
+      containerName,
+      'STOP REPLICA; RESET REPLICA ALL',
+      DATABASE,
+    )
   })
 
   it('should create a new container from connection string (dump/restore)', async () => {

@@ -49,6 +49,7 @@ import { createBackup } from './backup'
 import {
   completeLiveBranchStart,
   copyOnlineRespContainer,
+  removeReplicationSource,
   retargetRespBranchCredentials,
 } from '../redis/online-branch'
 import { getValkeyCliPath, VALKEY_CLI_NOT_FOUND_ERROR } from './cli-utils'
@@ -630,6 +631,7 @@ export class ValkeyEngine extends BaseEngine {
   }
 
   async prepareBranchedDataDir(container: ContainerConfig): Promise<void> {
+    await removeReplicationSource(Engine.Valkey, container)
     await retargetRespBranchCredentials(Engine.Valkey, container)
   }
 

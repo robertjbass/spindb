@@ -1009,6 +1009,35 @@ function decodeEnvValue(raw: string): string {
   return raw
 }
 
+/** The config without the line that makes this server a replica of another. */
+export function withoutReplicationSource(config: string): string {
+  return config
+    .split('\n')
+    .filter(
+      (line) =>
+        !/^(?:replicaof|slaveof)$/i.test(configDirectiveName(line) ?? ''),
+    )
+    .join('\n')
+}
+
+/**
+ * A copy of a replica starts as a server of its own. As a replica it would
+ * replace its data with whatever its source's upstream holds.
+ */
+export async function removeReplicationSource(
+  engine: RespEngine,
+  container: ContainerConfig,
+): Promise<void> {
+  const file = join(
+    paths.getContainerPath(container.name, { engine }),
+    CONFIG_FILE[engine],
+  )
+  if (!existsSync(file)) return
+  const config = await readFile(file, 'utf8')
+  const next = withoutReplicationSource(config)
+  if (next !== config) await writeFile(file, next)
+}
+
 /** Rewrite DB_URL / DB_PORT in a branch's copied credential files. */
 export async function retargetRespBranchCredentials(
   engine: RespEngine,

@@ -25,6 +25,7 @@ import {
   getWindowsSpawnOptions,
 } from '../../core/platform-service'
 import { configManager } from '../../core/config-manager'
+import { isolateCopiedDataDir } from './branch-isolation'
 import {
   getDefaultUsername,
   loadCredentials,
@@ -629,6 +630,12 @@ export class MySQLEngine extends BaseEngine {
         reject(err)
       })
     })
+  }
+
+  async prepareBranchedDataDir(container: ContainerConfig): Promise<void> {
+    await isolateCopiedDataDir(
+      paths.getContainerDataPath(container.name, { engine: ENGINE }),
+    )
   }
 
   async start(

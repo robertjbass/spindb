@@ -21,6 +21,7 @@ import { memoryBudgetArgs } from '../../core/memory-budget'
 import { prepareSecureFilePrivArg } from '../../core/mysql-family-secure-file-priv'
 import { platformService, isWindows } from '../../core/platform-service'
 import { configManager } from '../../core/config-manager'
+import { containerManager } from '../../core/container-manager'
 import {
   getDefaultUsername,
   loadCredentials,
@@ -48,6 +49,7 @@ import {
 } from './restore'
 import { createBackup } from './backup'
 import { buildMariaDbEnv } from './env'
+import { newServerId, removeReplicaConnections } from './branch-isolation'
 import { findMariaDbClientPluginDir } from './client-plugins'
 import { normalizeMysqlDumpForMariaDb } from './dump-normalize'
 import { normalizeMariaDbDumpFile } from '../mysql/dump-normalize'
@@ -502,6 +504,18 @@ export class MariaDBEngine extends BaseEngine {
     }).finally(() => rm(setupTemp, { recursive: true, force: true }))
   }
 
+  async prepareBranchedDataDir(container: ContainerConfig): Promise<void> {
+    await removeReplicaConnections(
+      paths.getContainerDataPath(container.name, { engine: ENGINE }),
+    )
+    container.serverId = newServerId()
+    await containerManager.saveConfig(
+      container.name,
+      { engine: ENGINE },
+      container,
+    )
+  }
+
   async start(
     container: ContainerConfig,
     onProgress?: ProgressCallback,
@@ -572,6 +586,7 @@ export class MariaDBEngine extends BaseEngine {
       `--max-connections=${engineDef.maxConnections}`,
       '--host-cache-size=0',
     ]
+    if (container.serverId) args.push(`--server-id=${container.serverId}`)
 
     // Engine-agnostic memory budget (persisted on the container, set via
     // `spindb create --memory-budget-mb`). No-op when unset.

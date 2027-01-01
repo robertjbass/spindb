@@ -483,7 +483,11 @@ export class PostgreSQLEngine extends BaseEngine {
   async prepareBranchedDataDir(container: ContainerConfig): Promise<void> {
     await persistPostgresSettings(
       paths.getContainerDataPath(container.name, { engine: this.name }),
-      { 'cron.launch_active_jobs': 'off' },
+      {
+        'cron.launch_active_jobs': 'off',
+        // A copied subscription would take over the source's replication slot.
+        max_logical_replication_workers: '0',
+      },
     )
     await retargetPostgresBranchCredentials(container)
   }

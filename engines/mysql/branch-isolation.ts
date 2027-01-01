@@ -1,0 +1,77 @@
+/**
+ * Keep a copied MySQL data directory from acting as its source.
+ *
+ * mysqld resumes the replica connections stored in its system tables and runs
+ * scheduled events on every start, and a copy has the source's server id and
+ * UUID. Both are switched off in `mysqld-auto.cnf`, the file behind
+ * `SET PERSIST`, so they stay off after a restart until the owner changes them
+ * with the same statement. mysqld writes a new `auto.cnf` (the UUID) itself.
+ */
+
+import { readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { newServerId } from '../mariadb/branch-isolation'
+
+type PersistedVariable = {
+  Value: string
+  Metadata: { Host: string; User: string; Timestamp: number }
+}
+type PersistedVariables = {
+  Version: number
+} & Record<string, number | Record<string, PersistedVariable>>
+
+/**
+ * Set persisted variables in the text of a `mysqld-auto.cnf` (empty for none
+ * yet). `sections` names where mysqld 8.0 to 9.7 itself stores each one.
+ */
+export function setPersistedVariables(
+  content: string,
+  sections: Record<string, Record<string, string>>,
+): string {
+  const file: PersistedVariables = content.trim()
+    ? (JSON.parse(content) as PersistedVariables)
+    : { Version: 2 }
+  if (file.Version !== 2) {
+    throw new Error(
+      `mysqld-auto.cnf has format version ${String(file.Version)}; SpinDB can only change version 2. Run "RESET PERSIST" on the source, then try again.`,
+    )
+  }
+  for (const [section, values] of Object.entries(sections)) {
+    const stored = (file[section] ?? {}) as Record<string, PersistedVariable>
+    for (const [name, value] of Object.entries(values)) {
+      stored[name] = {
+        Value: value,
+        Metadata: {
+          Host: 'localhost',
+          User: 'root',
+          Timestamp: Date.now() * 1000,
+        },
+      }
+    }
+    file[section] = stored
+  }
+  return JSON.stringify(file)
+}
+
+export async function isolateCopiedDataDir(dataDir: string): Promise<void> {
+  const path = join(dataDir, 'mysqld-auto.cnf')
+  let content = ''
+  try {
+    content = await readFile(path, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  const updated = setPersistedVariables(content, {
+    mysql_static_variables: {
+      server_id: String(newServerId()),
+      // mysqld stores the two names of this setting together.
+      skip_replica_start: 'ON',
+      skip_slave_start: 'ON',
+    },
+    mysql_dynamic_variables: { event_scheduler: 'OFF' },
+  })
+  const temporary = `${path}.spindb-tmp`
+  await writeFile(temporary, updated, { mode: 0o640 })
+  await rename(temporary, path)
+  await rm(join(dataDir, 'auto.cnf'), { force: true })
+}

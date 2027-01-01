@@ -1,5 +1,10 @@
 import { describe, it, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { removeReplicaConnections } from '../../engines/mariadb/branch-isolation'
+import { setPersistedVariables } from '../../engines/mysql/branch-isolation'
 import { containerManager } from '../../core/container-manager'
 import { branchManager } from '../../core/branch-manager'
 import { isFileLockedError } from '../../core/file-database'
@@ -293,5 +298,67 @@ describe('branch-manager: isFileLockedError', () => {
     assert.equal(isFileLockedError(new Error('something else')), false)
     assert.equal(isFileLockedError(null), false)
     assert.equal(isFileLockedError(undefined), false)
+  })
+})
+
+describe('copied MySQL-family data directories', () => {
+  it('drops every MariaDB replica connection and nothing else', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'spindb-isolation-'))
+    const kept = [
+      'aria_log_control',
+      'ib_logfile0',
+      'ibdata1',
+      'mariadb_upgrade_info',
+      'undo001',
+    ]
+    try {
+      for (const name of [
+        ...kept,
+        'master.info',
+        'master-ex@002dtra.info',
+        'multi-master.info',
+        'relay-log.info',
+        'relay-log-ex@002dtra.info',
+        'mariadb-relay-bin.000001',
+        'mariadb-relay-bin.index',
+        'mariadb-relay-bin-ex@002dtra.000002',
+        'db-host-relay-bin.1000000',
+      ])
+        await writeFile(join(dir, name), '')
+      await mkdir(join(dir, 'master-data'))
+      await removeReplicaConnections(dir)
+      assert.deepEqual(
+        (await readdir(dir)).sort(),
+        [...kept, 'master-data'].sort(),
+      )
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('changes only the named variables in mysqld-auto.cnf', () => {
+    const own = {
+      Value: '222',
+      Metadata: { Host: 'h', User: 'u', Timestamp: 1 },
+    }
+    const result = JSON.parse(
+      setPersistedVariables(
+        JSON.stringify({
+          Version: 2,
+          mysql_dynamic_parse_early_variables: { max_connections: own },
+          mysql_dynamic_variables: { event_scheduler: { ...own, Value: 'ON' } },
+        }),
+        {
+          mysql_static_variables: { server_id: '9' },
+          mysql_dynamic_variables: { event_scheduler: 'OFF' },
+        },
+      ),
+    )
+    assert.deepEqual(result.mysql_dynamic_parse_early_variables, {
+      max_connections: own,
+    })
+    assert.equal(result.mysql_dynamic_variables.event_scheduler.Value, 'OFF')
+    assert.equal(result.mysql_static_variables.server_id.Value, '9')
+    assert.throws(() => setPersistedVariables('{"Version":1}', {}), /version 1/)
   })
 })

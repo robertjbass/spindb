@@ -52,6 +52,7 @@ import { createBackup } from './backup'
 import {
   completeLiveBranchStart,
   copyOnlineRespContainer,
+  removeReplicationSource,
   retargetRespBranchCredentials,
 } from './online-branch'
 import { getRedisCliPath, REDIS_CLI_NOT_FOUND_ERROR } from './cli-utils'
@@ -518,6 +519,7 @@ export class RedisEngine extends BaseEngine {
   }
 
   async prepareBranchedDataDir(container: ContainerConfig): Promise<void> {
+    await removeReplicationSource(Engine.Redis, container)
     await retargetRespBranchCredentials(Engine.Redis, container)
   }
 

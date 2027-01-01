@@ -26,6 +26,7 @@ import {
   retargetRespBranchCredentials,
   runFreshBgsave,
   setConfigDirective,
+  withoutReplicationSource,
   type RespCommand,
 } from '../../engines/redis/online-branch'
 import { SpinDBError } from '../../core/error-handler'
@@ -419,6 +420,15 @@ describe('live branch config and credentials', () => {
     assert.equal(
       setConfigDirective('port 1', 'appendonly', 'no'),
       'port 1\nappendonly no\n',
+    )
+  })
+
+  it('removes the upstream of a copied replica', () => {
+    assert.equal(
+      withoutReplicationSource(
+        'port 1\n# replicaof a 1\nreplicaof 10.0.0.1 6379\n"slaveof" b 2\nmasterauth x\n',
+      ),
+      'port 1\n# replicaof a 1\nmasterauth x\n',
     )
   })
 
