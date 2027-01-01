@@ -118,6 +118,16 @@ async function readTextOrNull(path: string): Promise<string | null> {
   }
 }
 
+/** Null only when the file does not exist; any other failure is an error. */
+async function readIfExists(path: string): Promise<string | null> {
+  try {
+    return await readFile(path, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
+  }
+}
+
 function statField(stat: string | null, field: string): number | null {
   if (!stat) return null
   const match = stat.match(new RegExp(`^${field}\\s+(\\d+)\\s*$`, 'm'))
@@ -701,7 +711,7 @@ export async function copyOnlineRespContainer(
     if (sourceConfig !== null && configHasInclude(sourceConfig)) {
       throw refusal(
         LIVE_BRANCH_ERROR_CODES.unsupportedConfig,
-        `the ${label} configuration uses \`include\`, which could switch AOF back on and start the branch empty. Branch with --offline, or move the included settings into ${CONFIG_FILE[engine]}.`,
+        `the ${label} configuration uses \`include\`, which could switch AOF back on and start the branch empty. Move the included settings into ${CONFIG_FILE[engine]}.`,
       )
     }
     try {
@@ -871,7 +881,7 @@ async function copyEntry(from: string, to: string): Promise<void> {
     if (!target?.isFile()) {
       throw refusal(
         LIVE_BRANCH_ERROR_CODES.unsupportedConfig,
-        `${from} is a link to a directory or a missing file. Branch with --offline, or replace the link with the files themselves.`,
+        `${from} is a link to a directory or a missing file. Replace the link with the files themselves.`,
       )
     }
     // Config and credential files are tiny; a large linked file would be
@@ -879,7 +889,7 @@ async function copyEntry(from: string, to: string): Promise<void> {
     if (target.size > LINKED_FILE_MAX_BYTES) {
       throw refusal(
         LIVE_BRANCH_ERROR_CODES.unsupportedConfig,
-        `${from} links to a ${formatMiB(target.size)} file. Branch with --offline, or replace the link with the file itself.`,
+        `${from} links to a ${formatMiB(target.size)} file. Replace the link with the file itself.`,
       )
     }
   } else if (!info.isFile()) {
@@ -1007,6 +1017,58 @@ function decodeEnvValue(raw: string): string {
     }
   }
   return raw
+}
+
+/** The config without the line that makes this server a replica of another. */
+export function withoutReplicationSource(config: string): string {
+  return config
+    .split('\n')
+    .filter(
+      (line) =>
+        !/^(?:replicaof|slaveof)$/i.test(configDirectiveName(line) ?? ''),
+    )
+    .join('\n')
+}
+
+/**
+ * A file copy cannot be cut off from a master named in an included file:
+ * the branch may share that file with the original, and a CONFIG REWRITE drops
+ * any line that would override it.
+ */
+export async function assertNoConfigInclude(
+  engine: RespEngine,
+  source: ContainerConfig,
+): Promise<void> {
+  const file = CONFIG_FILE[engine]
+  const config = await readIfExists(
+    join(paths.getContainerPath(source.name, { engine }), file),
+  )
+  if (config !== null && configHasInclude(config)) {
+    throw new SpinDBError(
+      LIVE_BRANCH_ERROR_CODES.unsupportedConfig,
+      `Cannot copy "${source.name}": its ${LABEL[engine]} configuration uses \`include\`, and an included file could make the copy a replica of another server. Move the included settings into ${file}. Nothing was changed.`,
+    )
+  }
+}
+
+/**
+ * Make a copied container a server of its own, with no master: as a replica it
+ * would replace its data with whatever the original's master holds. Its files
+ * are its own, since assertFileCopyable refuses links that leave the folder
+ * and a live copy turns links into files.
+ */
+export async function isolateRespBranch(
+  engine: RespEngine,
+  container: ContainerConfig,
+): Promise<void> {
+  const containerPath = paths.getContainerPath(container.name, { engine })
+  const file = join(containerPath, CONFIG_FILE[engine])
+  const config = await readIfExists(file)
+  if (config !== null) {
+    const next = withoutReplicationSource(config)
+    if (next !== config) await writeFile(file, next)
+  }
+  await retargetRespBranchCredentials(engine, container)
 }
 
 /** Rewrite DB_URL / DB_PORT in a branch's copied credential files. */

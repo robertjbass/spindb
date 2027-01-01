@@ -38,6 +38,26 @@ Other running server sources are briefly stopped, copied, and restarted. Stopped
 
 File-based engines have a different consistency hazard instead: SQLite in WAL mode and DuckDB both keep committed-but-not-yet-checkpointed writes in a sibling file (`<db>-wal`, `<db>.wal`), so cloning the backing file alone can produce a branch that opens cleanly and is missing the parent's most recent data. When a source has a pending write-ahead log, SQLite is snapshotted through the online `.backup` API (which needs the sqlite3 binary: run `spindb engines download sqlite` if it is missing, since branching such a source fails rather than falling back to a lossy raw copy) and DuckDB is CHECKPOINTed before the clone. If DuckDB cannot be checkpointed because another process holds its exclusive lock, its WAL is copied alongside the database and the branch result carries a `warning`. On Windows that copy is not possible at all - an open DuckDB file is locked exclusively - so the branch fails with an actionable error naming the container instead of producing a partial one; close the connections (or CHECKPOINT from the session holding them) and branch again. A source with nothing outstanding still takes the instant reflink path.
 
+## Replication and scheduled events
+
+A branch (and a `spindb clone`) never connects to the server its source replicates from and never runs the source's scheduled events. That holds after every restart, until you turn them on in the branch. A reset turns them off again.
+
+| Engine | What the copy changes | Turn replication back on | Turn events back on |
+| --- | --- | --- | --- |
+| MariaDB | Removes the replica connections (the GTID position stays) and passes its own `--server-id` on every start | `CHANGE MASTER TO ...; START SLAVE;` | `SET GLOBAL event_scheduler = ON;` (MariaDB always starts with it off) |
+| MySQL | Saves `skip_replica_start = ON`, `event_scheduler = OFF` and its own `server_id` in `mysqld-auto.cnf`, starts with `--persisted-globals-load=ON` so an option file cannot switch that file off, and gets a new server UUID | `START REPLICA; RESET PERSIST skip_replica_start;` | `SET PERSIST event_scheduler = ON;` |
+| PostgreSQL | Saves `max_logical_replication_workers = 0` and `cron.launch_active_jobs = off` | `ALTER SYSTEM RESET max_logical_replication_workers;` and restart. Give the subscription a replication slot of its own first | `ALTER SYSTEM SET cron.launch_active_jobs = on;` and restart |
+| Redis, Valkey | Removes `replicaof` from the configuration | `REPLICAOF <host> <port>` and `CONFIG REWRITE` | n/a |
+
+Some sources are refused before anything is stopped or changed, because a file copy of them could not be kept apart:
+
+- a PostgreSQL physical standby (branched while stopped, with `--offline`, or cloned): promote it first, or branch the primary
+- a Redis or Valkey configuration that uses `include`: move the included settings into the main file
+- any container with a symbolic link that is absolute or leads outside its folder: replace the link with the real files
+- a MySQL `mysqld-auto.cnf` in a format SpinDB does not know
+
+Not covered: a Meilisearch branch keeps the source's webhooks, and a ClickHouse branch keeps its Kafka tables.
+
 ## `branch` vs `clone`
 
 Both fork a container, but they're different tools:

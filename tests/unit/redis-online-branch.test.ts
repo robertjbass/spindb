@@ -19,6 +19,7 @@ import {
   assertMemoryHeadroom,
   configHasInclude,
   copyOnlineRespContainer,
+  isolateRespBranch,
   LIVE_BRANCH_ERROR_CODES,
   readMemoryHeadroom,
   removeStalePins,
@@ -26,8 +27,11 @@ import {
   retargetRespBranchCredentials,
   runFreshBgsave,
   setConfigDirective,
+  withoutReplicationSource,
   type RespCommand,
 } from '../../engines/redis/online-branch'
+import { redisEngine } from '../../engines/redis'
+import { cloneDirectory } from '../../core/cow-copy'
 import { SpinDBError } from '../../core/error-handler'
 import { paths } from '../../config/paths'
 import { Engine, type ContainerConfig } from '../../types'
@@ -422,6 +426,15 @@ describe('live branch config and credentials', () => {
     )
   })
 
+  it('removes the upstream of a copied replica', () => {
+    assert.equal(
+      withoutReplicationSource(
+        'port 1\n# replicaof a 1\nreplicaof 10.0.0.1 6379\n"slaveof" b 2\nmasterauth x\n',
+      ),
+      'port 1\n# replicaof a 1\nmasterauth x\n',
+    )
+  })
+
   it('points local credential URLs at the branch port', () => {
     assert.equal(
       retargetCredentialUrl('127.0.0.1:6379', 6380),
@@ -617,7 +630,7 @@ describe('live branch config include and links', () => {
         (error: unknown) =>
           error instanceof SpinDBError &&
           error.code === LIVE_BRANCH_ERROR_CODES.unsupportedConfig &&
-          /--offline/.test(error.message),
+          /include/.test(error.message),
       )
       assert.equal(connected, false)
       assert.equal(existsSync(targetPath), false)
@@ -755,5 +768,80 @@ describe('live branch linked directories', () => {
       paths.getContainerPath = original
       await rm(root, { recursive: true, force: true })
     }
+  })
+})
+
+describe('file copies of a replica', () => {
+  const replica = 'port 6379\nreplicaof 10.0.0.1 6379\n'
+
+  async function withSource(
+    check: (dirs: { root: string; source: string }) => Promise<void>,
+  ) {
+    const root = await mkdtemp(join(tmpdir(), 'resp-copy-'))
+    const original = paths.getContainerPath
+    const originalData = paths.getContainerDataPath
+    paths.getContainerPath = (name: string) => join(root, name)
+    paths.getContainerDataPath = (name: string) => join(root, name, 'data')
+    try {
+      const source = join(root, 'source')
+      await mkdir(join(source, 'data'), { recursive: true })
+      await mkdir(join(root, 'shared'))
+      await writeFile(join(root, 'shared', 'redis.conf'), replica)
+      await check({ root, source })
+    } finally {
+      paths.getContainerPath = original
+      paths.getContainerDataPath = originalData
+      await rm(root, { recursive: true, force: true })
+    }
+  }
+
+  const target = {
+    name: 'target',
+    engine: Engine.Redis,
+    port: 7000,
+  } as ContainerConfig
+
+  it('refuses a linked configuration, and never writes to its target', async () => {
+    await withSource(async ({ root, source }) => {
+      const conf = join(root, 'shared', 'redis.conf')
+      const config = { ...target, name: 'source' }
+      await symlink(conf, join(source, 'redis.conf'))
+      await assert.rejects(
+        redisEngine.assertFileCopyable(config),
+        /symbolic link/,
+      )
+      // A relative link inside the folder is copied along with its target.
+      await rm(join(source, 'redis.conf'))
+      await writeFile(join(source, 'real.conf'), replica)
+      await symlink('real.conf', join(source, 'redis.conf'))
+      await redisEngine.assertFileCopyable(config)
+      const copy = join(root, 'target')
+      // `win32` takes the full copy used wherever reflinks are missing.
+      await cloneDirectory(source, copy, { platform: 'win32' })
+      await isolateRespBranch(Engine.Redis, target)
+      assert.equal(
+        await readFile(join(copy, 'redis.conf'), 'utf8'),
+        'port 6379\n',
+      )
+      assert.equal(await readFile(join(source, 'real.conf'), 'utf8'), replica)
+      assert.equal(await readFile(conf, 'utf8'), replica)
+    })
+  })
+
+  it('refuses included files and a linked data folder', async () => {
+    await withSource(async ({ root, source }) => {
+      const config = { ...target, name: 'source' }
+      await writeFile(join(source, 'redis.conf'), 'port 1\n')
+      await redisEngine.assertFileCopyable(config)
+      await writeFile(join(source, 'redis.conf'), 'include /etc/extra.conf\n')
+      await assert.rejects(redisEngine.assertFileCopyable(config), /include/)
+      await writeFile(join(source, 'redis.conf'), 'port 1\n')
+      await rm(join(source, 'data'), { recursive: true })
+      await symlink(join(root, 'shared'), join(source, 'data'))
+      await assert.rejects(
+        redisEngine.assertFileCopyable(config),
+        /symbolic link/,
+      )
+    })
   })
 })

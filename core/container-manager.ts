@@ -633,7 +633,11 @@ export class ContainerManager {
       } else if (strategy === 'cow') {
         method = (await cloneDirectory(sourcePath, targetPath)).method
       } else {
-        await cp(sourcePath, targetPath, { recursive: true })
+        // Verbatim: cp otherwise rewrites a relative link to point at the source.
+        await cp(sourcePath, targetPath, {
+          recursive: true,
+          verbatimSymlinks: true,
+        })
       }
 
       // Copies a restore kept belong to the source, not to its copy.
@@ -754,6 +758,9 @@ export class ContainerManager {
       )
     }
 
+    await (
+      await loadEngine(sourceConfig.engine)
+    ).assertFileCopyable(sourceConfig)
     const { config } = await this.copyContainerData({
       sourceName,
       targetName,
@@ -918,7 +925,11 @@ export class ContainerManager {
         const e = error as NodeJS.ErrnoException
         if (e.code === 'EXDEV') {
           // Cross-filesystem move - fall back to copy+delete
-          await cp(sourcePath, targetPath, { recursive: true })
+          // Verbatim: cp otherwise rewrites a relative link to point at the source.
+          await cp(sourcePath, targetPath, {
+            recursive: true,
+            verbatimSymlinks: true,
+          })
           try {
             await rm(sourcePath, { recursive: true, force: true })
           } catch {

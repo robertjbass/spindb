@@ -34,6 +34,7 @@ import {
 } from './helpers'
 import { runDroppedPrimaryScenario } from './primary-database-scenario'
 import { assert, assertEqual, assertDeepEqual } from '../utils/assertions'
+import { branchManager } from '../../core/branch-manager'
 import { containerManager } from '../../core/container-manager'
 import { processManager } from '../../core/process-manager'
 import { getEngine } from '../../engines'
@@ -396,6 +397,42 @@ describe('MariaDB Integration Tests', () => {
     })
     assertEqual(creds2.password, 'secondpass456', 'Password should be updated')
     console.log('   ✓ Re-created user with new password (idempotent)')
+  })
+
+  it('starts a branch apart from the replication source and events of its parent', async () => {
+    const branchName = leakGuard.track(generateTestName('mariadb-test-branch'))
+    await runScriptSQL(
+      containerName,
+      `CHANGE MASTER TO MASTER_HOST='127.0.0.1', MASTER_PORT=1, MASTER_USER='nobody'; START SLAVE;`,
+      DATABASE,
+    )
+    await branchManager.createBranch({
+      source: containerName,
+      name: branchName,
+      port: testPorts[2],
+    })
+    const engine = getEngine(ENGINE)
+    const isolated = async () => {
+      const config = await containerManager.getConfig(branchName)
+      const { rows } = await engine.executeQuery(
+        config!,
+        'SELECT @@server_id AS id, @@event_scheduler AS scheduler',
+      )
+      assertEqual(rows[0].scheduler, 'OFF', 'Events should be off')
+      assert(Number(rows[0].id) > 1, 'The branch should have its own server id')
+      const replicas = await engine.executeQuery(
+        config!,
+        'SHOW ALL SLAVES STATUS',
+      )
+      assertEqual(replicas.rows.length, 0, 'No replica connection should exist')
+    }
+    await isolated()
+    const config = await containerManager.getConfig(branchName)
+    await engine.stop(config!)
+    await engine.start(config!)
+    await isolated()
+    await branchManager.deleteBranch(branchName)
+    await runScriptSQL(containerName, 'STOP SLAVE; RESET SLAVE ALL', DATABASE)
   })
 
   it('should create a new container from connection string (dump/restore)', async () => {

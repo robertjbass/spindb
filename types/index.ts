@@ -51,6 +51,10 @@ export type ContainerConfig = {
   // at defaults. Set via `spindb create --memory-budget-mb`,
   // persisted so it re-applies on every start. Unset = engine defaults.
   memoryBudgetMb?: number
+  // MySQL and MariaDB branches and clones only: a server id of their own, so a
+  // copy never shares its source's. MariaDB gets it on every start; MySQL keeps
+  // it in mysqld-auto.cnf. Unset = the engine default.
+  serverId?: number
   // Remote database linking (external databases not managed by SpinDB)
   remote?: RemoteConnectionConfig
 }

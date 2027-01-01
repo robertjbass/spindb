@@ -1,3 +1,4 @@
+import { paths } from '../config/paths'
 import type {
   ContainerConfig,
   ProgressCallback,
@@ -13,6 +14,7 @@ import type {
   CreateUserOptions,
   UserCredentials,
 } from '../types'
+import { findSharedLink } from '../core/cow-copy'
 import { UnsupportedOperationError } from '../core/error-handler'
 import {
   type DatabasePresence,
@@ -437,6 +439,21 @@ export abstract class BaseEngine {
     _options: { targetPath: string },
   ): Promise<void> {
     throw new Error('This engine does not support online branching')
+  }
+
+  /**
+   * Refuse a file copy of this container that could not be made independent of
+   * it. Called before a branch, reset or clone stops or removes anything.
+   * Online copies have checks of their own.
+   */
+  async assertFileCopyable(container: ContainerConfig): Promise<void> {
+    const { name, engine } = container
+    const link = await findSharedLink(paths.getContainerPath(name, { engine }))
+    if (link) {
+      throw new Error(
+        `Cannot copy "${name}": ${link} is a symbolic link to something outside the container's folder, or an absolute link, so the copy would share it with the original. Replace the link with the real files, then try again. Nothing was changed.`,
+      )
+    }
   }
 
   /**

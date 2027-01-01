@@ -1,5 +1,11 @@
 import { describe, it, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { removeReplicaConnections } from '../../engines/mariadb/branch-isolation'
+import { setPersistedVariables } from '../../engines/mysql/branch-isolation'
+import { paths } from '../../config/paths'
 import { containerManager } from '../../core/container-manager'
 import { branchManager } from '../../core/branch-manager'
 import { isFileLockedError } from '../../core/file-database'
@@ -169,6 +175,53 @@ describe('branchManager CouchDB copy refusal', () => {
     assert.equal(spies.remove.mock.callCount(), 0, 'no container was removed')
   })
 
+  for (const { title, engine, file, content, reason } of [
+    {
+      title: 'a PostgreSQL standby',
+      engine: Engine.PostgreSQL,
+      file: 'standby.signal',
+      content: '',
+      reason: /standby of another PostgreSQL server/,
+    },
+    {
+      title: 'an unknown mysqld-auto.cnf format',
+      engine: Engine.MySQL,
+      file: 'mysqld-auto.cnf',
+      content: '{"Version":3}',
+      reason: /format version 3/,
+    },
+  ])
+    it(`refuses ${title} before stopping or removing anything`, async () => {
+      const root = await mkdtemp(join(tmpdir(), 'spindb-refused-'))
+      mock.method(paths, 'getContainerPath', () => root)
+      mock.method(paths, 'getContainerDataPath', () => join(root, 'data'))
+      mock.method(containerManager, 'getConfig', async (name: string) =>
+        name === 'copy'
+          ? cfg('copy', { engine, branchParent: 'source' })
+          : cfg(name, { engine }),
+      )
+      mock.method(containerManager, 'exists', async () => false)
+      const spies = stubbedCollaborators()
+      try {
+        await mkdir(join(root, 'data'))
+        await writeFile(join(root, 'data', file), content)
+        for (const copy of [
+          () =>
+            branchManager.createBranch({
+              source: 'source',
+              name: 'new',
+              offline: true,
+            }),
+          () => branchManager.resetBranch('copy', { offline: true }),
+        ])
+          await assert.rejects(copy, reason)
+        assert.equal(spies.copy.mock.callCount(), 0)
+        assert.deepEqual(await readdir(root), ['data'])
+      } finally {
+        await rm(root, { recursive: true, force: true })
+      }
+    })
+
   it('createBranch refuses CouchDB without stopping the source', async () => {
     mock.method(containerManager, 'getConfig', async () =>
       cfg('couch', { engine: Engine.CouchDB, status: 'running' }),
@@ -293,5 +346,67 @@ describe('branch-manager: isFileLockedError', () => {
     assert.equal(isFileLockedError(new Error('something else')), false)
     assert.equal(isFileLockedError(null), false)
     assert.equal(isFileLockedError(undefined), false)
+  })
+})
+
+describe('copied MySQL-family data directories', () => {
+  it('drops every MariaDB replica connection and nothing else', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'spindb-isolation-'))
+    const kept = [
+      'aria_log_control',
+      'ib_logfile0',
+      'ibdata1',
+      'mariadb_upgrade_info',
+      'undo001',
+    ]
+    try {
+      for (const name of [
+        ...kept,
+        'master.info',
+        'master-ex@002dtra.info',
+        'multi-master.info',
+        'relay-log.info',
+        'relay-log-ex@002dtra.info',
+        'mariadb-relay-bin.000001',
+        'mariadb-relay-bin.index',
+        'mariadb-relay-bin-ex@002dtra.000002',
+        'db-host-relay-bin.1000000',
+      ])
+        await writeFile(join(dir, name), '')
+      await mkdir(join(dir, 'master-data'))
+      await removeReplicaConnections(dir)
+      assert.deepEqual(
+        (await readdir(dir)).sort(),
+        [...kept, 'master-data'].sort(),
+      )
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('changes only the named variables in mysqld-auto.cnf', () => {
+    const own = {
+      Value: '222',
+      Metadata: { Host: 'h', User: 'u', Timestamp: 1 },
+    }
+    const result = JSON.parse(
+      setPersistedVariables(
+        JSON.stringify({
+          Version: 2,
+          mysql_dynamic_parse_early_variables: { max_connections: own },
+          mysql_dynamic_variables: { event_scheduler: { ...own, Value: 'ON' } },
+        }),
+        {
+          mysql_static_variables: { server_id: '9' },
+          mysql_dynamic_variables: { event_scheduler: 'OFF' },
+        },
+      ),
+    )
+    assert.deepEqual(result.mysql_dynamic_parse_early_variables, {
+      max_connections: own,
+    })
+    assert.equal(result.mysql_dynamic_variables.event_scheduler.Value, 'OFF')
+    assert.equal(result.mysql_static_variables.server_id.Value, '9')
+    assert.throws(() => setPersistedVariables('{"Version":1}', {}), /version 1/)
   })
 })
