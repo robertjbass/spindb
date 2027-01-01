@@ -49,7 +49,7 @@ jobs:
           # Enable it explicitly — prod does the same via deploy/setup.sh — so this
           # guard exercises the real reflink path instead of passing by luck.
           echo 1 | sudo tee /sys/module/zfs/parameters/zfs_bclone_enabled
-          zfs version
+          sudo zfs version
 
       - name: Create file-backed zpool with block cloning
         run: |
