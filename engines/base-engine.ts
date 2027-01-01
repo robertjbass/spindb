@@ -1,3 +1,6 @@
+import { lstat } from 'node:fs/promises'
+import { join } from 'node:path'
+import { paths } from '../config/paths'
 import type {
   ContainerConfig,
   ProgressCallback,
@@ -437,6 +440,26 @@ export abstract class BaseEngine {
     _options: { targetPath: string },
   ): Promise<void> {
     throw new Error('This engine does not support online branching')
+  }
+
+  /**
+   * Refuse a file copy of this container that could not be made independent of
+   * it. Called before a branch, reset or clone stops or removes anything.
+   * Online copies have checks of their own.
+   */
+  async assertFileCopyable(container: ContainerConfig): Promise<void> {
+    const { name, engine } = container
+    const dir = paths.getContainerPath(name, { engine })
+    const data = paths.getContainerDataPath(name, { engine })
+    // The copy keeps a link as a link, so both would write the same files.
+    for (const path of [dir, data, join(dir, 'container.json')]) {
+      const info = await lstat(path).catch(() => null)
+      if (info?.isSymbolicLink()) {
+        throw new Error(
+          `Cannot copy "${container.name}": ${path} is a symbolic link, so the copy would share it with the original. Replace the link with the real files, then try again. Nothing was changed.`,
+        )
+      }
+    }
   }
 
   /**

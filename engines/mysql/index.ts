@@ -25,6 +25,8 @@ import {
   getWindowsSpawnOptions,
 } from '../../core/platform-service'
 import { configManager } from '../../core/config-manager'
+import { containerManager } from '../../core/container-manager'
+import { newServerId } from '../mariadb/branch-isolation'
 import { isolateCopiedDataDir } from './branch-isolation'
 import {
   getDefaultUsername,
@@ -633,8 +635,15 @@ export class MySQLEngine extends BaseEngine {
   }
 
   async prepareBranchedDataDir(container: ContainerConfig): Promise<void> {
+    container.serverId = newServerId()
+    await containerManager.saveConfig(
+      container.name,
+      { engine: ENGINE },
+      container,
+    )
     await isolateCopiedDataDir(
       paths.getContainerDataPath(container.name, { engine: ENGINE }),
+      container.serverId,
     )
   }
 
@@ -695,6 +704,9 @@ export class MySQLEngine extends BaseEngine {
       `--max-connections=${engineDef.maxConnections}`,
       '--host-cache-size=0',
     ]
+    // The settings that keep a copy apart are in mysqld-auto.cnf, which an
+    // option file can switch off. The command line wins over option files.
+    if (container.serverId) args.push('--persisted-globals-load=ON')
 
     // Engine-agnostic memory budget (persisted on the container, set via
     // `spindb create --memory-budget-mb`). No-op when unset.

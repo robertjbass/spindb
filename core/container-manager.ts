@@ -754,6 +754,9 @@ export class ContainerManager {
       )
     }
 
+    await (
+      await loadEngine(sourceConfig.engine)
+    ).assertFileCopyable(sourceConfig)
     const { config } = await this.copyContainerData({
       sourceName,
       targetName,

@@ -480,6 +480,18 @@ export class PostgreSQLEngine extends BaseEngine {
 
   supportsOnlineBranch = true
 
+  override async assertFileCopyable(container: ContainerConfig): Promise<void> {
+    await super.assertFileCopyable(container)
+    const dataDir = paths.getContainerDataPath(container.name, {
+      engine: this.name,
+    })
+    if (existsSync(join(dataDir, 'standby.signal'))) {
+      throw new Error(
+        `Cannot copy "${container.name}": it is a standby of another PostgreSQL server, and the copy would connect to that server and could take over its replication slot. Promote it first, or branch the primary. Nothing was changed.`,
+      )
+    }
+  }
+
   async prepareBranchedDataDir(container: ContainerConfig): Promise<void> {
     await persistPostgresSettings(
       paths.getContainerDataPath(container.name, { engine: this.name }),

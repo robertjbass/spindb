@@ -45,11 +45,17 @@ A branch (and a `spindb clone`) never connects to the server its source replicat
 | Engine | What the copy changes | Turn replication back on | Turn events back on |
 | --- | --- | --- | --- |
 | MariaDB | Removes the replica connections (the GTID position stays) and passes its own `--server-id` on every start | `CHANGE MASTER TO ...; START SLAVE;` | `SET GLOBAL event_scheduler = ON;` (MariaDB always starts with it off) |
-| MySQL | Saves `skip_replica_start = ON`, `event_scheduler = OFF` and its own `server_id` in `mysqld-auto.cnf`, and gets a new server UUID | `START REPLICA; RESET PERSIST skip_replica_start;` | `SET PERSIST event_scheduler = ON;` |
+| MySQL | Saves `skip_replica_start = ON`, `event_scheduler = OFF` and its own `server_id` in `mysqld-auto.cnf`, starts with `--persisted-globals-load=ON` so an option file cannot switch that file off, and gets a new server UUID | `START REPLICA; RESET PERSIST skip_replica_start;` | `SET PERSIST event_scheduler = ON;` |
 | PostgreSQL | Saves `max_logical_replication_workers = 0` and `cron.launch_active_jobs = off` | `ALTER SYSTEM RESET max_logical_replication_workers;` and restart. Give the subscription a replication slot of its own first | `ALTER SYSTEM SET cron.launch_active_jobs = on;` and restart |
-| Redis, Valkey | Removes `replicaof` from the configuration | `REPLICAOF <host> <port>` and `CONFIG REWRITE` | n/a |
+| Redis, Valkey | Removes `replicaof` from the configuration, in a file of its own when the source's is a link | `REPLICAOF <host> <port>` and `CONFIG REWRITE` | n/a |
 
-Not covered: a Meilisearch branch keeps the source's webhooks, a ClickHouse branch keeps its Kafka tables, and a PostgreSQL physical standby stays a standby when it is branched while stopped.
+Some sources are refused before anything is stopped or changed, because a file copy of them could not be kept apart:
+
+- a PostgreSQL physical standby (branched while stopped, with `--offline`, or cloned): promote it first, or branch the primary
+- a Redis or Valkey configuration that uses `include`: move the included settings into the main file
+- any container whose folder, data folder or `container.json` is a symbolic link
+
+Not covered: a Meilisearch branch keeps the source's webhooks, and a ClickHouse branch keeps its Kafka tables.
 
 ## `branch` vs `clone`
 

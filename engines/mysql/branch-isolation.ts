@@ -5,12 +5,13 @@
  * scheduled events on every start, and a copy has the source's server id and
  * UUID. Both are switched off in `mysqld-auto.cnf`, the file behind
  * `SET PERSIST`, so they stay off after a restart until the owner changes them
- * with the same statement. mysqld writes a new `auto.cnf` (the UUID) itself.
+ * with the same statement. SpinDB starts a copy with
+ * `--persisted-globals-load=ON`, or an option file could turn that file off.
+ * mysqld writes a new `auto.cnf` (the UUID) itself.
  */
 
 import { readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { newServerId } from '../mariadb/branch-isolation'
 
 type PersistedVariable = {
   Value: string
@@ -53,7 +54,10 @@ export function setPersistedVariables(
   return JSON.stringify(file)
 }
 
-export async function isolateCopiedDataDir(dataDir: string): Promise<void> {
+export async function isolateCopiedDataDir(
+  dataDir: string,
+  serverId: number,
+): Promise<void> {
   const path = join(dataDir, 'mysqld-auto.cnf')
   let content = ''
   try {
@@ -63,7 +67,7 @@ export async function isolateCopiedDataDir(dataDir: string): Promise<void> {
   }
   const updated = setPersistedVariables(content, {
     mysql_static_variables: {
-      server_id: String(newServerId()),
+      server_id: String(serverId),
       // mysqld stores the two names of this setting together.
       skip_replica_start: 'ON',
       skip_slave_start: 'ON',

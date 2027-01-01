@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { removeReplicaConnections } from '../../engines/mariadb/branch-isolation'
 import { setPersistedVariables } from '../../engines/mysql/branch-isolation'
+import { paths } from '../../config/paths'
 import { containerManager } from '../../core/container-manager'
 import { branchManager } from '../../core/branch-manager'
 import { isFileLockedError } from '../../core/file-database'
@@ -172,6 +173,35 @@ describe('branchManager CouchDB copy refusal', () => {
     )
     assert.equal(spies.copy.mock.callCount(), 0, 'no data directory was copied')
     assert.equal(spies.remove.mock.callCount(), 0, 'no container was removed')
+  })
+
+  it('refuses a PostgreSQL standby before stopping or removing anything', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'spindb-standby-'))
+    mock.method(paths, 'getContainerPath', () => root)
+    mock.method(paths, 'getContainerDataPath', () => join(root, 'data'))
+    mock.method(containerManager, 'getConfig', async (name: string) =>
+      name === 'copy' ? cfg('copy', { branchParent: 'standby' }) : cfg(name),
+    )
+    mock.method(containerManager, 'exists', async () => false)
+    const spies = stubbedCollaborators()
+    try {
+      await mkdir(join(root, 'data'))
+      await writeFile(join(root, 'data', 'standby.signal'), '')
+      for (const copy of [
+        () =>
+          branchManager.createBranch({
+            source: 'standby',
+            name: 'new',
+            offline: true,
+          }),
+        () => branchManager.resetBranch('copy', { offline: true }),
+      ])
+        await assert.rejects(copy, /standby of another PostgreSQL server/)
+      assert.equal(spies.copy.mock.callCount(), 0)
+      assert.deepEqual(await readdir(root), ['data'])
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
   })
 
   it('createBranch refuses CouchDB without stopping the source', async () => {

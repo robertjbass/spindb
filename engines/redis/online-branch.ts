@@ -27,6 +27,7 @@ import {
   mkdir,
   readdir,
   readFile,
+  realpath,
   rm,
   stat,
   statfs,
@@ -115,6 +116,16 @@ async function readTextOrNull(path: string): Promise<string | null> {
     return await readFile(path, 'utf8')
   } catch {
     return null
+  }
+}
+
+/** Null only when the file does not exist; any other failure is an error. */
+async function readIfExists(path: string): Promise<string | null> {
+  try {
+    return await readFile(path, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
   }
 }
 
@@ -701,7 +712,7 @@ export async function copyOnlineRespContainer(
     if (sourceConfig !== null && configHasInclude(sourceConfig)) {
       throw refusal(
         LIVE_BRANCH_ERROR_CODES.unsupportedConfig,
-        `the ${label} configuration uses \`include\`, which could switch AOF back on and start the branch empty. Branch with --offline, or move the included settings into ${CONFIG_FILE[engine]}.`,
+        `the ${label} configuration uses \`include\`, which could switch AOF back on and start the branch empty. Move the included settings into ${CONFIG_FILE[engine]}.`,
       )
     }
     try {
@@ -1021,21 +1032,85 @@ export function withoutReplicationSource(config: string): string {
 }
 
 /**
- * A copy of a replica starts as a server of its own. As a replica it would
- * replace its data with whatever its source's upstream holds.
+ * A file copy cannot be cut off from a master named in an included file:
+ * the branch may share that file with the original, and a CONFIG REWRITE drops
+ * any line that would override it.
  */
-export async function removeReplicationSource(
+export async function assertNoConfigInclude(
+  engine: RespEngine,
+  source: ContainerConfig,
+): Promise<void> {
+  const file = CONFIG_FILE[engine]
+  const config = await readIfExists(
+    join(paths.getContainerPath(source.name, { engine }), file),
+  )
+  if (config !== null && configHasInclude(config)) {
+    throw new SpinDBError(
+      LIVE_BRANCH_ERROR_CODES.unsupportedConfig,
+      `Cannot copy "${source.name}": its ${LABEL[engine]} configuration uses \`include\`, and an included file could make the copy a replica of another server. Move the included settings into ${file}. Nothing was changed.`,
+    )
+  }
+}
+
+/** Replace a copied link to a file with a real file, before anything is written. */
+async function ownCopyOfFile(path: string): Promise<void> {
+  const info = await lstat(path).catch(() => null)
+  if (!info?.isSymbolicLink()) return
+  const content = await readIfExists(path)
+  await unlink(path)
+  if (content !== null) await writeFile(path, content, { mode: 0o600 })
+}
+
+/**
+ * The branch rewrites its configuration and credentials, and a file copy keeps
+ * links as links: writing through one would change the ORIGINAL's file.
+ */
+async function ownCopyOfLinkedFiles(
+  engine: RespEngine,
+  containerPath: string,
+): Promise<void> {
+  await ownCopyOfFile(join(containerPath, CONFIG_FILE[engine]))
+  const credentials = join(containerPath, 'credentials')
+  const info = await lstat(credentials).catch(() => null)
+  if (!info) return
+  if (info.isSymbolicLink()) {
+    const from = await realpath(credentials).catch(() => null)
+    await unlink(credentials)
+    if (!from) return
+    await mkdir(credentials, { mode: 0o700 })
+    for (const name of await readdir(from)) {
+      if (!name.startsWith('.env.')) continue
+      await writeFile(
+        join(credentials, name),
+        await readFile(join(from, name)),
+        { mode: 0o600 },
+      )
+    }
+    return
+  }
+  for (const name of await readdir(credentials)) {
+    if (name.startsWith('.env.')) await ownCopyOfFile(join(credentials, name))
+  }
+}
+
+/**
+ * Make a copied container a server of its own: no file shared with the
+ * original, and no master. As a replica it would replace its data with
+ * whatever the original's master holds.
+ */
+export async function isolateRespBranch(
   engine: RespEngine,
   container: ContainerConfig,
 ): Promise<void> {
-  const file = join(
-    paths.getContainerPath(container.name, { engine }),
-    CONFIG_FILE[engine],
-  )
-  if (!existsSync(file)) return
-  const config = await readFile(file, 'utf8')
-  const next = withoutReplicationSource(config)
-  if (next !== config) await writeFile(file, next)
+  const containerPath = paths.getContainerPath(container.name, { engine })
+  await ownCopyOfLinkedFiles(engine, containerPath)
+  const file = join(containerPath, CONFIG_FILE[engine])
+  const config = await readIfExists(file)
+  if (config !== null) {
+    const next = withoutReplicationSource(config)
+    if (next !== config) await writeFile(file, next)
+  }
+  await retargetRespBranchCredentials(engine, container)
 }
 
 /** Rewrite DB_URL / DB_PORT in a branch's copied credential files. */

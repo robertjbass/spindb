@@ -52,8 +52,8 @@ import { createBackup } from './backup'
 import {
   completeLiveBranchStart,
   copyOnlineRespContainer,
-  removeReplicationSource,
-  retargetRespBranchCredentials,
+  assertNoConfigInclude,
+  isolateRespBranch,
 } from './online-branch'
 import { getRedisCliPath, REDIS_CLI_NOT_FOUND_ERROR } from './cli-utils'
 import { shouldPassRedisCliUsername } from './cli-common'
@@ -518,9 +518,13 @@ export class RedisEngine extends BaseEngine {
     await copyOnlineRespContainer(Engine.Redis, source, options)
   }
 
+  override async assertFileCopyable(container: ContainerConfig): Promise<void> {
+    await super.assertFileCopyable(container)
+    await assertNoConfigInclude(Engine.Redis, container)
+  }
+
   async prepareBranchedDataDir(container: ContainerConfig): Promise<void> {
-    await removeReplicationSource(Engine.Redis, container)
-    await retargetRespBranchCredentials(Engine.Redis, container)
+    await isolateRespBranch(Engine.Redis, container)
   }
 
   /**

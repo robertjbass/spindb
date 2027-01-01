@@ -8,7 +8,9 @@
 
 - **A branch of a database that replicates from another server connected to that server too.** On MariaDB and MySQL it had the original's identity, so the two kept disconnecting each other. A Redis or Valkey branch replaced its data with the other server's. A PostgreSQL branch made from a stopped database could take over the original's subscription. A branch, a reset branch or a clone now starts with replication off and its own server ID, and stays that way after a restart.
 - **A MySQL branch ran the original's scheduled events a second time.** They are now off on a branch or clone. MariaDB events were already off.
-- To turn either back on, see [docs/BRANCHING.md](docs/BRANCHING.md#replication-and-scheduled-events). A branch made with an older version is not changed: reset it, or turn replication off in it.
+- **A Redis or Valkey branch could change the original's configuration.** This happened when the original's configuration or credential file was a symbolic link. The branch now gets real files of its own.
+- SpinDB now refuses to branch or clone what it cannot keep apart from the original, before it stops anything: a PostgreSQL standby (when it is not running, or with `--offline`), a Redis or Valkey configuration that uses `include`, and a container whose data folder is a symbolic link.
+- To turn replication or events back on, see [docs/BRANCHING.md](docs/BRANCHING.md#replication-and-scheduled-events). A branch made with an older version is not changed: reset it, or turn replication off in it.
 
 ## [0.84.13] - 2026-12-30
 
