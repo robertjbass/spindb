@@ -208,6 +208,9 @@ async function fallbackToDeepCopy(
 async function deepCopy(src: string, dst: string): Promise<void> {
   await cp(src, dst, {
     recursive: true,
+    // Otherwise a relative link becomes an absolute one into `src`, and the
+    // copy would share that file with its source.
+    verbatimSymlinks: true,
     // Node's fs.cp throws ERR_FS_CP_SOCKET on socket/FIFO entries — e.g. a
     // running PgBouncer's `.s.PGSQL` unix socket that lives inside a Postgres
     // data dir — which fails the whole branch on a full (non-reflink) copy.

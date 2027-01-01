@@ -816,7 +816,8 @@ describe('file copies of a replica', () => {
       await symlink('real.conf', join(source, 'redis.conf'))
       await redisEngine.assertFileCopyable(config)
       const copy = join(root, 'target')
-      await cloneDirectory(source, copy)
+      // `win32` takes the full copy used wherever reflinks are missing.
+      await cloneDirectory(source, copy, { platform: 'win32' })
       await isolateRespBranch(Engine.Redis, target)
       assert.equal(
         await readFile(join(copy, 'redis.conf'), 'utf8'),
