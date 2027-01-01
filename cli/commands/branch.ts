@@ -3,6 +3,11 @@ import chalk from 'chalk'
 import { containerManager } from '../../core/container-manager'
 import { branchManager } from '../../core/branch-manager'
 import { spawn } from 'child_process'
+import { getEngine } from '../../engines'
+import {
+  COPY_LOCK_DEFAULT_SECONDS,
+  COPY_LOCK_MAX_SECONDS,
+} from '../../engines/mariadb/copy-lock'
 import {
   ALL_ENGINES,
   type Engine,
@@ -59,6 +64,10 @@ branchCommand
     '--offline',
     'Stop, copy and restart a running source even when the engine can branch it live',
   )
+  .option(
+    '--data-copy <folder>',
+    'MariaDB only: use this point-in-time copy of the data folder, taken during "branch hold", instead of copying. The folder is moved',
+  )
   .action(
     async (
       source: string | undefined,
@@ -69,6 +78,7 @@ branchCommand
         port?: string
         path?: string
         offline?: boolean
+        dataCopy?: string
       },
     ) => {
       try {
@@ -149,6 +159,7 @@ branchCommand
           port,
           ...(options.path ? { path: options.path } : {}),
           offline: options.offline === true,
+          dataCopy: options.dataCopy,
         })
 
         const methodNote = result.method === 'reflink' ? ' (copy-on-write)' : ''
@@ -305,10 +316,19 @@ branchCommand
     '--offline',
     'Stop, copy and restart a running source even when the engine can branch it live',
   )
+  .option(
+    '--data-copy <folder>',
+    'MariaDB only: use this point-in-time copy of the data folder, taken during "branch hold", instead of copying. The folder is moved',
+  )
   .action(
     async (
       name: string,
-      options: { force?: boolean; json?: boolean; offline?: boolean },
+      options: {
+        force?: boolean
+        json?: boolean
+        offline?: boolean
+        dataCopy?: string
+      },
     ) => {
       try {
         const config = await containerManager.getConfig(name)
@@ -342,6 +362,7 @@ branchCommand
         spinner?.start()
         const result = await branchManager.resetBranch(name, {
           offline: options.offline === true,
+          dataCopy: options.dataCopy,
         })
         spinner?.succeed(`Reset "${name}" to "${config.branchParent}"`)
 
@@ -361,6 +382,77 @@ branchCommand
         } else if (result.warning) {
           console.log(uiWarning(result.warning))
         }
+      } catch (error) {
+        return exitWithError({
+          message: (error as Error).message,
+          json: options.json,
+          errorCode: error instanceof SpinDBError ? error.code : undefined,
+        })
+      }
+    },
+  )
+
+// ---- branch hold ----
+branchCommand
+  .command('hold <source>')
+  .description(
+    'Hold a running MariaDB still while you take a filesystem snapshot for --data-copy',
+  )
+  .option(
+    '--max-seconds <seconds>',
+    `Longest time writes may wait (1-${COPY_LOCK_MAX_SECONDS})`,
+    String(COPY_LOCK_DEFAULT_SECONDS),
+  )
+  .option('-j, --json', 'Output each step as one line of JSON')
+  .action(
+    async (source: string, options: { maxSeconds: string; json?: boolean }) => {
+      try {
+        const maxSeconds = Number(options.maxSeconds)
+        if (
+          !Number.isInteger(maxSeconds) ||
+          maxSeconds < 1 ||
+          maxSeconds > COPY_LOCK_MAX_SECONDS
+        ) {
+          throw new Error(
+            `--max-seconds must be a whole number from 1 to ${COPY_LOCK_MAX_SECONDS}.`,
+          )
+        }
+        const config = await containerManager.getConfig(source)
+        if (!config || isRemoteContainer(config)) {
+          throw new Error(`Local container "${source}" not found`)
+        }
+        const engine = getEngine(config.engine)
+        if (!engine.supportsDataCopy) {
+          throw new Error(
+            `"branch hold" is not supported for ${config.engine}.`,
+          )
+        }
+        await engine.assertFileCopyable(config)
+        // Listen first: the caller may release, or die, at any moment.
+        const released = new Promise<void>((resolve) => {
+          for (const event of ['data', 'end', 'close', 'error'])
+            process.stdin.once(event, () => resolve())
+        })
+        const lock = await engine.holdForCopy(config, { maxSeconds })
+        console.log(
+          options.json
+            ? JSON.stringify({
+                held: true,
+                waitedMs: lock.waitedMs,
+                maxSeconds,
+              })
+            : uiWarning(
+                `Writes to "${source}" now wait, for at most ${maxSeconds} s. Take the snapshot, then press Enter.`,
+              ),
+        )
+        await released
+        const { heldMs } = await lock.release()
+        console.log(
+          options.json
+            ? JSON.stringify({ released: true, heldMs })
+            : uiSuccess(`Released after ${heldMs} ms. The snapshot is good.`),
+        )
+        process.stdin.destroy()
       } catch (error) {
         return exitWithError({
           message: (error as Error).message,

@@ -34,6 +34,7 @@ import {
 } from './helpers'
 import { runDroppedPrimaryScenario } from './primary-database-scenario'
 import { assert, assertEqual, assertDeepEqual } from '../utils/assertions'
+import { cloneDirectory } from '../../core/cow-copy'
 import { branchManager } from '../../core/branch-manager'
 import { containerManager } from '../../core/container-manager'
 import { processManager } from '../../core/process-manager'
@@ -433,6 +434,152 @@ describe('MariaDB Integration Tests', () => {
     await isolated()
     await branchManager.deleteBranch(branchName)
     await runScriptSQL(containerName, 'STOP SLAVE; RESET SLAVE ALL', DATABASE)
+  })
+
+  it('holds writes for a live copy and always lets them go again', async () => {
+    const engine = getEngine(ENGINE)
+    const source = (await containerManager.getConfig(containerName))!
+    await engine.executeQuery(
+      source,
+      'CREATE TABLE hold_probe (id INT PRIMARY KEY)',
+      { database: DATABASE },
+    )
+    let id = 0
+    // How long one write takes from now.
+    const write = async () => {
+      const started = Date.now()
+      await engine.executeQuery(
+        source,
+        `INSERT INTO hold_probe VALUES (${++id})`,
+        { database: DATABASE },
+      )
+      return Date.now() - started
+    }
+    const pause = (ms: number) =>
+      new Promise((resolve) => setTimeout(resolve, ms))
+
+    // Released by the caller.
+    const lock = await engine.holdForCopy(source, { maxSeconds: 20 })
+    let done = false
+    const waiting = write().then((ms) => {
+      done = true
+      return ms
+    })
+    await pause(1500)
+    assert(!done, 'A write should wait while the lock is held')
+    await lock.release()
+    await waiting
+
+    // The caller stalls: the server ends the lock, and release() says so.
+    const stalled = await engine.holdForCopy(source, { maxSeconds: 2 })
+    const waited = await write()
+    assert(waited < 10_000, `The server should end the lock, took ${waited} ms`)
+    let lost = ''
+    await stalled.release().catch((error: { code?: string }) => {
+      lost = error.code ?? ''
+    })
+    assertEqual(lost, 'branch_live_lock_lost', 'A lost lock should be reported')
+
+    // The caller dies: `branch hold` is killed outright.
+    const hold = spawn(
+      process.execPath,
+      [
+        '--import',
+        'tsx',
+        join(__dirname, '../../cli/bin.ts'),
+        ...['branch', 'hold', containerName, '--max-seconds', '60', '--json'],
+      ],
+      { stdio: ['pipe', 'pipe', 'inherit'] },
+    )
+    const [first] = (await once(hold.stdout, 'data')) as [Buffer]
+    assertEqual(JSON.parse(String(first)).held, true, 'The lock should be held')
+    hold.kill('SIGKILL')
+    const afterDeath = await write()
+    assert(
+      afterDeath < 10_000,
+      `The lock outlived its caller: ${afterDeath} ms`,
+    )
+  })
+
+  it('branches and resets from a data copy without stopping the source', async () => {
+    const engine = getEngine(ENGINE)
+    const source = (await containerManager.getConfig(containerName))!
+    const branchName = leakGuard.track(
+      generateTestName('mariadb-test-datacopy'),
+    )
+    const dataDir = paths.getContainerDataPath(containerName, {
+      engine: ENGINE,
+    })
+    const copies = await mkdtemp(
+      join(paths.getEngineContainersPath(ENGINE), '.data-copy-'),
+    )
+    const uptime = async () => {
+      const { rows } = await engine.executeQuery(
+        (await containerManager.getConfig(containerName))!,
+        "SELECT VARIABLE_VALUE AS s FROM information_schema.GLOBAL_STATUS WHERE VARIABLE_NAME = 'UPTIME'",
+      )
+      return Number(rows[0].s)
+    }
+    const names = async (name: string) => {
+      const { rows } = await engine.executeQuery(
+        (await containerManager.getConfig(name))!,
+        'SELECT COUNT(*) AS n FROM hold_probe',
+        { database: DATABASE },
+      )
+      return Number(rows[0].n)
+    }
+    try {
+      // A plain copy is only point-in-time while the server is down.
+      await engine.stop(source)
+      await cloneDirectory(dataDir, join(copies, 'one'))
+      await cloneDirectory(dataDir, join(copies, 'two'))
+      await engine.start(source)
+      const expected = await names(containerName)
+
+      let refused = ''
+      await branchManager
+        .createBranch({
+          source: containerName,
+          name: branchName,
+          dataCopy: dataDir,
+        })
+        .catch((error: Error) => {
+          refused = error.message
+        })
+      assert(
+        /part of/.test(refused),
+        `Own folder should be refused: ${refused}`,
+      )
+
+      const before = await uptime()
+      const created = await branchManager.createBranch({
+        source: containerName,
+        name: branchName,
+        port: testPorts[2],
+        dataCopy: join(copies, 'one'),
+      })
+      assertEqual(created.warning, undefined, 'The branch should start')
+      assertEqual(created.online, true, 'The source should stay up')
+      assertEqual(await names(branchName), expected, 'Branch rows')
+      const { rows } = await engine.executeQuery(
+        created.config,
+        'SELECT @@server_id AS id',
+      )
+      assert(Number(rows[0].id) > 1, 'The branch should have its own server id')
+
+      await engine.executeQuery(created.config, 'DELETE FROM hold_probe', {
+        database: DATABASE,
+      })
+      const reset = await branchManager.resetBranch(branchName, {
+        dataCopy: join(copies, 'two'),
+      })
+      assertEqual(reset.warning, undefined, 'The reset branch should start')
+      assertEqual(await names(branchName), expected, 'Rows after the reset')
+      assert((await uptime()) >= before, 'The source should not have restarted')
+    } finally {
+      await rm(copies, { recursive: true, force: true })
+    }
+    await branchManager.deleteBranch(branchName)
   })
 
   it('should create a new container from connection string (dump/restore)', async () => {

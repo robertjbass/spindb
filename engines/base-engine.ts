@@ -442,6 +442,19 @@ export abstract class BaseEngine {
   }
 
   /**
+   * The engine can be held still (holdForCopy) while the caller takes an
+   * atomic copy of its data directory, and branch from that copy.
+   */
+  supportsDataCopy = false
+
+  async holdForCopy(
+    _container: ContainerConfig,
+    _options: { maxSeconds: number },
+  ): Promise<{ waitedMs: number; release: () => Promise<{ heldMs: number }> }> {
+    throw new Error('This engine cannot be held still for a live copy')
+  }
+
+  /**
    * Refuse a file copy of this container that could not be made independent of
    * it. Called before a branch, reset or clone stops or removes anything.
    * Online copies have checks of their own.

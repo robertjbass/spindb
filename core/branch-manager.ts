@@ -21,16 +21,16 @@
  */
 
 import { existsSync } from 'fs'
-import { copyFile, mkdir, rename, rm } from 'fs/promises'
+import { copyFile, lstat, mkdir, realpath, rename, rm } from 'fs/promises'
 import { execFile } from 'child_process'
 import { promisify } from 'util'
 import { randomBytes } from 'crypto'
-import { basename, join, extname, dirname } from 'path'
+import { basename, join, extname, dirname, sep } from 'path'
 import { paths } from '../config/paths'
 import { containerManager, assertDataDirCopyable } from './container-manager'
 import { processManager } from './process-manager'
 import { startContainerWithRetry } from './start-with-retry'
-import { cloneDirectory, type CopyMethod } from './cow-copy'
+import { cloneDirectory, findSharedLink, type CopyMethod } from './cow-copy'
 import { logDebug } from './error-handler'
 import { isFileLockedError, walSiblings, walSize } from './file-database'
 import { isZombieProcess } from './process-liveness'
@@ -191,6 +191,8 @@ class BranchManager {
      * online branching. No effect on file-based engines.
      */
     offline?: boolean
+    /** See assertDataCopyUsable. The source is never stopped. */
+    dataCopy?: string
   }): Promise<CreateBranchResult> {
     const {
       source,
@@ -200,6 +202,7 @@ class BranchManager {
       gitBranch,
       path,
       offline = false,
+      dataCopy,
     } = options
 
     if (!containerManager.isValidName(name)) {
@@ -234,6 +237,9 @@ class BranchManager {
       )
     }
 
+    if (dataCopy)
+      await this.assertDataCopyUsable(sourceConfig, dataCopy, offline)
+
     if (isFileBasedEngine(engine)) {
       return this.createFileBasedBranch({
         source,
@@ -252,7 +258,47 @@ class BranchManager {
       port,
       gitBranch,
       offline,
+      dataCopy,
     })
+  }
+
+  /**
+   * `dataCopy` is a point-in-time copy of the source's data directory that the
+   * caller took while `spindb branch hold` kept the source still. Refuses one
+   * that cannot be used, before anything is created, stopped or removed.
+   */
+  private async assertDataCopyUsable(
+    source: ContainerConfig,
+    dataCopy: string,
+    offline: boolean,
+  ): Promise<void> {
+    const { name, engine } = source
+    const implementation = getEngine(engine)
+    if (!implementation.supportsDataCopy) {
+      throw new Error(`--data-copy is not supported for ${engine}.`)
+    }
+    if (offline) {
+      throw new Error('--data-copy and --offline cannot be used together.')
+    }
+    const info = await lstat(dataCopy).catch(() => null)
+    if (!info?.isDirectory()) {
+      throw new Error(`The data copy "${dataCopy}" is not a folder.`)
+    }
+    const copy = (await realpath(dataCopy)) + sep
+    const container =
+      (await realpath(paths.getContainerPath(name, { engine }))) + sep
+    if (copy.startsWith(container) || container.startsWith(copy)) {
+      throw new Error(
+        `The data copy "${dataCopy}" is part of "${name}" itself. Pass a separate copy: it is moved into the branch.`,
+      )
+    }
+    const link = await findSharedLink(dataCopy)
+    if (link) {
+      throw new Error(
+        `The data copy has a symbolic link that leads outside it: ${link}.`,
+      )
+    }
+    await implementation.assertFileCopyable(source)
   }
 
   private async createServerBranch(opts: {
@@ -263,12 +309,20 @@ class BranchManager {
     port?: number
     gitBranch?: string
     offline: boolean
+    dataCopy?: string
   }): Promise<CreateBranchResult> {
-    const { source, sourceConfig, offline } = opts
+    const { source, sourceConfig, offline, dataCopy } = opts
     const { engine } = sourceConfig
 
     // Use an engine-native online backup when available; otherwise stop first.
     const sourceWasRunning = await processManager.isRunning(source, { engine })
+    if (dataCopy) {
+      return this.copyAndStartServerBranch({
+        ...opts,
+        online: sourceWasRunning,
+        sourceNeedsStop: false,
+      })
+    }
     const online =
       sourceWasRunning && !offline && getEngine(engine).supportsOnlineBranch
     const sourceNeedsStop = sourceWasRunning && !online
@@ -297,9 +351,10 @@ class BranchManager {
     gitBranch?: string
     online: boolean
     sourceNeedsStop: boolean
+    dataCopy?: string
   }): Promise<CreateBranchResult> {
     const { source, sourceConfig, name, start, port, gitBranch } = opts
-    const { online, sourceNeedsStop } = opts
+    const { online, sourceNeedsStop, dataCopy } = opts
     const { engine } = sourceConfig
     if (sourceNeedsStop) {
       await this.stopServerForCopy(sourceConfig)
@@ -311,7 +366,8 @@ class BranchManager {
         sourceName: source,
         targetName: name,
         strategy: 'cow',
-        online,
+        online: online && !dataCopy,
+        dataCopy,
         lineage: { branchParent: source },
         port,
       })
@@ -760,9 +816,11 @@ class BranchManager {
     options: {
       /** Force the stop, copy, restart path even when the engine supports online branching. */
       offline?: boolean
+      /** See assertDataCopyUsable. The parent is never stopped. */
+      dataCopy?: string
     } = {},
   ): Promise<CreateBranchResult> {
-    const { offline = false } = options
+    const { offline = false, dataCopy } = options
     const branchConfig = await containerManager.getConfig(name)
     if (!branchConfig) {
       throw new Error(`Container "${name}" not found`)
@@ -785,6 +843,10 @@ class BranchManager {
     }
 
     const { engine } = branchConfig
+    if (dataCopy) {
+      await this.assertDataCopyUsable(parentConfig, dataCopy, offline)
+      return this.resetFromOnlineParent(branchConfig, parentConfig, dataCopy)
+    }
     if (isFileBasedEngine(engine)) {
       return this.resetFileBasedBranch(branchConfig, parentConfig)
     }
@@ -891,6 +953,7 @@ class BranchManager {
   private async resetFromOnlineParent(
     branch: ContainerConfig,
     parent: ContainerConfig,
+    dataCopy?: string,
   ): Promise<CreateBranchResult> {
     const { name, engine } = branch
     const pendingName = `reset_${randomBytes(8).toString('hex')}`
@@ -906,7 +969,8 @@ class BranchManager {
       sourceName: parent.name,
       targetName: pendingName,
       strategy: 'cow',
-      online: true,
+      online: !dataCopy,
+      dataCopy,
       lineage: { branchParent: parent.name },
       port: branch.port,
     })

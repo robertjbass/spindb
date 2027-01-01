@@ -49,7 +49,12 @@ import {
 } from './restore'
 import { createBackup } from './backup'
 import { buildMariaDbEnv } from './env'
-import { newServerId, removeReplicaConnections } from './branch-isolation'
+import {
+  findExternalTable,
+  newServerId,
+  removeReplicaConnections,
+} from './branch-isolation'
+import { acquireCopyLock, type CopyLock } from './copy-lock'
 import { findMariaDbClientPluginDir } from './client-plugins'
 import { normalizeMysqlDumpForMariaDb } from './dump-normalize'
 import { normalizeMariaDbDumpFile } from '../mysql/dump-normalize'
@@ -502,6 +507,43 @@ export class MariaDBEngine extends BaseEngine {
         reject(err)
       })
     }).finally(() => rm(setupTemp, { recursive: true, force: true }))
+  }
+
+  supportsDataCopy = true
+
+  async holdForCopy(
+    container: ContainerConfig,
+    options: { maxSeconds: number },
+  ): Promise<CopyLock> {
+    const auth = await this.getLocalAdminAuth(container.name)
+    return acquireCopyLock({
+      client: await this.getMariadbClientPath(),
+      args: [
+        '--no-defaults',
+        ...(isWindows()
+          ? ['--host=127.0.0.1', `--port=${container.port}`]
+          : [
+              '--protocol=socket',
+              `--socket=${this.socketPath(container.name)}`,
+            ]),
+        `--user=${auth.user}`,
+      ],
+      env: buildMariaDbEnv(auth.password),
+      maxSeconds: options.maxSeconds,
+    })
+  }
+
+  async assertFileCopyable(container: ContainerConfig): Promise<void> {
+    await super.assertFileCopyable(container)
+    const { name } = container
+    const external = await findExternalTable(
+      paths.getContainerDataPath(name, { engine: ENGINE }),
+    )
+    if (external) {
+      throw new Error(
+        `Cannot copy "${name}": the table in ${external} keeps its data outside the container's folder (DATA DIRECTORY), so the copy would share it with the original. Rebuild the table without DATA DIRECTORY, then try again. Nothing was changed.`,
+      )
+    }
   }
 
   async prepareBranchedDataDir(container: ContainerConfig): Promise<void> {

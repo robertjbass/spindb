@@ -3,7 +3,10 @@ import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { removeReplicaConnections } from '../../engines/mariadb/branch-isolation'
+import {
+  findExternalTable,
+  removeReplicaConnections,
+} from '../../engines/mariadb/branch-isolation'
 import { setPersistedVariables } from '../../engines/mysql/branch-isolation'
 import { paths } from '../../config/paths'
 import { containerManager } from '../../core/container-manager'
@@ -379,6 +382,19 @@ describe('copied MySQL-family data directories', () => {
         (await readdir(dir)).sort(),
         [...kept, 'master-data'].sort(),
       )
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('finds a MariaDB table that keeps its data outside the directory', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'spindb-isolation-'))
+    try {
+      await mkdir(join(dir, 'app'))
+      await writeFile(join(dir, 'app', 'orders.ibd'), '')
+      assert.equal(await findExternalTable(dir), null)
+      await writeFile(join(dir, 'app', 'logs#P#p0.isl'), '/mnt/x.ibd')
+      assert.equal(await findExternalTable(dir), join('app', 'logs#P#p0.isl'))
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
