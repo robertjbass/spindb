@@ -272,6 +272,7 @@ class BranchManager {
     const online =
       sourceWasRunning && !offline && getEngine(engine).supportsOnlineBranch
     const sourceNeedsStop = sourceWasRunning && !online
+    if (!online) await getEngine(engine).assertFileCopyable(sourceConfig)
     const releaseLock =
       online && needsLiveBranchLock(engine)
         ? await acquireLiveBranchLock()
@@ -803,6 +804,7 @@ class BranchManager {
       }
     }
 
+    await getEngine(engine).assertFileCopyable(parentConfig)
     const branchWasRunning = await processManager.isRunning(name, { engine })
     if (branchWasRunning) {
       await this.stopServerForCopy(branchConfig)

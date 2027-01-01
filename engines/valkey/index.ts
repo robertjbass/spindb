@@ -49,7 +49,8 @@ import { createBackup } from './backup'
 import {
   completeLiveBranchStart,
   copyOnlineRespContainer,
-  retargetRespBranchCredentials,
+  assertNoConfigInclude,
+  isolateRespBranch,
 } from '../redis/online-branch'
 import { getValkeyCliPath, VALKEY_CLI_NOT_FOUND_ERROR } from './cli-utils'
 import {
@@ -629,8 +630,13 @@ export class ValkeyEngine extends BaseEngine {
     await copyOnlineRespContainer(Engine.Valkey, source, options)
   }
 
+  override async assertFileCopyable(container: ContainerConfig): Promise<void> {
+    await super.assertFileCopyable(container)
+    await assertNoConfigInclude(Engine.Valkey, container)
+  }
+
   async prepareBranchedDataDir(container: ContainerConfig): Promise<void> {
-    await retargetRespBranchCredentials(Engine.Valkey, container)
+    await isolateRespBranch(Engine.Valkey, container)
   }
 
   /**
