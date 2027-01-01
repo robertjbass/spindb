@@ -453,11 +453,17 @@ export function setConfigDirective(
 export function configDirectiveName(line: string): string | null {
   const text = line.trimStart()
   if (!text || text.startsWith('#')) return null
-  const quote = text[0]
-  if (quote !== '"' && quote !== "'") return text.split(/\s/, 1)[0]
+  // A quote may also open in the middle of a word: replica"of".
+  let quote = ''
   let name = ''
-  for (let i = 1; i < text.length; i++) {
+  for (let i = 0; i < text.length; i++) {
     const ch = text[i]
+    if (!quote) {
+      if (/\s/.test(ch)) return name
+      if (ch === '"' || ch === "'") quote = ch
+      else name += ch
+      continue
+    }
     if (ch === quote) return name
     if (ch !== '\\' || i + 1 >= text.length) {
       name += ch

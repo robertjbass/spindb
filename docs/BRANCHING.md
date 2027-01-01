@@ -30,6 +30,19 @@ Running **Redis** and **Valkey** sources (Linux and macOS) stay online too. Spin
 
 The branch is built from the source's configuration file and its RDB, so runtime settings changed with `CONFIG SET` and never written back with `CONFIG REWRITE` (for example `maxmemory` or `save`) are not carried to the branch: it starts with the settings in the file. Run `CONFIG REWRITE` on the source first if the branch needs them.
 
+### MariaDB from a snapshot (`hold` and `--data-copy`)
+
+A running **MariaDB** source can be branched without stopping it, if you can take an **atomic** snapshot of its data folder (ZFS, Btrfs, LVM). SpinDB holds the writes and builds the branch; the snapshot is yours. Copying the files one by one is not enough, even during the hold, because InnoDB keeps writing pages.
+
+1. `spindb branch hold <source> --max-seconds 10 --json` waits for running statements, pauses commits (`BACKUP STAGE BLOCK_COMMIT`), flushes the logs and prints `{"held":true,"waitedMs":...,"maxSeconds":10}`. Reads continue.
+2. Take the snapshot.
+3. Send a line to the command, or close its input. It releases the writes and prints `{"released":true,"heldMs":...}`. Use the snapshot only after that line.
+4. Copy the data folder out of the snapshot to a place on the same filesystem as the SpinDB containers, then run `spindb branch <source> <name> --data-copy <folder>`, or `spindb branch reset <name> --data-copy <folder>`. The folder is moved into the branch, not copied.
+
+The hold cannot outlive its limit: the server ends it after `--max-seconds` (10 by default, 60 at most), and at once when the command or its caller dies. If it ended early, the command fails with `branch_live_lock_lost`: discard that snapshot.
+
+Refusals have an `errorCode` with `--json`: `branch_live_binary_log` (the source's binary log is on, so the copy might not start without it), `branch_live_lock_failed` and `branch_live_lock_lost`. SpinDB never stops the source instead. Without `--data-copy`, a MariaDB branch stops the source briefly, as before.
+
 ### Forcing the stop path (`--offline`)
 
 `spindb branch <source> <name> --offline` and `spindb branch reset <name> --offline` skip the live path on every engine, PostgreSQL included: a running source is briefly stopped, copied and restarted, exactly as for engines without live support. Without the flag the behavior is unchanged. File-based engines ignore it. `--json` output reports which path ran in `online` (`true` only when a running source was copied without stopping it).
@@ -46,7 +59,7 @@ A branch (and a `spindb clone`) never connects to the server its source replicat
 | --- | --- | --- | --- |
 | MariaDB | Removes the replica connections (the GTID position stays) and passes its own `--server-id` on every start | `CHANGE MASTER TO ...; START SLAVE;` | `SET GLOBAL event_scheduler = ON;` (MariaDB always starts with it off) |
 | MySQL | Saves `skip_replica_start = ON`, `event_scheduler = OFF` and its own `server_id` in `mysqld-auto.cnf`, starts with `--persisted-globals-load=ON` so an option file cannot switch that file off, and gets a new server UUID | `START REPLICA; RESET PERSIST skip_replica_start;` | `SET PERSIST event_scheduler = ON;` |
-| PostgreSQL | Saves `max_logical_replication_workers = 0` and `cron.launch_active_jobs = off` | `ALTER SYSTEM RESET max_logical_replication_workers;` and restart. Give the subscription a replication slot of its own first | `ALTER SYSTEM SET cron.launch_active_jobs = on;` and restart |
+| PostgreSQL | Saves `max_logical_replication_workers = 0` and `cron.launch_active_jobs = off` | `ALTER SYSTEM RESET max_logical_replication_workers;` and restart. Give the subscription a replication slot of its own first | `ALTER SYSTEM SET cron.launch_active_jobs = on;` and restart. In a branch of a running source, first add `pg_cron` back: `ALTER SYSTEM SET shared_preload_libraries = 'pg_cron';` (with any other library it needs) |
 | Redis, Valkey | Removes `replicaof` from the configuration | `REPLICAOF <host> <port>` and `CONFIG REWRITE` | n/a |
 
 Some sources are refused before anything is stopped or changed, because a file copy of them could not be kept apart:
@@ -54,6 +67,7 @@ Some sources are refused before anything is stopped or changed, because a file c
 - a PostgreSQL physical standby (branched while stopped, with `--offline`, or cloned): promote it first, or branch the primary
 - a Redis or Valkey configuration that uses `include`: move the included settings into the main file
 - any container with a symbolic link that is absolute or leads outside its folder: replace the link with the real files
+- a MariaDB or MySQL database with an InnoDB table made with `DATA DIRECTORY`, or a MySQL tablespace outside the data folder: move it into the data folder
 - a MySQL `mysqld-auto.cnf` in a format SpinDB does not know
 
 Not covered: a Meilisearch branch keeps the source's webhooks, and a ClickHouse branch keeps its Kafka tables.

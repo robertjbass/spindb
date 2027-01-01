@@ -362,6 +362,10 @@ class BranchManager {
 
     let result: { config: ContainerConfig; method: CopyMethod }
     try {
+      // Again after the clean stop: what is on disk is final only now.
+      if (sourceNeedsStop) {
+        await getEngine(engine).assertFileCopyable(sourceConfig)
+      }
       result = await containerManager.copyContainerData({
         sourceName: source,
         targetName: name,
@@ -877,6 +881,13 @@ class BranchManager {
     if (parentWasRunning) {
       try {
         await this.stopServerForCopy(parentConfig)
+        try {
+          // Again after the clean stop: what is on disk is final only now.
+          await getEngine(engine).assertFileCopyable(parentConfig)
+        } catch (error) {
+          await this.restartStoppedSource(parentConfig)
+          throw error
+        }
       } catch (error: unknown) {
         // The existing branch has not been copied or removed yet.
         if (branchWasRunning) {

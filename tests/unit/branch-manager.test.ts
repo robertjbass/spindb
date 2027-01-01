@@ -1,13 +1,25 @@
 import { describe, it, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import {
+  readFile,
+  mkdir,
+  mkdtemp,
+  readdir,
+  rm,
+  writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   findExternalTable,
   removeReplicaConnections,
 } from '../../engines/mariadb/branch-isolation'
-import { setPersistedVariables } from '../../engines/mysql/branch-isolation'
+import {
+  dictionaryFileNames,
+  findExternalFile,
+  isolateCopiedDataDir,
+  setPersistedVariables,
+} from '../../engines/mysql/branch-isolation'
 import { paths } from '../../config/paths'
 import { containerManager } from '../../core/container-manager'
 import { branchManager } from '../../core/branch-manager'
@@ -395,6 +407,106 @@ describe('copied MySQL-family data directories', () => {
       assert.equal(await findExternalTable(dir), null)
       await writeFile(join(dir, 'app', 'logs#P#p0.isl'), '/mnt/x.ibd')
       assert.equal(await findExternalTable(dir), join('app', 'logs#P#p0.isl'))
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('finds a MySQL file that the data dictionary places elsewhere', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'spindb-isolation-'))
+    // Records as mysqld 8.0 and 9.7 write them: length, flags, position and
+    // type, pointer, name, tablespace id.
+    const record = (name: string, flags = 0, pointer = [0, 0xda]) => {
+      const { length } = name
+      return Buffer.concat([
+        Buffer.from(
+          length < 128 ? [length] : [length & 0xff, 0x80 | (length >> 8)],
+        ),
+        Buffer.from([flags, 0, 0x48, ...pointer]),
+        Buffer.from(name),
+        Buffer.from([0, 0, 0, 0, 0, 0, 0, 3]),
+      ])
+    }
+    const dictionary = (...records: Buffer[]) =>
+      writeFile(
+        join(dir, 'mysql.ibd'),
+        Buffer.concat([Buffer.alloc(9), ...records]),
+      )
+    const inside = record('./sys/sys_config.ibd')
+    try {
+      assert.equal(await findExternalFile(dir), null)
+      await dictionary(inside, record('./app/t#p#p0.ibd'))
+      assert.equal(await findExternalFile(dir), null)
+      await dictionary(inside, record('/mnt/old/t.ibd', 0x20))
+      assert.equal(await findExternalFile(dir), null, 'a deleted record')
+      // Dropped tables never count, whatever their names look like.
+      await dictionary(
+        inside,
+        ...Array.from({ length: 400 }, (_, i) =>
+          record(`/mnt/${'x'.repeat(i)}/t.ibd`, 0x20 | (i % 9)),
+        ),
+      )
+      assert.equal(await findExternalFile(dir), null, 'many deleted records')
+      await dictionary(inside, record('/mnt/fast disk/app/t.ibd'), inside)
+      assert.equal(await findExternalFile(dir), '/mnt/fast disk/app/t.ibd')
+      await dictionary(inside, record('../elsewhere/u.ibu'), inside)
+      assert.equal(await findExternalFile(dir), '../elsewhere/u.ibu')
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('reads a MySQL file name of any length and any repeated character', () => {
+    for (const fill of [' ', '0', 'P', 'x', '\x7f']) {
+      for (const pointer of [
+        [0, 0xda],
+        [0x78, 0x78],
+      ]) {
+        for (let length = 5; length <= 512; length++) {
+          const name = `/${fill.repeat(length - 5)}.ibd`
+          const header =
+            length < 128 ? [length] : [length & 0xff, 0x80 | (length >> 8)]
+          const row = (flags: number) =>
+            Buffer.concat([
+              Buffer.from([0, 0, ...header, flags, 0, 0x48, ...pointer]),
+              Buffer.from(name),
+              Buffer.from([0, 0, 0, 0, 0, 0, 0, 3]),
+            ])
+          assert.deepEqual(dictionaryFileNames(row(0)), [name])
+          assert.deepEqual(dictionaryFileNames(row(0x20)), [])
+        }
+      }
+    }
+  })
+
+  it('isolates the settings of a leftover mysqld-auto.cnf.backup', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'spindb-isolation-'))
+    const main = join(dir, 'mysqld-auto.cnf')
+    const settings = (Value: string) =>
+      setPersistedVariables('', {
+        mysql_static_variables: { server_id: '1' },
+        mysql_dynamic_variables: { max_connections: Value },
+      })
+    const kept = async () =>
+      JSON.parse(await readFile(main, 'utf8')) as Record<
+        string,
+        Record<string, { Value: string }>
+      >
+    try {
+      await writeFile(main, settings('10'))
+      // mysqld would rename this over the main file on the next start.
+      await writeFile(`${main}.backup`, settings('20'))
+      await isolateCopiedDataDir(dir, 777)
+      let file = await kept()
+      assert.equal(file.mysql_static_variables.server_id.Value, '777')
+      assert.equal(file.mysql_dynamic_variables.max_connections.Value, '20')
+      await assert.rejects(readFile(`${main}.backup`), { code: 'ENOENT' })
+
+      // mysqld ignores a backup that was cut short.
+      await writeFile(`${main}.backup`, settings('30').slice(0, 40))
+      await isolateCopiedDataDir(dir, 778)
+      file = await kept()
+      assert.equal(file.mysql_dynamic_variables.max_connections.Value, '20')
     } finally {
       await rm(dir, { recursive: true, force: true })
     }

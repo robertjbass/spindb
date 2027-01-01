@@ -592,6 +592,8 @@ describe('live branch config include and links', () => {
   it('detects include lines only', () => {
     assert.equal(configHasInclude('port 6379\ninclude /etc/extra.conf\n'), true)
     assert.equal(configHasInclude('  INCLUDE extra.conf'), true)
+    assert.equal(configHasInclude('incl"ude" extra.conf'), true)
+    assert.equal(configHasInclude('"include" extra.conf'), true)
     assert.equal(configHasInclude('# include extra.conf\nport 1'), false)
     assert.equal(configHasInclude('includes-nothing yes'), false)
     assert.equal(configHasInclude('"include" /etc/extra.conf'), true)

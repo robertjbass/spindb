@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+## [0.85.0] - 2027-01-01
+
+### Added
+
+- **A running MariaDB can be branched from a filesystem snapshot, without stopping it.** `spindb branch hold <source>` pauses commits while you take the snapshot, and lets them go again when you press Enter, when the caller dies, or after `--max-seconds` (10 by default, 60 at most). `spindb branch <source> <name> --data-copy <folder>` and `spindb branch reset <name> --data-copy <folder>` then build the branch from that copy of the data folder. The snapshot must be atomic (ZFS, Btrfs, LVM). A source with its binary log on is refused. Ordinary MariaDB branches still stop the source briefly.
+
+### Fixed
+
+- A branch or clone of a MySQL database could run a scheduled event once while it started.
+- A branch or clone of a MySQL database could start with the original's settings, including its server id, when an interrupted `SET PERSIST` had left `mysqld-auto.cnf.backup` behind.
+- A relative symbolic link that leaves the container's folder and comes back through the folder's own name is now refused: in the copy it still pointed at the original.
+- A Redis or Valkey `replicaof` or `include` line with quotes inside the word is now recognized.
+
+## [0.84.15] - 2027-01-01
+
+### Fixed
+
+- **A branch or clone of a MariaDB or MySQL database could damage a table in the original.** An InnoDB table made with `DATA DIRECTORY`, or a MySQL tablespace with a path of its own, keeps its data outside the container's folder. The copy used the original's file, and a write in one could corrupt the table in the other. SpinDB now refuses to branch, reset or clone such a database before anything is stopped, and names the file. MySQL allows such files only in folders listed in `innodb_directories`, which is empty by default. If you already have such a branch, do not write to that table or drop it there.
+
 ## [0.84.14] - 2027-01-01
 
 ### Fixed
