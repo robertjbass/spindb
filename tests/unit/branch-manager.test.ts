@@ -417,7 +417,7 @@ describe('copied MySQL-family data directories', () => {
     file[150 + 24] = options.freed ? 0b0100 : 0
     const page = file.subarray(PAGE)
     page.writeUInt16BE(17855, 24)
-    page.writeUInt16BE(0x8000, 42)
+    page.writeUInt16BE(0x8000 | (2 + records.length), 42)
     page[73] = 7
     let previous = 99
     let free = 120
@@ -459,6 +459,75 @@ describe('copied MySQL-family data directories', () => {
       // Nothing can be said about a dictionary that cannot be read.
       await assert.rejects(find([own], { encrypted: true }), /Cannot tell/)
       await assert.rejects(find([own], { freed: true }), /Cannot tell/)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a MySQL dictionary with a damaged record chain', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'spindb-isolation-'))
+    try {
+      // The last record leads to itself, back to the first, or off the page.
+      for (const next of [0, 0x10000 - 24, 16000]) {
+        const file = mysqlDictionary([own, { name: './app/t.ibd' }])
+        file.writeUInt16BE(next, 16384 + 120 + 7 + 9 + 8 + 7 - 2)
+        assert.equal(dictionaryFileNames(file), null, String(next))
+        await writeFile(join(dir, 'mysql.ibd'), file)
+        await assert.rejects(findExternalFile(dir), /Cannot tell/)
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('finds a MySQL file that only the redo log names after a crash', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'spindb-isolation-'))
+    // One redo log file whose first block starts at log position 8192. The
+    // records after `checkpoint` bytes of it are still to be applied.
+    const redoLog = async (options: {
+      name: string
+      before?: number
+      checkpoint?: number
+      encrypted?: boolean
+    }) => {
+      const { name, before = 0, checkpoint = 0, encrypted } = options
+      const text = Buffer.from(name)
+      const records = Buffer.alloc(before + 2 + text.length + 1)
+      records.writeUInt16BE(text.length + 1, before)
+      text.copy(records, before + 2)
+      const blocks = Math.ceil(records.length / 496)
+      const file = Buffer.alloc(2048 + (blocks + 1) * 512)
+      file.writeBigUInt64BE(BigInt(8192 + 12 + checkpoint), 512 + 8)
+      for (let i = 0; i < blocks; i++) {
+        const content = records.subarray(i * 496, (i + 1) * 496)
+        const block = file.subarray(2048 + i * 512)
+        const length = content.length === 496 ? 512 : 12 + content.length
+        block.writeUInt32BE(17 + i, 0)
+        block.writeUInt16BE(length | (encrypted ? 0x8000 : 0), 4)
+        content.copy(block, 12)
+      }
+      await writeFile(join(dir, '#innodb_redo', '#ib_redo3'), file)
+      return records.length
+    }
+    try {
+      await mkdir(join(dir, '#innodb_redo'))
+      await writeFile(join(dir, 'mysql.ibd'), mysqlDictionary([own]))
+      const name = '/mnt/fast disk/app/t.ibd'
+      // 480: the name continues in the next block.
+      for (const before of [0, 480]) {
+        const end = await redoLog({ name, before })
+        await assert.rejects(
+          findExternalFile(dir),
+          /redo log names \/mnt\/fast/,
+        )
+        if (before > 0) continue
+        await redoLog({ name, checkpoint: end })
+        assert.equal(await findExternalFile(dir), null, 'a clean shutdown')
+      }
+      await redoLog({ name: './app/t.ibd' })
+      assert.equal(await findExternalFile(dir), null, 'an ordinary crash')
+      await redoLog({ name, encrypted: true })
+      await assert.rejects(findExternalFile(dir), /encrypted or compressed/)
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
