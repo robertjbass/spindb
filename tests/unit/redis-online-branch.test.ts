@@ -780,7 +780,9 @@ describe('file copies of a replica', () => {
   ) {
     const root = await mkdtemp(join(tmpdir(), 'resp-copy-'))
     const original = paths.getContainerPath
+    const originalData = paths.getContainerDataPath
     paths.getContainerPath = (name: string) => join(root, name)
+    paths.getContainerDataPath = (name: string) => join(root, name, 'data')
     try {
       const source = join(root, 'source')
       await mkdir(join(source, 'data'), { recursive: true })
@@ -790,6 +792,7 @@ describe('file copies of a replica', () => {
       await check({ root, source })
     } finally {
       paths.getContainerPath = original
+      paths.getContainerDataPath = originalData
       await rm(root, { recursive: true, force: true })
     }
   }
