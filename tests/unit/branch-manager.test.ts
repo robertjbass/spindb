@@ -175,34 +175,52 @@ describe('branchManager CouchDB copy refusal', () => {
     assert.equal(spies.remove.mock.callCount(), 0, 'no container was removed')
   })
 
-  it('refuses a PostgreSQL standby before stopping or removing anything', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'spindb-standby-'))
-    mock.method(paths, 'getContainerPath', () => root)
-    mock.method(paths, 'getContainerDataPath', () => join(root, 'data'))
-    mock.method(containerManager, 'getConfig', async (name: string) =>
-      name === 'copy' ? cfg('copy', { branchParent: 'standby' }) : cfg(name),
-    )
-    mock.method(containerManager, 'exists', async () => false)
-    const spies = stubbedCollaborators()
-    try {
-      await mkdir(join(root, 'data'))
-      await writeFile(join(root, 'data', 'standby.signal'), '')
-      for (const copy of [
-        () =>
-          branchManager.createBranch({
-            source: 'standby',
-            name: 'new',
-            offline: true,
-          }),
-        () => branchManager.resetBranch('copy', { offline: true }),
-      ])
-        await assert.rejects(copy, /standby of another PostgreSQL server/)
-      assert.equal(spies.copy.mock.callCount(), 0)
-      assert.deepEqual(await readdir(root), ['data'])
-    } finally {
-      await rm(root, { recursive: true, force: true })
-    }
-  })
+  for (const { title, engine, file, content, reason } of [
+    {
+      title: 'a PostgreSQL standby',
+      engine: Engine.PostgreSQL,
+      file: 'standby.signal',
+      content: '',
+      reason: /standby of another PostgreSQL server/,
+    },
+    {
+      title: 'an unknown mysqld-auto.cnf format',
+      engine: Engine.MySQL,
+      file: 'mysqld-auto.cnf',
+      content: '{"Version":3}',
+      reason: /format version 3/,
+    },
+  ])
+    it(`refuses ${title} before stopping or removing anything`, async () => {
+      const root = await mkdtemp(join(tmpdir(), 'spindb-refused-'))
+      mock.method(paths, 'getContainerPath', () => root)
+      mock.method(paths, 'getContainerDataPath', () => join(root, 'data'))
+      mock.method(containerManager, 'getConfig', async (name: string) =>
+        name === 'copy'
+          ? cfg('copy', { engine, branchParent: 'source' })
+          : cfg(name, { engine }),
+      )
+      mock.method(containerManager, 'exists', async () => false)
+      const spies = stubbedCollaborators()
+      try {
+        await mkdir(join(root, 'data'))
+        await writeFile(join(root, 'data', file), content)
+        for (const copy of [
+          () =>
+            branchManager.createBranch({
+              source: 'source',
+              name: 'new',
+              offline: true,
+            }),
+          () => branchManager.resetBranch('copy', { offline: true }),
+        ])
+          await assert.rejects(copy, reason)
+        assert.equal(spies.copy.mock.callCount(), 0)
+        assert.deepEqual(await readdir(root), ['data'])
+      } finally {
+        await rm(root, { recursive: true, force: true })
+      }
+    })
 
   it('createBranch refuses CouchDB without stopping the source', async () => {
     mock.method(containerManager, 'getConfig', async () =>

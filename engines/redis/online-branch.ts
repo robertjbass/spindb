@@ -27,7 +27,6 @@ import {
   mkdir,
   readdir,
   readFile,
-  realpath,
   rm,
   stat,
   statfs,
@@ -882,7 +881,7 @@ async function copyEntry(from: string, to: string): Promise<void> {
     if (!target?.isFile()) {
       throw refusal(
         LIVE_BRANCH_ERROR_CODES.unsupportedConfig,
-        `${from} is a link to a directory or a missing file. Branch with --offline, or replace the link with the files themselves.`,
+        `${from} is a link to a directory or a missing file. Replace the link with the files themselves.`,
       )
     }
     // Config and credential files are tiny; a large linked file would be
@@ -890,7 +889,7 @@ async function copyEntry(from: string, to: string): Promise<void> {
     if (target.size > LINKED_FILE_MAX_BYTES) {
       throw refusal(
         LIVE_BRANCH_ERROR_CODES.unsupportedConfig,
-        `${from} links to a ${formatMiB(target.size)} file. Branch with --offline, or replace the link with the file itself.`,
+        `${from} links to a ${formatMiB(target.size)} file. Replace the link with the file itself.`,
       )
     }
   } else if (!info.isFile()) {
@@ -1052,58 +1051,17 @@ export async function assertNoConfigInclude(
   }
 }
 
-/** Replace a copied link to a file with a real file, before anything is written. */
-async function ownCopyOfFile(path: string): Promise<void> {
-  const info = await lstat(path).catch(() => null)
-  if (!info?.isSymbolicLink()) return
-  const content = await readIfExists(path)
-  await unlink(path)
-  if (content !== null) await writeFile(path, content, { mode: 0o600 })
-}
-
 /**
- * The branch rewrites its configuration and credentials, and a file copy keeps
- * links as links: writing through one would change the ORIGINAL's file.
- */
-async function ownCopyOfLinkedFiles(
-  engine: RespEngine,
-  containerPath: string,
-): Promise<void> {
-  await ownCopyOfFile(join(containerPath, CONFIG_FILE[engine]))
-  const credentials = join(containerPath, 'credentials')
-  const info = await lstat(credentials).catch(() => null)
-  if (!info) return
-  if (info.isSymbolicLink()) {
-    const from = await realpath(credentials).catch(() => null)
-    await unlink(credentials)
-    if (!from) return
-    await mkdir(credentials, { mode: 0o700 })
-    for (const name of await readdir(from)) {
-      if (!name.startsWith('.env.')) continue
-      await writeFile(
-        join(credentials, name),
-        await readFile(join(from, name)),
-        { mode: 0o600 },
-      )
-    }
-    return
-  }
-  for (const name of await readdir(credentials)) {
-    if (name.startsWith('.env.')) await ownCopyOfFile(join(credentials, name))
-  }
-}
-
-/**
- * Make a copied container a server of its own: no file shared with the
- * original, and no master. As a replica it would replace its data with
- * whatever the original's master holds.
+ * Make a copied container a server of its own, with no master: as a replica it
+ * would replace its data with whatever the original's master holds. Its files
+ * are its own, since assertFileCopyable refuses links that leave the folder
+ * and a live copy turns links into files.
  */
 export async function isolateRespBranch(
   engine: RespEngine,
   container: ContainerConfig,
 ): Promise<void> {
   const containerPath = paths.getContainerPath(container.name, { engine })
-  await ownCopyOfLinkedFiles(engine, containerPath)
   const file = join(containerPath, CONFIG_FILE[engine])
   const config = await readIfExists(file)
   if (config !== null) {

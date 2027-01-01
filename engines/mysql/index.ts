@@ -27,7 +27,7 @@ import {
 import { configManager } from '../../core/config-manager'
 import { containerManager } from '../../core/container-manager'
 import { newServerId } from '../mariadb/branch-isolation'
-import { isolateCopiedDataDir } from './branch-isolation'
+import { assertIsolatable, isolateCopiedDataDir } from './branch-isolation'
 import {
   getDefaultUsername,
   loadCredentials,
@@ -632,6 +632,13 @@ export class MySQLEngine extends BaseEngine {
         reject(err)
       })
     })
+  }
+
+  override async assertFileCopyable(container: ContainerConfig): Promise<void> {
+    await super.assertFileCopyable(container)
+    await assertIsolatable(
+      paths.getContainerDataPath(container.name, { engine: ENGINE }),
+    )
   }
 
   async prepareBranchedDataDir(container: ContainerConfig): Promise<void> {

@@ -1,5 +1,3 @@
-import { lstat } from 'node:fs/promises'
-import { join } from 'node:path'
 import { paths } from '../config/paths'
 import type {
   ContainerConfig,
@@ -16,6 +14,7 @@ import type {
   CreateUserOptions,
   UserCredentials,
 } from '../types'
+import { findSharedLink } from '../core/cow-copy'
 import { UnsupportedOperationError } from '../core/error-handler'
 import {
   type DatabasePresence,
@@ -449,16 +448,11 @@ export abstract class BaseEngine {
    */
   async assertFileCopyable(container: ContainerConfig): Promise<void> {
     const { name, engine } = container
-    const dir = paths.getContainerPath(name, { engine })
-    const data = paths.getContainerDataPath(name, { engine })
-    // The copy keeps a link as a link, so both would write the same files.
-    for (const path of [dir, data, join(dir, 'container.json')]) {
-      const info = await lstat(path).catch(() => null)
-      if (info?.isSymbolicLink()) {
-        throw new Error(
-          `Cannot copy "${container.name}": ${path} is a symbolic link, so the copy would share it with the original. Replace the link with the real files, then try again. Nothing was changed.`,
-        )
-      }
+    const link = await findSharedLink(paths.getContainerPath(name, { engine }))
+    if (link) {
+      throw new Error(
+        `Cannot copy "${name}": ${link} is a symbolic link to something outside the container's folder, or an absolute link, so the copy would share it with the original. Replace the link with the real files, then try again. Nothing was changed.`,
+      )
     }
   }
 

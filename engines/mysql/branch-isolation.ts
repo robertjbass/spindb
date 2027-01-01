@@ -10,6 +10,7 @@
  * mysqld writes a new `auto.cnf` (the UUID) itself.
  */
 
+import { randomBytes } from 'node:crypto'
 import { readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
@@ -29,12 +30,17 @@ export function setPersistedVariables(
   content: string,
   sections: Record<string, Record<string, string>>,
 ): string {
-  const file: PersistedVariables = content.trim()
-    ? (JSON.parse(content) as PersistedVariables)
-    : { Version: 2 }
-  if (file.Version !== 2) {
+  let file: PersistedVariables | null = { Version: 2 }
+  if (content.trim()) {
+    try {
+      file = JSON.parse(content) as PersistedVariables | null
+    } catch {
+      file = null
+    }
+  }
+  if (file?.Version !== 2) {
     throw new Error(
-      `mysqld-auto.cnf has format version ${String(file.Version)}; SpinDB can only change version 2. Run "RESET PERSIST" on the source, then try again.`,
+      `mysqld-auto.cnf has format version ${String(file?.Version ?? 'unknown')}; SpinDB can only change version 2. Run "RESET PERSIST" on the source, then try again.`,
     )
   }
   for (const [section, values] of Object.entries(sections)) {
@@ -54,18 +60,20 @@ export function setPersistedVariables(
   return JSON.stringify(file)
 }
 
-export async function isolateCopiedDataDir(
+async function readPersistedFile(dataDir: string): Promise<string> {
+  try {
+    return await readFile(join(dataDir, 'mysqld-auto.cnf'), 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return ''
+    throw error
+  }
+}
+
+async function isolatedSettings(
   dataDir: string,
   serverId: number,
-): Promise<void> {
-  const path = join(dataDir, 'mysqld-auto.cnf')
-  let content = ''
-  try {
-    content = await readFile(path, 'utf8')
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-  }
-  const updated = setPersistedVariables(content, {
+): Promise<string> {
+  return setPersistedVariables(await readPersistedFile(dataDir), {
     mysql_static_variables: {
       server_id: String(serverId),
       // mysqld stores the two names of this setting together.
@@ -74,8 +82,23 @@ export async function isolateCopiedDataDir(
     },
     mysql_dynamic_variables: { event_scheduler: 'OFF' },
   })
-  const temporary = `${path}.spindb-tmp`
-  await writeFile(temporary, updated, { mode: 0o640 })
+}
+
+/** Throws when a copy of this data directory could not be isolated. */
+export async function assertIsolatable(dataDir: string): Promise<void> {
+  await isolatedSettings(dataDir, 1)
+}
+
+export async function isolateCopiedDataDir(
+  dataDir: string,
+  serverId: number,
+): Promise<void> {
+  const updated = await isolatedSettings(dataDir, serverId)
+  const path = join(dataDir, 'mysqld-auto.cnf')
+  // `wx` never writes through a file or link that is already there.
+  const temporary = `${path}.${randomBytes(6).toString('hex')}`
+  await rm(temporary, { force: true })
+  await writeFile(temporary, updated, { mode: 0o640, flag: 'wx' })
   await rename(temporary, path)
   await rm(join(dataDir, 'auto.cnf'), { force: true })
 }

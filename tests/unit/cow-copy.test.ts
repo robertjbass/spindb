@@ -1,10 +1,12 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, writeFile, readFile, rm } from 'fs/promises'
+import { mkdtemp, mkdir, writeFile, readFile, rm, symlink } from 'fs/promises'
+import { isWindows } from '../../core/platform-service'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import {
   cloneDirectory,
+  findSharedLink,
   detectCowSupport,
   isTransientReflinkError,
 } from '../../core/cow-copy'
@@ -159,4 +161,35 @@ describe('cow-copy: isTransientReflinkError (EAGAIN retry classifier)', () => {
     )
     assert.equal(isTransientReflinkError('plain string error'), false)
   })
+})
+
+describe('cow-copy: findSharedLink', { skip: isWindows() }, () => {
+  for (const { title, target, shared } of [
+    { title: 'a relative link inside', target: 'real', shared: false },
+    { title: 'an absolute link inside', target: '$ROOT/real', shared: true },
+    { title: 'a link outside', target: '../../outside', shared: true },
+    {
+      title: 'a link that leaves through another link',
+      target: 'up/../outside',
+      shared: true,
+    },
+    { title: 'a broken link', target: 'missing', shared: true },
+  ])
+    it(`${shared ? 'finds' : 'allows'} ${title}`, async () => {
+      const parent = await mkdtemp(join(tmpdir(), 'spindb-link-'))
+      const root = join(parent, 'root')
+      const dir = join(root, 'data')
+      try {
+        await mkdir(dir, { recursive: true })
+        await writeFile(join(parent, 'outside'), '')
+        await writeFile(join(dir, 'real'), '')
+        // Inside the root on its own: `up` is the root itself.
+        await symlink('..', join(dir, 'up'))
+        const link = join(dir, 'link')
+        await symlink(target.replace('$ROOT', dir), link)
+        assert.equal(await findSharedLink(root), shared ? link : null)
+      } finally {
+        await rm(parent, { recursive: true, force: true })
+      }
+    })
 })

@@ -773,7 +773,6 @@ describe('live branch linked directories', () => {
 
 describe('file copies of a replica', () => {
   const replica = 'port 6379\nreplicaof 10.0.0.1 6379\n'
-  const env = 'DB_URL=redis://default:pw@127.0.0.1:6379\n'
 
   async function withSource(
     check: (dirs: { root: string; source: string }) => Promise<void>,
@@ -786,9 +785,8 @@ describe('file copies of a replica', () => {
     try {
       const source = join(root, 'source')
       await mkdir(join(source, 'data'), { recursive: true })
-      await mkdir(join(root, 'shared', 'credentials'), { recursive: true })
+      await mkdir(join(root, 'shared'))
       await writeFile(join(root, 'shared', 'redis.conf'), replica)
-      await writeFile(join(root, 'shared', 'credentials', '.env.a'), env)
       await check({ root, source })
     } finally {
       paths.getContainerPath = original
@@ -803,40 +801,31 @@ describe('file copies of a replica', () => {
     port: 7000,
   } as ContainerConfig
 
-  for (const linked of ['a linked credential file', 'a linked folder']) {
-    it(`never writes to the original through a link (${linked})`, async () => {
-      await withSource(async ({ root, source }) => {
-        const conf = join(root, 'shared', 'redis.conf')
-        const credentials = join(root, 'shared', 'credentials')
-        await symlink(conf, join(source, 'redis.conf'))
-        if (linked === 'a linked folder') {
-          await symlink(credentials, join(source, 'credentials'))
-        } else {
-          await mkdir(join(source, 'credentials'))
-          await symlink(
-            join(credentials, '.env.a'),
-            join(source, 'credentials', '.env.a'),
-          )
-        }
-        const copy = join(root, 'target')
-        await cloneDirectory(source, copy)
-        assert.ok((await lstat(join(copy, 'redis.conf'))).isSymbolicLink())
-        await isolateRespBranch(Engine.Redis, target)
-
-        assert.equal(await readFile(conf, 'utf8'), replica)
-        assert.equal(await readFile(join(credentials, '.env.a'), 'utf8'), env)
-        assert.ok((await lstat(join(copy, 'redis.conf'))).isFile())
-        assert.equal(
-          await readFile(join(copy, 'redis.conf'), 'utf8'),
-          'port 6379\n',
-        )
-        assert.match(
-          await readFile(join(copy, 'credentials', '.env.a'), 'utf8'),
-          /127\.0\.0\.1:7000/,
-        )
-      })
+  it('refuses a linked configuration, and never writes to its target', async () => {
+    await withSource(async ({ root, source }) => {
+      const conf = join(root, 'shared', 'redis.conf')
+      const config = { ...target, name: 'source' }
+      await symlink(conf, join(source, 'redis.conf'))
+      await assert.rejects(
+        redisEngine.assertFileCopyable(config),
+        /symbolic link/,
+      )
+      // A relative link inside the folder is copied along with its target.
+      await rm(join(source, 'redis.conf'))
+      await writeFile(join(source, 'real.conf'), replica)
+      await symlink('real.conf', join(source, 'redis.conf'))
+      await redisEngine.assertFileCopyable(config)
+      const copy = join(root, 'target')
+      await cloneDirectory(source, copy)
+      await isolateRespBranch(Engine.Redis, target)
+      assert.equal(
+        await readFile(join(copy, 'redis.conf'), 'utf8'),
+        'port 6379\n',
+      )
+      assert.equal(await readFile(join(source, 'real.conf'), 'utf8'), replica)
+      assert.equal(await readFile(conf, 'utf8'), replica)
     })
-  }
+  })
 
   it('refuses included files and a linked data folder', async () => {
     await withSource(async ({ root, source }) => {

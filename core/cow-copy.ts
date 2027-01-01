@@ -13,8 +13,16 @@
  * consumers know whether the branch was instant or a full copy.
  */
 
-import { cp, rm, writeFile, lstat } from 'fs/promises'
-import { join } from 'path'
+import {
+  cp,
+  rm,
+  writeFile,
+  lstat,
+  readdir,
+  readlink,
+  realpath,
+} from 'fs/promises'
+import { isAbsolute, join, sep } from 'path'
 import { spawnAsync } from './spawn-utils'
 import { logDebug } from './error-handler'
 
@@ -24,6 +32,44 @@ export type CloneResult = {
   /** 'reflink' when the OS copy-on-write primitive was used, 'copy' for a full byte copy. */
   method: CopyMethod
   durationMs: number
+}
+
+/**
+ * The first symbolic link under `root` that a copy of it would share with the
+ * original, or null. A copy keeps links as links, so only a relative link to
+ * something inside `root` stays the copy's own. A link whose target cannot be
+ * resolved counts as shared. Links are never followed into.
+ */
+export async function findSharedLink(root: string): Promise<string | null> {
+  const info = await lstat(root).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return null
+    throw error
+  })
+  if (!info) return null
+  if (info.isSymbolicLink()) return root
+  const realRoot = await realpath(root)
+  const pending = [root]
+  for (let dir = pending.pop(); dir; dir = pending.pop()) {
+    let entries
+    try {
+      entries = await readdir(dir, { withFileTypes: true })
+    } catch (error) {
+      // A running server drops folders while this walks.
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+      throw error
+    }
+    for (const entry of entries) {
+      const path = join(dir, entry.name)
+      if (entry.isDirectory()) pending.push(path)
+      if (!entry.isSymbolicLink()) continue
+      if (isAbsolute(await readlink(path))) return path
+      const target = await realpath(path).catch(() => null)
+      if (target !== realRoot && !target?.startsWith(realRoot + sep)) {
+        return path
+      }
+    }
+  }
+  return null
 }
 
 /**
