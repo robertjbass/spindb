@@ -90,55 +90,77 @@ export function isExternalFile(file: string, dataDir: string): boolean {
   return !path.startsWith(resolve(dataDir) + sep)
 }
 
+// InnoDB's page format, from its fil0types.h, fsp0fsp.h and page0types.h.
+const PAGE_TYPE = 24
+const PAGE_TYPE_INDEX = 17855
+const SPACE_FLAGS = 54
+const ENCRYPTED = 1 << 13
+const EXTENT_LIST = 150
+const RECORD_FORMAT = 42
+const PAGE_LEVEL = 64
+const INDEX_ID = 66
+const INFIMUM = 99
+const SUPREMUM = 112
+const OWN_NAME = 'mysql.ibd'
+
 /**
- * The InnoDB file names in the data dictionary (`mysql.ibd`), read from the
- * records of the unique index on `tablespace_files.file_name`. Such a record is
- * - the name's length: one byte, or two (low byte first) from 128 on
- * - flags: 0x20 is a deleted record, the low four bits are at most 8
- * - two bytes of position and type: the first is below 0x20, since a page holds
- *   at most 8191 records, and the type (the low three bits) is 0 for a row
- * - a two-byte pointer, the name, and an eight-byte tablespace id
+ * The tablespace files that MySQL's data dictionary (`mysql.ibd`) lists, or
+ * null when it cannot be read this way: it is encrypted, or not in the format
+ * of MySQL 8.0 to 9.x.
  *
- * No byte of a name is below 0x20, so nothing inside a name passes as the
- * position and a name has exactly one possible length.
+ * They come from the unique index on `tablespace_files (file_name, id)`. Its
+ * pages are read record by record along the chain that InnoDB follows, so what
+ * a dropped table leaves in free space or on a freed page is never seen.
  */
-export function dictionaryFileNames(dictionary: Buffer): string[] {
-  const names: string[] = []
-  const HEADER = 5
-  const MAX_LENGTH = 512 * 3
-  for (
-    let dot = dictionary.indexOf('.ib');
-    dot !== -1;
-    dot = dictionary.indexOf('.ib', dot + 1)
-  ) {
-    const end = dot + 4
-    // The high half of the id is zero, which rules out most other text.
-    if (end + 8 > dictionary.length || dictionary.readUInt32BE(end) !== 0) {
+export function dictionaryFileNames(dictionary: Buffer): string[] | null {
+  if (dictionary.length < SPACE_FLAGS + 4) return null
+  const flags = dictionary.readUInt32BE(SPACE_FLAGS)
+  const sizeCode = (flags >> 6) & 0xf
+  const pageSize = sizeCode === 0 ? 16384 : 512 << sizeCode
+  if (flags & ENCRYPTED || pageSize < 4096 || pageSize > 65536) return null
+  const extentPages = Math.max(64, (1024 * 1024) / pageSize)
+  const extentBytes = 24 + extentPages / 4
+
+  // Two bits for every page, kept in the first page of each `pageSize` pages.
+  const isFree = (page: number): boolean => {
+    const inGroup = page % pageSize
+    const bit = (inGroup % extentPages) * 2
+    const extent =
+      (page - inGroup) * pageSize +
+      EXTENT_LIST +
+      Math.floor(inGroup / extentPages) * extentBytes
+    return (dictionary[extent + 24 + (bit >> 3)] & (1 << (bit & 7))) !== 0
+  }
+
+  const indexes = new Map<string, string[]>()
+  const pages = Math.floor(dictionary.length / pageSize)
+  for (let number = 0; number < pages; number++) {
+    const start = number * pageSize
+    const page = dictionary.subarray(start, start + pageSize)
+    if (
+      page.readUInt16BE(PAGE_TYPE) !== PAGE_TYPE_INDEX ||
+      page.readUInt16BE(PAGE_LEVEL) !== 0 ||
+      (page.readUInt16BE(RECORD_FORMAT) & 0x8000) === 0 ||
+      isFree(number)
+    ) {
       continue
     }
-    let start = dot
-    while (start > 0 && dictionary[start - 1] >= 0x20) start--
-    // The pointer before the name can hold any byte, so the name may start
-    // after the first byte found above, never before it.
-    for (let at = start; at < dot && at < start + HEADER; at++) {
-      const length = end - at
-      const flags = at - HEADER
-      if (flags < 2 || length > MAX_LENGTH) continue
-      const isLength =
-        length < 128
-          ? dictionary[flags - 1] === length
-          : dictionary[flags - 1] === (0x80 | (length >> 8)) &&
-            dictionary[flags - 2] === (length & 0xff)
-      const isRow =
-        (dictionary[flags] & 0xd0) === 0 &&
-        (dictionary[flags] & 0x0f) <= 8 &&
-        dictionary[flags + 1] < 0x20 &&
-        (dictionary[flags + 2] & 0x07) === 0
-      if (!isLength || !isRow || dictionary[flags] & 0x20) continue
-      names.push(dictionary.toString('utf8', at, end))
+    const index = page.toString('hex', INDEX_ID, INDEX_ID + 8)
+    const names = indexes.get(index) ?? []
+    indexes.set(index, names)
+
+    // Every record holds the distance to the next one, modulo 64 KiB.
+    let at = INFIMUM
+    for (let count = 0; count < pageSize / 8; count++) {
+      at = (at + page.readUInt16BE(at - 2)) % 65536
+      if (at <= SUPREMUM || at >= pageSize) break
+      if (page[at - 5] & 0x20) continue // deleted
+      const low = page[at - 6]
+      const length = low < 128 ? low : ((low & 0x3f) << 8) | page[at - 7]
+      names.push(page.toString('utf8', at, Math.min(at + length, pageSize)))
     }
   }
-  return names
+  return [...indexes.values()].find((names) => names.includes(OWN_NAME)) ?? null
 }
 
 /**
@@ -150,17 +172,21 @@ export function dictionaryFileNames(dictionary: Buffer): string[] {
 export async function findExternalFile(
   dataDir: string,
 ): Promise<string | null> {
+  const path = join(dataDir, 'mysql.ibd')
+  let dictionary: Buffer
   try {
-    const dictionary = await readFile(join(dataDir, 'mysql.ibd'))
-    return (
-      dictionaryFileNames(dictionary).find((name) =>
-        isExternalFile(name, dataDir),
-      ) ?? null
-    )
+    dictionary = await readFile(path)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
     throw error
   }
+  const names = dictionaryFileNames(dictionary)
+  if (!names) {
+    throw new Error(
+      `Cannot tell whether this database keeps files outside its data directory: ${path} is encrypted or in an unknown format. A copy could change the original's files, so none was made.`,
+    )
+  }
+  return names.find((name) => isExternalFile(name, dataDir)) ?? null
 }
 
 /** Throws when a copy of this data directory could not be isolated. */
