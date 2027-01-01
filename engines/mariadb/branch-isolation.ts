@@ -34,6 +34,29 @@ export async function removeReplicaConnections(dataDir: string): Promise<void> {
   }
 }
 
+/**
+ * An InnoDB table or partition made with `DATA DIRECTORY` leaves a small `.isl`
+ * file that holds the absolute path of its data, so a copy of the directory
+ * opens the original's file. Returns the first one, or null.
+ */
+export async function findExternalTable(
+  dataDir: string,
+): Promise<string | null> {
+  for (const database of await readdir(dataDir, { withFileTypes: true })) {
+    if (!database.isDirectory()) continue
+    const files = await readdir(join(dataDir, database.name)).catch(
+      (error: NodeJS.ErrnoException) => {
+        // A running server can drop a database while this looks.
+        if (error.code === 'ENOENT') return []
+        throw error
+      },
+    )
+    const link = files.find((file) => file.endsWith('.isl'))
+    if (link) return join(database.name, link)
+  }
+  return null
+}
+
 /** A server id no other server is likely to use. The default is 1. */
 export function newServerId(): number {
   return randomInt(2 ** 16, 2 ** 32 - 1)

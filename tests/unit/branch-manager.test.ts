@@ -3,8 +3,14 @@ import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { removeReplicaConnections } from '../../engines/mariadb/branch-isolation'
-import { setPersistedVariables } from '../../engines/mysql/branch-isolation'
+import {
+  findExternalTable,
+  removeReplicaConnections,
+} from '../../engines/mariadb/branch-isolation'
+import {
+  findExternalFile,
+  setPersistedVariables,
+} from '../../engines/mysql/branch-isolation'
 import { paths } from '../../config/paths'
 import { containerManager } from '../../core/container-manager'
 import { branchManager } from '../../core/branch-manager'
@@ -379,6 +385,58 @@ describe('copied MySQL-family data directories', () => {
         (await readdir(dir)).sort(),
         [...kept, 'master-data'].sort(),
       )
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('finds a MariaDB table that keeps its data outside the directory', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'spindb-isolation-'))
+    try {
+      await mkdir(join(dir, 'app'))
+      await writeFile(join(dir, 'app', 'orders.ibd'), '')
+      assert.equal(await findExternalTable(dir), null)
+      await writeFile(join(dir, 'app', 'logs#P#p0.isl'), '/mnt/x.ibd')
+      assert.equal(await findExternalTable(dir), join('app', 'logs#P#p0.isl'))
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('finds a MySQL file that the data dictionary places elsewhere', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'spindb-isolation-'))
+    // Records as mysqld 8.0 and 9.7 write them.
+    const record = (name: string, flags = 0) => {
+      const { length } = name
+      return Buffer.concat([
+        Buffer.from(
+          length < 128 ? [length] : [length & 0xff, 0x80 | (length >> 8)],
+        ),
+        Buffer.from([flags, 0, 0x48, 0, 0xda]),
+        Buffer.from(name),
+        Buffer.from([0, 0, 0, 0, 0, 0, 0, 3]),
+      ])
+    }
+    const dictionary = (...records: Buffer[]) =>
+      writeFile(
+        join(dir, 'mysql.ibd'),
+        Buffer.concat([Buffer.alloc(9), ...records]),
+      )
+    const inside = record('./sys/sys_config.ibd')
+    try {
+      assert.equal(await findExternalFile(dir), null)
+      await dictionary(inside, record('./app/t#p#p0.ibd'))
+      assert.equal(await findExternalFile(dir), null)
+      await dictionary(inside, record('/mnt/old/t.ibd', 0x20))
+      assert.equal(await findExternalFile(dir), null, 'a deleted record')
+      for (const name of [
+        '/mnt/fast disk/app/t.ibd',
+        '../elsewhere/u.ibu',
+        `/mnt/${'x'.repeat(290)}/t.ibd`,
+      ]) {
+        await dictionary(inside, record(name), inside)
+        assert.equal(await findExternalFile(dir), name)
+      }
     } finally {
       await rm(dir, { recursive: true, force: true })
     }

@@ -12,7 +12,7 @@
 
 import { randomBytes } from 'node:crypto'
 import { readFile, rename, rm, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, resolve, sep } from 'node:path'
 
 type PersistedVariable = {
   Value: string
@@ -82,6 +82,69 @@ async function isolatedSettings(
     },
     mysql_dynamic_variables: { event_scheduler: 'OFF' },
   })
+}
+
+/** Whether an InnoDB file name leads outside the data directory. */
+export function isExternalFile(file: string, dataDir: string): boolean {
+  const path = resolve(dataDir, file)
+  return !path.startsWith(resolve(dataDir) + sep)
+}
+
+/**
+ * The InnoDB file names in the data dictionary (`mysql.ibd`), read from the
+ * records of the unique index on `tablespace_files.file_name`. Such a record is
+ * the name's length, three bytes of flags (0x20 in the first: deleted), a
+ * two-byte pointer, the name, and an eight-byte tablespace id.
+ */
+export function dictionaryFileNames(dictionary: Buffer): string[] {
+  const names: string[] = []
+  const HEADER = 6
+  for (
+    let dot = dictionary.indexOf('.ib');
+    dot !== -1;
+    dot = dictionary.indexOf('.ib', dot + 1)
+  ) {
+    const end = dot + 4
+    // The high half of the id is zero, which rules out most other text.
+    if (end + 8 > dictionary.length || dictionary.readUInt32BE(end) !== 0) {
+      continue
+    }
+    for (let length = 5; length <= 512 && end - length > HEADER; length++) {
+      const at = end - length - HEADER
+      const matches =
+        length < 128
+          ? dictionary[at] === length
+          : dictionary[at] === (0x80 | (length >> 8)) &&
+            dictionary[at - 1] === (length & 0xff)
+      const name = dictionary.subarray(end - length, end)
+      if (!matches || name.some((byte) => byte < 0x20)) continue
+      if (!(dictionary[at + 1] & 0x20)) names.push(name.toString('utf8'))
+      break
+    }
+  }
+  return names
+}
+
+/**
+ * An InnoDB file (`DATA DIRECTORY`, a general or undo tablespace) that a
+ * STOPPED server keeps outside its data directory, or null. A copy would open
+ * and change the original's file. A running server answers this itself
+ * (information_schema.FILES), and its `mysql.ibd` can be behind.
+ */
+export async function findExternalFile(
+  dataDir: string,
+): Promise<string | null> {
+  try {
+    const dictionary = await readFile(join(dataDir, 'mysql.ibd'))
+    return (
+      dictionaryFileNames(dictionary).find((name) =>
+        isExternalFile(name, dataDir),
+      ) ?? null
+    )
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
+  }
 }
 
 /** Throws when a copy of this data directory could not be isolated. */
