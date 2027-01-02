@@ -26,8 +26,14 @@ import {
 } from '../../core/platform-service'
 import { configManager } from '../../core/config-manager'
 import { containerManager } from '../../core/container-manager'
+import { processManager } from '../../core/process-manager'
 import { newServerId } from '../mariadb/branch-isolation'
-import { assertIsolatable, isolateCopiedDataDir } from './branch-isolation'
+import {
+  assertIsolatable,
+  findExternalFile,
+  isExternalFile,
+  isolateCopiedDataDir,
+} from './branch-isolation'
 import {
   getDefaultUsername,
   loadCredentials,
@@ -639,6 +645,40 @@ export class MySQLEngine extends BaseEngine {
     await assertIsolatable(
       paths.getContainerDataPath(container.name, { engine: ENGINE }),
     )
+    await this.assertNoExternalFile(container)
+  }
+
+  private async assertNoExternalFile(container: ContainerConfig) {
+    const { name } = container
+    const dataDir = paths.getContainerDataPath(name, { engine: ENGINE })
+    const shared =
+      "keeps its data outside the container's folder, so the copy would share it with the original"
+    if (await processManager.isRunning(name, { engine: ENGINE })) {
+      let files: string[] | null = null
+      try {
+        const { rows } = await this.executeQuery(
+          container,
+          'SELECT FILE_NAME AS file FROM information_schema.FILES',
+          { database: 'mysql' },
+        )
+        files = rows.map((row) => String(row.file))
+      } catch (error) {
+        logDebug(`Could not list the files of "${name}": ${String(error)}`)
+      }
+      if (files) {
+        const external = files.find((file) => isExternalFile(file, dataDir))
+        if (!external) return
+        throw new Error(
+          `Cannot copy "${name}": ${external} ${shared}. Move that table or tablespace into the data folder, then try again. Nothing was changed.`,
+        )
+      }
+    }
+    const external = await findExternalFile(dataDir)
+    if (external) {
+      throw new Error(
+        `Cannot copy "${name}": ${external} ${shared}. Start "${name}", move that table or tablespace into the data folder, then try again. Nothing was changed.`,
+      )
+    }
   }
 
   async prepareBranchedDataDir(container: ContainerConfig): Promise<void> {

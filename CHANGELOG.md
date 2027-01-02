@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.84.15] - 2027-01-01
+
+### Fixed
+
+- **A branch or clone of a MariaDB or MySQL database could damage a table in the original.** An InnoDB table made with `DATA DIRECTORY`, or a MySQL tablespace with a path of its own, keeps its data outside the container's folder. The copy used the original's file, and a write in one could corrupt the table in the other. SpinDB now refuses to branch, reset or clone such a database before anything is stopped, and names the file. MySQL allows such files only in folders listed in `innodb_directories`, which is empty by default. After a crash of MySQL, SpinDB can also ask you to start the database and stop it once first. If you already have such a branch, do not write to that table or drop it there.
+
 ## [0.84.14] - 2027-01-01
 
 ### Fixed

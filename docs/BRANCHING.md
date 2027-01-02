@@ -54,6 +54,7 @@ Some sources are refused before anything is stopped or changed, because a file c
 - a PostgreSQL physical standby (branched while stopped, with `--offline`, or cloned): promote it first, or branch the primary
 - a Redis or Valkey configuration that uses `include`: move the included settings into the main file
 - any container with a symbolic link that is absolute or leads outside its folder: replace the link with the real files
+- a MariaDB or MySQL database with an InnoDB table made with `DATA DIRECTORY`, or a MySQL tablespace outside the data folder: move it into the data folder
 - a MySQL `mysqld-auto.cnf` in a format SpinDB does not know
 
 Not covered: a Meilisearch branch keeps the source's webhooks, and a ClickHouse branch keeps its Kafka tables.
