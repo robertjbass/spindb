@@ -21,16 +21,29 @@
  */
 
 import { existsSync } from 'fs'
-import { copyFile, mkdir, rename, rm } from 'fs/promises'
+import {
+  copyFile,
+  lstat,
+  mkdir,
+  readdir,
+  realpath,
+  rename,
+  rm,
+} from 'fs/promises'
 import { execFile } from 'child_process'
 import { promisify } from 'util'
 import { randomBytes } from 'crypto'
-import { basename, join, extname, dirname } from 'path'
+import { basename, join, extname, dirname, sep } from 'path'
 import { paths } from '../config/paths'
 import { containerManager, assertDataDirCopyable } from './container-manager'
 import { processManager } from './process-manager'
 import { startContainerWithRetry } from './start-with-retry'
-import { cloneDirectory, type CopyMethod } from './cow-copy'
+import {
+  cloneDirectory,
+  findSameFile,
+  findSharedLink,
+  type CopyMethod,
+} from './cow-copy'
 import { logDebug, SpinDBError } from './error-handler'
 import { isFileLockedError, walSiblings, walSize } from './file-database'
 import { isZombieProcess } from './process-liveness'
@@ -172,6 +185,32 @@ type FileEntryUpdate = Partial<{
   gitBranch: string
 }>
 
+/**
+ * The container folder that `folder` is, is inside of or contains, or null.
+ * The previous data that a reset kept counts too.
+ */
+async function overlappingContainer(folder: string): Promise<string | null> {
+  const inner = (await realpath(folder)) + sep
+  const subfolders = async (dir: string) => {
+    const entries = await readdir(dir, { withFileTypes: true })
+    return entries.filter((e) => e.isDirectory()).map((e) => join(dir, e.name))
+  }
+  const root = await realpath(paths.containers)
+  for (const engineFolder of await subfolders(root)) {
+    for (const entry of await subfolders(engineFolder)) {
+      const kept = basename(entry) === RESET_BACKUPS
+      for (const container of kept ? await subfolders(entry) : [entry]) {
+        if (!existsSync(join(container, 'container.json'))) continue
+        const outer = container + sep
+        if (inner.startsWith(outer) || outer.startsWith(inner)) return container
+      }
+    }
+  }
+  return null
+}
+
+const RESET_BACKUPS = '.reset-backups'
+
 class BranchManager {
   /**
    * Create a branch of `source` named `name`.
@@ -203,6 +242,8 @@ class BranchManager {
      * online branching. No effect on file-based engines.
      */
     offline?: boolean
+    /** See assertDataCopyUsable. The source is never stopped. */
+    dataCopy?: string
   }): Promise<CreateBranchResult> {
     const {
       source,
@@ -212,6 +253,7 @@ class BranchManager {
       gitBranch,
       path,
       offline = false,
+      dataCopy,
     } = options
 
     if (!containerManager.isValidName(name)) {
@@ -246,6 +288,9 @@ class BranchManager {
       )
     }
 
+    if (dataCopy)
+      await this.assertDataCopyUsable(sourceConfig, dataCopy, offline)
+
     if (isFileBasedEngine(engine)) {
       return this.createFileBasedBranch({
         source,
@@ -264,7 +309,54 @@ class BranchManager {
       port,
       gitBranch,
       offline,
+      dataCopy,
     })
+  }
+
+  /**
+   * `dataCopy` is a point-in-time copy of the source's data directory that the
+   * caller took while `spindb branch hold` kept the source still. Refuses one
+   * that cannot be used, before anything is created, stopped or removed.
+   */
+  private async assertDataCopyUsable(
+    source: ContainerConfig,
+    dataCopy: string,
+    offline: boolean,
+  ): Promise<void> {
+    const { name, engine } = source
+    const implementation = getEngine(engine)
+    if (!implementation.supportsDataCopy) {
+      throw new Error(`--data-copy is not supported for ${engine}.`)
+    }
+    if (offline) {
+      throw new Error('--data-copy and --offline cannot be used together.')
+    }
+    const info = await lstat(dataCopy).catch(() => null)
+    if (!info?.isDirectory()) {
+      throw new Error(`The data copy "${dataCopy}" is not a folder.`)
+    }
+    const owner = await overlappingContainer(dataCopy)
+    if (owner) {
+      throw new Error(
+        `The data copy "${dataCopy}" overlaps the folder of a database: ${owner}. Pass a separate copy: it is moved into the branch.`,
+      )
+    }
+    const link = await findSharedLink(dataCopy)
+    if (link) {
+      throw new Error(
+        `The data copy has a symbolic link that leads outside it: ${link}.`,
+      )
+    }
+    const shared = await findSameFile(
+      dataCopy,
+      paths.getContainerPath(name, { engine }),
+    )
+    if (shared) {
+      throw new Error(
+        `The data copy is not separate: ${shared} is the same file as one of "${name}" (a hard link), so the branch would write to the original.`,
+      )
+    }
+    await implementation.assertFileCopyable(source)
   }
 
   private async createServerBranch(opts: {
@@ -275,12 +367,20 @@ class BranchManager {
     port?: number
     gitBranch?: string
     offline: boolean
+    dataCopy?: string
   }): Promise<CreateBranchResult> {
-    const { source, sourceConfig, offline } = opts
+    const { source, sourceConfig, offline, dataCopy } = opts
     const { engine } = sourceConfig
 
     // Use an engine-native online backup when available; otherwise stop first.
     const sourceWasRunning = await processManager.isRunning(source, { engine })
+    if (dataCopy) {
+      return this.copyAndStartServerBranch({
+        ...opts,
+        online: sourceWasRunning,
+        sourceNeedsStop: false,
+      })
+    }
     const online =
       sourceWasRunning && !offline && getEngine(engine).supportsOnlineBranch
     const sourceNeedsStop = sourceWasRunning && !online
@@ -309,9 +409,10 @@ class BranchManager {
     gitBranch?: string
     online: boolean
     sourceNeedsStop: boolean
+    dataCopy?: string
   }): Promise<CreateBranchResult> {
     const { source, sourceConfig, name, start, port, gitBranch } = opts
-    const { online, sourceNeedsStop } = opts
+    const { online, sourceNeedsStop, dataCopy } = opts
     const { engine } = sourceConfig
     if (sourceNeedsStop) {
       await this.stopServerForCopy(sourceConfig)
@@ -327,7 +428,8 @@ class BranchManager {
         sourceName: source,
         targetName: name,
         strategy: 'cow',
-        online,
+        online: online && !dataCopy,
+        dataCopy,
         lineage: { branchParent: source },
         port,
       })
@@ -776,9 +878,11 @@ class BranchManager {
     options: {
       /** Force the stop, copy, restart path even when the engine supports online branching. */
       offline?: boolean
+      /** See assertDataCopyUsable. The parent is never stopped. */
+      dataCopy?: string
     } = {},
   ): Promise<CreateBranchResult> {
-    const { offline = false } = options
+    const { offline = false, dataCopy } = options
     const branchConfig = await containerManager.getConfig(name)
     if (!branchConfig) {
       throw new Error(`Container "${name}" not found`)
@@ -801,6 +905,10 @@ class BranchManager {
     }
 
     const { engine } = branchConfig
+    if (dataCopy) {
+      await this.assertDataCopyUsable(parentConfig, dataCopy, offline)
+      return this.resetFromOnlineParent(branchConfig, parentConfig, dataCopy)
+    }
     if (isFileBasedEngine(engine)) {
       return this.resetFileBasedBranch(branchConfig, parentConfig)
     }
@@ -902,7 +1010,7 @@ class BranchManager {
     const { afterInstall } = options
     const { name, engine } = branch
     const branchPath = paths.getContainerPath(name, { engine })
-    const keptRoot = join(dirname(branchPath), '.reset-backups')
+    const keptRoot = join(dirname(branchPath), RESET_BACKUPS)
     const suffix = randomBytes(8).toString('hex')
     const previousPath = join(keptRoot, `${name}-${suffix}`)
     const failedPath = join(keptRoot, `${name}-failed-${suffix}`)
@@ -981,6 +1089,7 @@ class BranchManager {
   private async resetFromOnlineParent(
     branch: ContainerConfig,
     parent: ContainerConfig,
+    dataCopy?: string,
   ): Promise<CreateBranchResult> {
     const { name, engine } = branch
     const pendingName = `reset_${randomBytes(8).toString('hex')}`
@@ -990,7 +1099,8 @@ class BranchManager {
       sourceName: parent.name,
       targetName: pendingName,
       strategy: 'cow',
-      online: true,
+      online: !dataCopy,
+      dataCopy,
       lineage: { branchParent: parent.name },
       port: branch.port,
     })

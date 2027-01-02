@@ -753,7 +753,11 @@ export class MySQLEngine extends BaseEngine {
     ]
     // The settings that keep a copy apart are in mysqld-auto.cnf, which an
     // option file can switch off. The command line wins over option files.
-    if (container.serverId) args.push('--persisted-globals-load=ON')
+    // The scheduler starts before mysqld-auto.cnf switches it, so a due event
+    // could run once; a saved ON (`SET PERSIST`) still wins over this.
+    if (container.serverId) {
+      args.push('--persisted-globals-load=ON', '--event-scheduler=OFF')
+    }
 
     // Engine-agnostic memory budget (persisted on the container, set via
     // `spindb create --memory-budget-mb`). No-op when unset.

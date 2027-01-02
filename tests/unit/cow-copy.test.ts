@@ -173,6 +173,11 @@ describe('cow-copy: findSharedLink', { skip: isWindows() }, () => {
       target: 'up/../outside',
       shared: true,
     },
+    {
+      title: "a link that comes back through the folder's own name",
+      target: '../../root/data/real',
+      shared: true,
+    },
     { title: 'a broken link', target: 'missing', shared: true },
   ])
     it(`${shared ? 'finds' : 'allows'} ${title}`, async () => {

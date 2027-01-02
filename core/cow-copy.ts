@@ -22,7 +22,7 @@ import {
   readlink,
   realpath,
 } from 'fs/promises'
-import { isAbsolute, join, sep } from 'path'
+import { dirname, isAbsolute, join, sep } from 'path'
 import { spawnAsync } from './spawn-utils'
 import { logDebug } from './error-handler'
 
@@ -62,14 +62,66 @@ export async function findSharedLink(root: string): Promise<string | null> {
       const path = join(dir, entry.name)
       if (entry.isDirectory()) pending.push(path)
       if (!entry.isSymbolicLink()) continue
-      if (isAbsolute(await readlink(path))) return path
-      const target = await realpath(path).catch(() => null)
-      if (target !== realRoot && !target?.startsWith(realRoot + sep)) {
-        return path
-      }
+      if (await leavesFolder(realRoot, path)) return path
     }
   }
   return null
+}
+
+/**
+ * The first file under `copy` that is also a file under `original`: a hard
+ * link, as `cp -l` makes. The link count alone proves nothing, because a
+ * snapshot can hold several links to one file of its own.
+ */
+export async function findSameFile(
+  copy: string,
+  original: string,
+): Promise<string | null> {
+  async function* files(root: string): AsyncGenerator<[string, string]> {
+    const pending = [root]
+    for (let dir = pending.pop(); dir; dir = pending.pop()) {
+      try {
+        for (const entry of await readdir(dir, { withFileTypes: true })) {
+          const path = join(dir, entry.name)
+          if (entry.isDirectory()) pending.push(path)
+          if (!entry.isFile()) continue
+          const { dev, ino } = await lstat(path, { bigint: true })
+          yield [`${dev}:${ino}`, path]
+        }
+      } catch (error) {
+        // A running server drops files while this walks.
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      }
+    }
+  }
+  const taken = new Map<string, string>()
+  for await (const [id, path] of files(copy)) taken.set(id, path)
+  for await (const [id] of files(original)) {
+    const path = taken.get(id)
+    if (path) return path
+  }
+  return null
+}
+
+/**
+ * Whether following the link leaves `realRoot` at any step. One that leaves
+ * and comes back through the folder's own name still names the original when
+ * it is copied.
+ */
+async function leavesFolder(realRoot: string, link: string): Promise<boolean> {
+  const text = await readlink(link)
+  if (isAbsolute(text)) return true
+  try {
+    let at = await realpath(dirname(link))
+    for (const part of text.split(sep)) {
+      if (!part || part === '.') continue
+      at = part === '..' ? dirname(at) : await realpath(join(at, part))
+      if (at !== realRoot && !at.startsWith(realRoot + sep)) return true
+    }
+    return false
+  } catch {
+    return true
+  }
 }
 
 /**

@@ -613,6 +613,10 @@ spindb branch mydb mydb-exp --port 6000 # Run the branch on a specific port
 spindb branch mydb mydb-exp --json      # Scriptable: { method: "reflink"|"copy", online, port, ... }; refusals add errorCode
 spindb branch mydb mydb-exp --offline   # Stop, copy, restart even when the engine can branch a running source live
 
+# MariaDB, without stopping it: hold writes while you take an atomic snapshot
+spindb branch hold mydb --max-seconds 10 --json   # Send "done" after the snapshot
+spindb branch mydb mydb-exp --data-copy <folder>  # <folder>: the data folder copied out of the snapshot
+
 spindb branch list                      # Lineage tree (--json for the forest)
 spindb branch info mydb-exp             # Parent + children
 spindb branch reset mydb-exp            # Discard the branch's changes, re-fork from parent (a failed reset puts the branch back)

@@ -43,11 +43,13 @@ export async function findExternalTable(
   dataDir: string,
 ): Promise<string | null> {
   for (const database of await readdir(dataDir, { withFileTypes: true })) {
-    if (!database.isDirectory()) continue
+    // A database folder can also be a link to another folder of the container.
+    if (!database.isDirectory() && !database.isSymbolicLink()) continue
     const files = await readdir(join(dataDir, database.name)).catch(
       (error: NodeJS.ErrnoException) => {
-        // A running server can drop a database while this looks.
-        if (error.code === 'ENOENT') return []
+        // A running server can drop a database while this looks, and a link
+        // can lead to a file.
+        if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return []
         throw error
       },
     )

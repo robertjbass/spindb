@@ -54,6 +54,7 @@ import {
   newServerId,
   removeReplicaConnections,
 } from './branch-isolation'
+import { acquireCopyLock, type CopyLock } from './copy-lock'
 import { findMariaDbClientPluginDir } from './client-plugins'
 import { normalizeMysqlDumpForMariaDb } from './dump-normalize'
 import { normalizeMariaDbDumpFile } from '../mysql/dump-normalize'
@@ -506,6 +507,30 @@ export class MariaDBEngine extends BaseEngine {
         reject(err)
       })
     }).finally(() => rm(setupTemp, { recursive: true, force: true }))
+  }
+
+  supportsDataCopy = true
+
+  async holdForCopy(
+    container: ContainerConfig,
+    options: { maxSeconds: number },
+  ): Promise<CopyLock> {
+    const auth = await this.getLocalAdminAuth(container.name)
+    return acquireCopyLock({
+      client: await this.getMariadbClientPath(),
+      args: [
+        '--no-defaults',
+        ...(isWindows()
+          ? ['--host=127.0.0.1', `--port=${container.port}`]
+          : [
+              '--protocol=socket',
+              `--socket=${this.socketPath(container.name)}`,
+            ]),
+        `--user=${auth.user}`,
+      ],
+      env: buildMariaDbEnv(auth.password),
+      maxSeconds: options.maxSeconds,
+    })
   }
 
   async assertFileCopyable(container: ContainerConfig): Promise<void> {
