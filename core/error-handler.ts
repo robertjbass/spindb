@@ -466,14 +466,18 @@ export async function exitWithError(options: {
   json?: boolean
   /** Machine-readable reason, added to JSON output as `errorCode`. */
   errorCode?: string
+  /** More fields for the JSON output. */
+  details?: Record<string, unknown>
 }): Promise<never> {
-  const { message, code = 1, json = false, errorCode } = options
+  const { message, code = 1, json = false, errorCode, details } = options
 
   if (json) {
     console.log(
-      JSON.stringify(
-        errorCode ? { error: message, errorCode } : { error: message },
-      ),
+      JSON.stringify({
+        error: message,
+        ...(errorCode && { errorCode }),
+        ...details,
+      }),
     )
   } else {
     console.error(chalk.red(`\n  ✕ ${message}`))
