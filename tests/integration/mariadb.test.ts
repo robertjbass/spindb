@@ -18,7 +18,7 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { spawn, type ChildProcess } from 'node:child_process'
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import { once } from 'node:events'
 import { existsSync } from 'node:fs'
 import { StopRefusedError } from '../../core/error-handler'
@@ -488,6 +488,34 @@ describe('MariaDB Integration Tests', () => {
       lost = error.code ?? ''
     })
     assertEqual(lost, 'branch_live_lock_lost', 'A lost lock should be reported')
+
+    // Both clients stall too: the server alone ends the lock.
+    if (process.platform !== 'win32') {
+      const held = await engine.holdForCopy(source, { maxSeconds: 2 })
+      const clients = execFileSync('pgrep', ['-P', String(process.pid)], {
+        encoding: 'utf8',
+      })
+        .trim()
+        .split('\n')
+        .map(Number)
+        .filter((pid) =>
+          execFileSync('ps', ['-ww', '-o', 'args=', '-p', String(pid)], {
+            encoding: 'utf8',
+          }).includes('--skip-reconnect'),
+        )
+      assertEqual(clients.length, 2, 'The lock and its watchdog')
+      for (const pid of clients) process.kill(pid, 'SIGSTOP')
+      try {
+        const waited = await write()
+        assert(waited < 5000, `The server should end it, took ${waited} ms`)
+      } finally {
+        for (const pid of clients) process.kill(pid, 'SIGKILL')
+      }
+      await held.release().then(
+        () => assert(false, 'A lost lock should be reported'),
+        () => undefined,
+      )
+    }
 
     // A statement that is stuck under the lock: the client cannot help there.
     // The stand-in client is a shell script, which Windows cannot run.
