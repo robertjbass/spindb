@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.85.1] - 2027-01-01
+
 ### Fixed
 
 - **A branch or clone of a stopped PostgreSQL database that archives its WAL wrote its own WAL into the original's archive.** The copy kept `archive_mode` and `archive_command`, and its segments have the same names as the original's. Archiving is now off in every copy, as it already was in branches of a running database. To archive a copy, set its own `archive_command` with `ALTER SYSTEM`, turn `archive_mode` on, and restart it.
