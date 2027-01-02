@@ -473,10 +473,16 @@ branchCommand
         )
         const confirmed = await Promise.race([
           done,
-          // release() below then reports the lost lock.
-          lock.expired.then(() => true),
+          lock.expired.then(() => null),
         ])
         const { heldMs } = await lock.release()
+        // Without its time limit the lock counts as lost, even if it was there.
+        if (confirmed === null) {
+          throw new SpinDBError(
+            COPY_LOCK_ERROR_CODES.lost,
+            'The lock ended before "done". Discard the snapshot',
+          )
+        }
         if (!confirmed) {
           throw new SpinDBError(
             COPY_LOCK_ERROR_CODES.canceled,

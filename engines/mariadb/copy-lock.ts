@@ -36,7 +36,7 @@ export const COPY_LOCK_MAX_SECONDS = 60
 export type CopyLock = {
   /** How long the server took to grant the lock. */
   waitedMs: number
-  /** Resolves when the lock ends at its limit. */
+  /** Resolves when the limit has struck, or nothing enforces it any more. */
   expired: Promise<void>
   /**
    * Releases the lock. Throws when it had already ended. `heldMs` is the

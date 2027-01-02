@@ -525,13 +525,23 @@ describe('MariaDB Integration Tests', () => {
     }
 
     // `branch hold`: only "done" is a success. Everything else ends the lock.
-    const endings: [string, (hold: ChildProcess) => void, number, RegExp][] = [
-      ['done', (hold) => hold.stdin!.write('done\n'), 20, /"released":true/],
-      ['end of input', (hold) => hold.stdin!.end(), 20, /hold_canceled/],
-      ['other text', (hold) => hold.stdin!.write('\n'), 20, /hold_canceled/],
-      ['the limit', () => undefined, 2, /lock_lost/],
-      ['a dead caller', (hold) => hold.kill('SIGKILL'), 60, /^$/],
-    ]
+    // The newest: the server lets the sleeps of earlier holds run out.
+    const killWatchdog = async () => {
+      const { rows } = await engine.executeQuery(
+        source,
+        "SELECT ID AS id FROM information_schema.PROCESSLIST WHERE INFO = 'DO SLEEP(20)' ORDER BY ID DESC LIMIT 1",
+      )
+      await engine.executeQuery(source, `KILL CONNECTION ${rows[0].id}`)
+    }
+    const endings: [string, (hold: ChildProcess) => unknown, number, RegExp][] =
+      [
+        ['done', (hold) => hold.stdin!.write('done\n'), 20, /"released":true/],
+        ['end of input', (hold) => hold.stdin!.end(), 20, /hold_canceled/],
+        ['other text', (hold) => hold.stdin!.write('\n'), 20, /hold_canceled/],
+        ['the limit', () => undefined, 2, /lock_lost/],
+        ['a dead watchdog', killWatchdog, 20, /lock_lost/],
+        ['a dead caller', (hold) => hold.kill('SIGKILL'), 60, /^$/],
+      ]
     for (const [name, end, maxSeconds, expected] of endings) {
       const hold = spawn(
         process.execPath,
@@ -547,7 +557,7 @@ describe('MariaDB Integration Tests', () => {
       assertEqual(JSON.parse(String(first)).held, true, `Held: ${name}`)
       let rest = ''
       hold.stdout.on('data', (data) => (rest += String(data)))
-      end(hold)
+      await end(hold)
       const waited = await write()
       assert(waited < 10_000, `${name}: a write waited ${waited} ms`)
       const [code] = await closed
