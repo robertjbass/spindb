@@ -123,7 +123,7 @@ In `spindb` (interactive), a container's action menu includes **Branch container
 
 `online` is `true` when a running source was copied live, without being stopped, and `false` when it was stopped and restarted, was not running, `--offline` was passed, or the engine is file-based. `branch reset <name> --json` returns `{ success, name, branchParent, method, started, online, connectionString, warning? }`. A typed refusal adds `errorCode` next to `error`.
 
-A reset that fails (the new copy cannot be made, or does not start) puts the branch back as it was, running if it ran before, and exits with `errorCode` `branch_reset_failed`. If that is not possible either, it exits with `branch_reset_rollback_failed`, deletes nothing, and the error names the folder with the previous data.
+A reset that fails (the new copy cannot be made, or does not start) puts the branch back as it was, running if it ran before, and exits with `errorCode` `branch_reset_failed`. If that is not possible either, it exits with `branch_reset_rollback_failed`, deletes nothing, and the error names the folder with the previous data. If the parent ran before a reset and does not run after it, the output carries `"parentStopped": true`, on success and on failure.
 
 `branch list --json` returns the lineage forest (`{ name, engine, status, port, branchParent, branchedAt, gitBranch, children: [...] }`). Errors are `{ "error": "..." }` with a non-zero exit code, like every other SpinDB command.
 

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, it, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'fs/promises'
+import fsPromises from 'node:fs/promises'
 import { existsSync } from 'fs'
 import childProcess from 'node:child_process'
 import { EventEmitter } from 'node:events'
@@ -242,6 +243,50 @@ describe('DuckDB database version pins', () => {
     } finally {
       copy.mock.restore()
     }
+    // The copy is in place, but the registry cannot be written.
+    const update = mock.method(duckdbRegistry, 'update', async () => {
+      throw new Error('disk full')
+    })
+    const sourceFile = entries.get('pinned-source')!.filePath
+    // A kill after any of the moves: a database in place has its own log.
+    const renameFile = fsPromises.rename.bind(fsPromises)
+    let moves = 0
+    const moved = mock.method(
+      fsPromises,
+      'rename',
+      async (from: string, to: string) => {
+        await renameFile(from, to)
+        moves += 1
+        if (!existsSync(target)) return
+        const old = (await readFile(target, 'utf8')) === 'branch data'
+        assert.equal(
+          await readFile(`${target}.wal`, 'utf8'),
+          old ? 'branch log' : 'new log',
+        )
+      },
+    )
+    syncBuiltinESMExports()
+    const copied = mock.method(
+      branchManager as unknown as { copyDatabaseFile(): Promise<unknown> },
+      'copyDatabaseFile',
+      async (...args: unknown[]) => {
+        const { targetFile } = args[0] as { targetFile: string }
+        await writeFile(targetFile, await readFile(sourceFile))
+        await writeFile(`${targetFile}.wal`, 'new log')
+        return { method: 'copy' }
+      },
+    )
+    try {
+      await assert.rejects(branchManager.resetBranch('reset-undo'), {
+        code: 'branch_reset_failed',
+      })
+    } finally {
+      copied.mock.restore()
+      update.mock.restore()
+      moved.mock.restore()
+      syncBuiltinESMExports()
+    }
+    assert.equal(moves, 8)
     assert.equal(await readFile(target, 'utf8'), 'branch data')
     assert.equal(await readFile(`${target}.wal`, 'utf8'), 'branch log')
     assert.deepEqual(

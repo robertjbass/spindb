@@ -854,31 +854,31 @@ class BranchManager {
       online: false,
       warnings,
       install: async () => {
-        try {
-          const result = await containerManager.copyContainerData({
-            sourceName: parentName,
-            targetName: name,
-            strategy: 'cow',
-            lineage: { branchParent: parentName },
-            port: branchConfig.port,
+        const result = await containerManager.copyContainerData({
+          sourceName: parentName,
+          targetName: name,
+          strategy: 'cow',
+          lineage: { branchParent: parentName },
+          port: branchConfig.port,
+        })
+        // copyContainerData clears git binding: re-apply it.
+        if (branchConfig.gitBranch) {
+          await containerManager.updateConfig(name, {
+            gitBranch: branchConfig.gitBranch,
           })
-          // copyContainerData clears git binding: re-apply it.
-          if (branchConfig.gitBranch) {
-            await containerManager.updateConfig(name, {
-              gitBranch: branchConfig.gitBranch,
-            })
-            result.config.gitBranch = branchConfig.gitBranch
-          }
-          return result
-        } finally {
-          if (parentWasRunning) {
-            await this.startServer(parentConfig).catch((error: unknown) => {
-              warnings.push(
-                `Parent "${parentName}" failed to restart after the copy: ${errorText(error)}`,
-              )
-            })
-          }
+          result.config.gitBranch = branchConfig.gitBranch
         }
+        return result
+      },
+      afterInstall: async () => {
+        if (!parentWasRunning) return
+        await this.restartStoppedSource(parentConfig).catch(
+          (error: unknown) => {
+            warnings.push(
+              `Parent "${parentName}" failed to restart after the copy: ${errorText(error)}`,
+            )
+          },
+        )
       },
     })
   }
@@ -893,10 +893,13 @@ class BranchManager {
     online: boolean
     /** Puts the copy at the branch's path. */
     install: () => Promise<{ config: ContainerConfig; method: CopyMethod }>
+    /** Runs once the parent is no longer needed, on every path. Never throws. */
+    afterInstall?: () => Promise<void>
     /** What went wrong beside the reset itself; `install` can add to it. */
     warnings?: string[]
   }): Promise<CreateBranchResult> {
     const { branch, wasRunning, online, install, warnings = [] } = options
+    const { afterInstall } = options
     const { name, engine } = branch
     const branchPath = paths.getContainerPath(name, { engine })
     const keptRoot = join(dirname(branchPath), '.reset-backups')
@@ -907,10 +910,14 @@ class BranchManager {
     let moved = false
     let result: { config: ContainerConfig; method: CopyMethod }
     try {
-      await mkdir(keptRoot, { recursive: true })
-      await rename(branchPath, previousPath)
-      moved = true
-      result = await install()
+      try {
+        await mkdir(keptRoot, { recursive: true })
+        await rename(branchPath, previousPath)
+        moved = true
+        result = await install()
+      } finally {
+        await afterInstall?.()
+      }
       if (wasRunning) {
         await this.startServer(result.config)
         result.config.status = 'running'
@@ -1003,7 +1010,10 @@ class BranchManager {
         },
       })
     } catch (error: unknown) {
-      await rm(pendingPath, { recursive: true, force: true })
+      const kept =
+        error instanceof SpinDBError &&
+        error.code === RESET_ERROR_CODES.rollbackFailed
+      if (!kept) await rm(pendingPath, { recursive: true, force: true })
       throw error
     }
   }
@@ -1062,15 +1072,29 @@ class BranchManager {
     ]
     try {
       for (const { from, to } of swap) {
-        // The log first: a file without its log would lose writes silently.
-        for (const sibling of walSiblings(engine, from)) {
-          if (existsSync(sibling)) {
-            await move(sibling, `${to}${sibling.slice(from.length)}`)
+        // The database leaves first and arrives last. A kill in between then
+        // leaves it visibly missing, never in place without its log, which
+        // would lose writes silently.
+        const files = [from, ...walSiblings(engine, from)]
+        if (from === scratchFile) files.reverse()
+        for (const file of files) {
+          // A branch can have lost its file; the new copy has to be there.
+          if (file === scratchFile || existsSync(file)) {
+            await move(file, `${to}${file.slice(from.length)}`)
           }
         }
-        // A branch can have lost its file; the new copy has to be there.
-        if (from === scratchFile || existsSync(from)) await move(from, to)
       }
+      const now = new Date().toISOString()
+      await this.updateFileEntry(engine, branchConfig.name, {
+        branchedAt: now,
+        lastVerified: now,
+        ...('version' in branchEntry || 'version' in parentEntry
+          ? {
+              version:
+                'version' in parentEntry ? parentEntry.version : undefined,
+            }
+          : {}),
+      })
     } catch (error: unknown) {
       const reason = `Reset of "${branchConfig.name}" failed: ${errorText(error)}`
       try {
@@ -1088,16 +1112,6 @@ class BranchManager {
       )
     }
     await this.discardPartialCopy(engine, keptFile)
-    const now = new Date().toISOString()
-    await this.updateFileEntry(engine, branchConfig.name, {
-      branchedAt: now,
-      lastVerified: now,
-      ...('version' in branchEntry || 'version' in parentEntry
-        ? {
-            version: 'version' in parentEntry ? parentEntry.version : undefined,
-          }
-        : {}),
-    })
 
     const config = await containerManager.getConfig(branchConfig.name, {
       engine,

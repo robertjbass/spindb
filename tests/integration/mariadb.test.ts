@@ -464,6 +464,14 @@ describe('MariaDB Integration Tests', () => {
       assert(parent, 'The parent should be running')
     }
 
+    // The branch cannot even be moved aside; the parent is already stopped.
+    await writeFile(keptRoot, 'in the way')
+    await rejects(branchManager.resetBranch(name), {
+      code: 'branch_reset_failed',
+    })
+    await rm(keptRoot)
+    await isBack()
+
     const copy = containerManager.copyContainerData.bind(containerManager)
     containerManager.copyContainerData = async () => {
       throw new Error('injected copy failure')

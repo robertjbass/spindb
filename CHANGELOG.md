@@ -6,7 +6,7 @@
 
 ### Fixed
 
-- **A branch reset that failed could leave the branch without its data.** When the new copy could not be made or did not start, SpinDB kept it (or nothing) in the branch's place and could still exit with 0. Now the branch goes back to what it was, and runs again if it ran before. The command exits with an error and `errorCode` `branch_reset_failed`. If the branch cannot be put back, nothing is deleted, the error names the folder, and the code is `branch_reset_rollback_failed`. This covers every engine, with and without `--offline`. Where the filesystem has no copy-on-write, a reset now needs free space for a second copy of the branch.
+- **A branch reset that failed could leave the branch without its data.** When the new copy could not be made or did not start, SpinDB kept it (or nothing) in the branch's place and could still exit with 0. Now the branch goes back to what it was, and runs again if it ran before. The command exits with an error and `errorCode` `branch_reset_failed`. If the branch cannot be put back, nothing is deleted, the error names the folder, and the code is `branch_reset_rollback_failed`. This covers every engine, with and without `--offline`. If the parent could not be started again, `--json` output now says so with `parentStopped: true`; before, this was not reported, and the parent could also come back on another port. Where the filesystem has no copy-on-write, a reset now needs free space for a second copy of the branch.
 
 ## [0.84.15] - 2027-01-01
 
