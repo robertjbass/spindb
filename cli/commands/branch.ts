@@ -2,6 +2,7 @@ import { Command } from 'commander'
 import chalk from 'chalk'
 import { containerManager } from '../../core/container-manager'
 import { branchManager } from '../../core/branch-manager'
+import { processManager } from '../../core/process-manager'
 import { spawn } from 'child_process'
 import { createInterface } from 'readline'
 import { getEngine } from '../../engines'
@@ -12,6 +13,7 @@ import {
 } from '../../engines/mariadb/copy-lock'
 import {
   ALL_ENGINES,
+  type ContainerConfig,
   type Engine,
   isFileBasedEngine,
   isRemoteContainer,
@@ -306,6 +308,22 @@ branchCommand
     },
   )
 
+/**
+ * Asks, after a reset, whether the parent ran before it and does not now. Seen
+ * from outside, so it holds however the reset ended.
+ */
+async function watchParent(
+  branch: ContainerConfig,
+): Promise<() => Promise<{ parentStopped?: true }>> {
+  const { engine, branchParent } = branch
+  const isUp = async () =>
+    branchParent !== undefined &&
+    !isFileBasedEngine(engine) &&
+    (await processManager.isRunning(branchParent, { engine }))
+  const wasUp = await isUp()
+  return async () => (wasUp && !(await isUp()) ? { parentStopped: true } : {})
+}
+
 // ---- branch reset ----
 branchCommand
   .command('reset <name>')
@@ -332,6 +350,7 @@ branchCommand
         dataCopy?: string
       },
     ) => {
+      let parentDown = async (): Promise<{ parentStopped?: true }> => ({})
       try {
         const config = await containerManager.getConfig(name)
         if (!config) {
@@ -362,6 +381,7 @@ branchCommand
           ? null
           : createSpinner(`Resetting ${name}...`)
         spinner?.start()
+        parentDown = await watchParent(config)
         const result = await branchManager.resetBranch(name, {
           offline: options.offline === true,
           dataCopy: options.dataCopy,
@@ -379,6 +399,7 @@ branchCommand
               online: result.online,
               connectionString: result.connectionString,
               ...(result.warning ? { warning: result.warning } : {}),
+              ...(await parentDown()),
             }),
           )
         } else if (result.warning) {
@@ -389,6 +410,7 @@ branchCommand
           message: (error as Error).message,
           json: options.json,
           errorCode: error instanceof SpinDBError ? error.code : undefined,
+          details: await parentDown(),
         })
       }
     },

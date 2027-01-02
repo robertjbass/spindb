@@ -619,7 +619,7 @@ spindb branch mydb mydb-exp --data-copy <folder>  # <folder>: the data folder co
 
 spindb branch list                      # Lineage tree (--json for the forest)
 spindb branch info mydb-exp             # Parent + children
-spindb branch reset mydb-exp            # Discard the branch's changes, re-fork from parent
+spindb branch reset mydb-exp            # Discard the branch's changes, re-fork from parent (a failed reset puts the branch back)
 spindb branch reset mydb-exp --offline  # Same, but stop the parent instead of copying it live
 spindb branch rename mydb-exp mydb-x    # Rename (repoints children)
 spindb branch delete mydb-exp           # Delete (refuses if it has child branches)

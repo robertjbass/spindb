@@ -44,7 +44,7 @@ import {
   findSharedLink,
   type CopyMethod,
 } from './cow-copy'
-import { logDebug } from './error-handler'
+import { logDebug, SpinDBError } from './error-handler'
 import { isFileLockedError, walSiblings, walSize } from './file-database'
 import { isZombieProcess } from './process-liveness'
 import { getEngine } from '../engines'
@@ -105,6 +105,18 @@ const LOCKED_COPY_RETRY_MS = 300
  * clean copy instead of a failure.
  */
 const WAL_PAIR_ATTEMPTS = 3
+
+/** Why a reset failed (`errorCode` in `--json`). */
+export const RESET_ERROR_CODES = {
+  /** The branch is back as it was: its data, and running if it ran before. */
+  failed: 'branch_reset_failed',
+  /** The branch could not be put back. Nothing was deleted. */
+  rollbackFailed: 'branch_reset_rollback_failed',
+} as const
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
@@ -943,67 +955,134 @@ class BranchManager {
       }
     }
 
-    const preservedPort = branchConfig.port
-    const preservedGitBranch = branchConfig.gitBranch
+    const warnings: string[] = []
+    return this.replaceBranch({
+      branch: branchConfig,
+      wasRunning: branchWasRunning,
+      online: false,
+      warnings,
+      install: async () => {
+        const result = await containerManager.copyContainerData({
+          sourceName: parentName,
+          targetName: name,
+          strategy: 'cow',
+          lineage: { branchParent: parentName },
+          port: branchConfig.port,
+        })
+        // copyContainerData clears git binding: re-apply it.
+        if (branchConfig.gitBranch) {
+          await containerManager.updateConfig(name, {
+            gitBranch: branchConfig.gitBranch,
+          })
+          result.config.gitBranch = branchConfig.gitBranch
+        }
+        return result
+      },
+      afterInstall: async () => {
+        if (!parentWasRunning) return
+        await this.restartStoppedSource(parentConfig).catch(
+          (error: unknown) => {
+            warnings.push(
+              `Parent "${parentName}" failed to restart after the copy: ${errorText(error)}`,
+            )
+          },
+        )
+      },
+    })
+  }
 
+  /**
+   * Put a fresh copy in a stopped branch's place and start it if the branch
+   * ran. The previous folder is kept until then: whatever fails, it goes back.
+   */
+  private async replaceBranch(options: {
+    branch: ContainerConfig
+    wasRunning: boolean
+    online: boolean
+    /** Puts the copy at the branch's path. */
+    install: () => Promise<{ config: ContainerConfig; method: CopyMethod }>
+    /** Runs once the parent is no longer needed, on every path. Never throws. */
+    afterInstall?: () => Promise<void>
+    /** What went wrong beside the reset itself; `install` can add to it. */
+    warnings?: string[]
+  }): Promise<CreateBranchResult> {
+    const { branch, wasRunning, online, install, warnings = [] } = options
+    const { afterInstall } = options
+    const { name, engine } = branch
+    const branchPath = paths.getContainerPath(name, { engine })
+    const keptRoot = join(dirname(branchPath), RESET_BACKUPS)
+    const suffix = randomBytes(8).toString('hex')
+    const previousPath = join(keptRoot, `${name}-${suffix}`)
+    const failedPath = join(keptRoot, `${name}-failed-${suffix}`)
+
+    let moved = false
     let result: { config: ContainerConfig; method: CopyMethod }
     try {
-      // Drop the diverged data dir, then re-copy the parent's current data
-      // into a fresh container that keeps the branch's port.
-      await rm(paths.getContainerPath(name, { engine }), {
-        recursive: true,
-        force: true,
-      })
-      result = await containerManager.copyContainerData({
-        sourceName: parentName,
-        targetName: name,
-        strategy: 'cow',
-        lineage: { branchParent: parentName },
-        port: preservedPort,
-      })
-    } finally {
-      if (parentWasRunning) {
-        await this.startServer(parentConfig).catch((error) => {
-          logDebug(
-            `Failed to restart parent "${parentName}" after reset: ${error}`,
-          )
-        })
-      }
-    }
-
-    // copyContainerData clears git binding — re-apply it.
-    if (preservedGitBranch) {
-      await containerManager.updateConfig(name, {
-        gitBranch: preservedGitBranch,
-      })
-      result.config.gitBranch = preservedGitBranch
-    }
-
-    let started = false
-    let warning: string | undefined
-    if (branchWasRunning) {
       try {
+        await mkdir(keptRoot, { recursive: true })
+        await rename(branchPath, previousPath)
+        moved = true
+        result = await install()
+      } finally {
+        await afterInstall?.()
+      }
+      if (wasRunning) {
         await this.startServer(result.config)
         result.config.status = 'running'
-        started = true
-      } catch (error) {
-        warning = `Branch "${name}" was reset but failed to restart: ${
-          (error as Error).message
-        }`
-        logDebug(warning)
       }
+    } catch (error: unknown) {
+      const reason = [
+        `Reset of "${name}" failed: ${errorText(error)}`,
+        ...warnings,
+      ].join('. ')
+      try {
+        if (moved) {
+          if (existsSync(branchPath)) {
+            // A start that failed can leave its server behind.
+            if (await processManager.isRunning(name, { engine })) {
+              await getEngine(engine).stop(branch)
+              if (await processManager.isRunning(name, { engine })) {
+                throw new Error('the server of the new copy did not stop')
+              }
+            }
+            await rename(branchPath, failedPath)
+          }
+          await rename(previousPath, branchPath)
+        }
+        if (wasRunning) await this.restartStoppedSource(branch)
+      } catch (rollbackError: unknown) {
+        const where = existsSync(previousPath)
+          ? `is in ${previousPath} and has to be moved back to ${branchPath}`
+          : `is in ${branchPath}, but the branch is not running`
+        throw new SpinDBError(
+          RESET_ERROR_CODES.rollbackFailed,
+          `${reason}. The branch could not be put back: ${errorText(rollbackError)}. Nothing was deleted: its previous data ${where}.`,
+        )
+      }
+      let leftover = ''
+      await rm(failedPath, { recursive: true, force: true }).catch(() => {
+        leftover = ` The failed copy could not be removed from ${failedPath}.`
+      })
+      throw new SpinDBError(
+        RESET_ERROR_CODES.failed,
+        `${reason}. The branch is as it was before${wasRunning ? ', and running' : ''}.${leftover}`,
+      )
     }
 
-    const connectionString = getEngine(engine).getConnectionString(
-      result.config,
-    )
+    try {
+      await rm(previousPath, { recursive: true, force: true })
+    } catch (error: unknown) {
+      warnings.push(
+        `Reset completed, but previous branch data remains at ${previousPath}: ${errorText(error)}`,
+      )
+    }
     return {
       config: result.config,
       method: result.method,
-      started,
-      online: false,
-      connectionString,
-      warning,
+      started: wasRunning,
+      online,
+      warning: warnings.join('; ') || undefined,
+      connectionString: getEngine(engine).getConnectionString(result.config),
     }
   }
 
@@ -1015,12 +1094,6 @@ class BranchManager {
     const { name, engine } = branch
     const pendingName = `reset_${randomBytes(8).toString('hex')}`
     const pendingPath = paths.getContainerPath(pendingName, { engine })
-    const branchPath = paths.getContainerPath(name, { engine })
-    const backupRoot = join(dirname(branchPath), RESET_BACKUPS)
-    const previousPath = join(
-      backupRoot,
-      `${name}-${randomBytes(8).toString('hex')}`,
-    )
     // Complete the replacement before touching the existing branch.
     const result = await containerManager.copyContainerData({
       sourceName: parent.name,
@@ -1031,60 +1104,27 @@ class BranchManager {
       lineage: { branchParent: parent.name },
       port: branch.port,
     })
-    const wasRunning = await processManager.isRunning(name, { engine })
-    let stopped = false
-    let movedPrevious = false
     try {
       result.config.name = name
       result.config.gitBranch = branch.gitBranch
       await containerManager.saveConfig(pendingName, { engine }, result.config)
-      await mkdir(backupRoot, { recursive: true })
-      if (wasRunning) {
-        await this.stopServerForCopy(branch)
-        stopped = true
-      }
-      await rename(branchPath, previousPath)
-      movedPrevious = true
-      await rename(pendingPath, branchPath)
+      const wasRunning = await processManager.isRunning(name, { engine })
+      if (wasRunning) await this.stopServerForCopy(branch)
+      return await this.replaceBranch({
+        branch,
+        wasRunning,
+        online: true,
+        install: async () => {
+          await rename(pendingPath, paths.getContainerPath(name, { engine }))
+          return result
+        },
+      })
     } catch (error: unknown) {
-      if (movedPrevious) await rename(previousPath, branchPath)
-      await rm(pendingPath, { recursive: true, force: true })
-      if (stopped) {
-        try {
-          await this.startServer(branch)
-        } catch (restartError: unknown) {
-          throw new Error(
-            `Reset failed: ${String(error)}. Original branch data was preserved but restart failed: ${String(restartError)}`,
-          )
-        }
-      }
+      const kept =
+        error instanceof SpinDBError &&
+        error.code === RESET_ERROR_CODES.rollbackFailed
+      if (!kept) await rm(pendingPath, { recursive: true, force: true })
       throw error
-    }
-    let started = false
-    let warning: string | undefined
-    if (wasRunning) {
-      try {
-        await this.startServer(result.config)
-        result.config.status = 'running'
-        started = true
-      } catch (error: unknown) {
-        warning = `Reset branch could not start: ${String(error)}. Previous branch data is preserved at ${previousPath}.`
-      }
-    }
-    if (!warning) {
-      try {
-        await rm(previousPath, { recursive: true, force: true })
-      } catch (error: unknown) {
-        warning = `Reset completed, but previous branch data remains at ${previousPath}: ${String(error)}`
-      }
-    }
-    return {
-      config: result.config,
-      method: result.method,
-      started,
-      online: true,
-      warning,
-      connectionString: getEngine(engine).getConnectionString(result.config),
     }
   }
 
@@ -1130,30 +1170,58 @@ class BranchManager {
     // Drop the branch's WAL siblings along with its file. A `-wal`/`.wal` left
     // beside the fresh copy is replayed on the next open, folding the branch's
     // OWN discarded writes back over the parent's data (C-142).
-    for (const stale of [
-      branchEntry.filePath,
-      ...walSiblings(engine, branchEntry.filePath),
-    ]) {
-      await rm(stale, { force: true }).catch(() => {})
+    const moved: Array<{ from: string; to: string }> = []
+    const move = async (from: string, to: string) => {
+      await rename(from, to)
+      moved.push({ from, to })
     }
-    await rename(scratchFile, branchEntry.filePath)
-    for (const sibling of walSiblings(engine, scratchFile)) {
-      if (!existsSync(sibling)) continue
-      await rename(
-        sibling,
-        `${branchEntry.filePath}${sibling.slice(scratchFile.length)}`,
+    const keptFile = `${scratchFile}-previous`
+    const swap = [
+      { from: branchEntry.filePath, to: keptFile },
+      { from: scratchFile, to: branchEntry.filePath },
+    ]
+    try {
+      for (const { from, to } of swap) {
+        // The database leaves first and arrives last. A kill in between then
+        // leaves it visibly missing, never in place without its log, which
+        // would lose writes silently.
+        const files = [from, ...walSiblings(engine, from)]
+        if (from === scratchFile) files.reverse()
+        for (const file of files) {
+          // A branch can have lost its file; the new copy has to be there.
+          if (file === scratchFile || existsSync(file)) {
+            await move(file, `${to}${file.slice(from.length)}`)
+          }
+        }
+      }
+      const now = new Date().toISOString()
+      await this.updateFileEntry(engine, branchConfig.name, {
+        branchedAt: now,
+        lastVerified: now,
+        ...('version' in branchEntry || 'version' in parentEntry
+          ? {
+              version:
+                'version' in parentEntry ? parentEntry.version : undefined,
+            }
+          : {}),
+      })
+    } catch (error: unknown) {
+      const reason = `Reset of "${branchConfig.name}" failed: ${errorText(error)}`
+      try {
+        for (const { from, to } of moved.reverse()) await rename(to, from)
+      } catch (rollbackError: unknown) {
+        throw new SpinDBError(
+          RESET_ERROR_CODES.rollbackFailed,
+          `${reason}. The branch could not be put back: ${errorText(rollbackError)}. Nothing was deleted: its previous files are in ${dirname(keptFile)}, and those already moved start with "${basename(keptFile)}".`,
+        )
+      }
+      await this.discardPartialCopy(engine, scratchFile)
+      throw new SpinDBError(
+        RESET_ERROR_CODES.failed,
+        `${reason}. The branch is as it was before.`,
       )
     }
-    const now = new Date().toISOString()
-    await this.updateFileEntry(engine, branchConfig.name, {
-      branchedAt: now,
-      lastVerified: now,
-      ...('version' in branchEntry || 'version' in parentEntry
-        ? {
-            version: 'version' in parentEntry ? parentEntry.version : undefined,
-          }
-        : {}),
-    })
+    await this.discardPartialCopy(engine, keptFile)
 
     const config = await containerManager.getConfig(branchConfig.name, {
       engine,
