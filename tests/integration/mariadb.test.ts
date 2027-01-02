@@ -7,9 +7,9 @@
 
 import { describe, it, before, after } from 'node:test'
 import { rejects } from 'node:assert/strict'
-import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
+import { cp, link, mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { once } from 'node:events'
 import { existsSync } from 'node:fs'
 import { StopRefusedError } from '../../core/error-handler'
@@ -480,25 +480,72 @@ describe('MariaDB Integration Tests', () => {
     })
     assertEqual(lost, 'branch_live_lock_lost', 'A lost lock should be reported')
 
-    // The caller dies: `branch hold` is killed outright.
-    const hold = spawn(
-      process.execPath,
-      [
-        '--import',
-        'tsx',
-        join(__dirname, '../../cli/bin.ts'),
-        ...['branch', 'hold', containerName, '--max-seconds', '60', '--json'],
-      ],
-      { stdio: ['pipe', 'pipe', 'inherit'] },
-    )
-    const [first] = (await once(hold.stdout, 'data')) as [Buffer]
-    assertEqual(JSON.parse(String(first)).held, true, 'The lock should be held')
-    hold.kill('SIGKILL')
-    const afterDeath = await write()
-    assert(
-      afterDeath < 10_000,
-      `The lock outlived its caller: ${afterDeath} ms`,
-    )
+    // A statement that is stuck under the lock: the client cannot help there.
+    const scripts = await mkdtemp(join(tmpdir(), 'spindb-hold-'))
+    try {
+      const slowClient = join(scripts, 'client.sh')
+      const slowEngine = Object.create(engine) as typeof engine & {
+        getMariadbClientPath(): Promise<string>
+      }
+      const client = await slowEngine.getMariadbClientPath()
+      slowEngine.getMariadbClientPath = async () => slowClient
+      await writeFile(
+        slowClient,
+        `#!/bin/sh\nsed -u 's/COMMIT; FLUSH NO_WRITE_TO_BINLOG ENGINE LOGS/COMMIT; DO SLEEP(40)/' | '${client}' "$@"\n`,
+        { mode: 0o755 },
+      )
+      const slow = slowEngine.holdForCopy(source, { maxSeconds: 3 }).then(
+        () => 'granted',
+        (error: { code?: string }) => error.code,
+      )
+      for (let tries = 0; tries < 100; tries++) {
+        const { rows } = await engine.executeQuery(
+          source,
+          "SELECT COUNT(*) AS n FROM information_schema.PROCESSLIST WHERE INFO = 'DO SLEEP(40)'",
+        )
+        if (Number(rows[0].n) > 0) break
+        await pause(50)
+      }
+      const waited = await write()
+      assert(
+        waited > 500 && waited < 5000,
+        `The limit should end a stuck lock: a write waited ${waited} ms`,
+      )
+      assertEqual(await slow, 'branch_live_lock_failed', 'Stuck lock')
+    } finally {
+      await rm(scripts, { recursive: true, force: true })
+    }
+
+    // `branch hold`: only "done" is a success. Everything else ends the lock.
+    const endings: [string, (hold: ChildProcess) => void, number, RegExp][] = [
+      ['done', (hold) => hold.stdin!.write('done\n'), 20, /"released":true/],
+      ['end of input', (hold) => hold.stdin!.end(), 20, /hold_canceled/],
+      ['other text', (hold) => hold.stdin!.write('\n'), 20, /hold_canceled/],
+      ['the limit', () => undefined, 2, /lock_lost/],
+      ['a dead caller', (hold) => hold.kill('SIGKILL'), 60, /^$/],
+    ]
+    for (const [name, end, maxSeconds, expected] of endings) {
+      const hold = spawn(
+        process.execPath,
+        [
+          ...['--import', 'tsx', join(__dirname, '../../cli/bin.ts')],
+          ...['branch', 'hold', containerName, '--json'],
+          ...['--max-seconds', String(maxSeconds)],
+        ],
+        { stdio: ['pipe', 'pipe', 'inherit'] },
+      )
+      const closed = once(hold, 'close') as Promise<[number | null]>
+      const [first] = (await once(hold.stdout, 'data')) as [Buffer]
+      assertEqual(JSON.parse(String(first)).held, true, `Held: ${name}`)
+      let rest = ''
+      hold.stdout.on('data', (data) => (rest += String(data)))
+      end(hold)
+      const waited = await write()
+      assert(waited < 10_000, `${name}: a write waited ${waited} ms`)
+      const [code] = await closed
+      assert(expected.test(rest), `${name}: ${rest}`)
+      assertEqual(code === 0, name === 'done', `Exit code: ${name}`)
+    }
   })
 
   it('branches and resets from a data copy without stopping the source', async () => {
@@ -536,20 +583,25 @@ describe('MariaDB Integration Tests', () => {
       await engine.start(source)
       const expected = await names(containerName)
 
-      let refused = ''
-      await branchManager
-        .createBranch({
-          source: containerName,
-          name: branchName,
-          dataCopy: dataDir,
-        })
-        .catch((error: Error) => {
-          refused = error.message
-        })
-      assert(
-        /part of/.test(refused),
-        `Own folder should be refused: ${refused}`,
-      )
+      // A copy made of hard links is the original's own files.
+      await cp(dataDir, join(copies, 'linked'), { recursive: true })
+      await rm(join(copies, 'linked', 'ibdata1'))
+      await link(join(dataDir, 'ibdata1'), join(copies, 'linked', 'ibdata1'))
+      const engineFolder = paths.getEngineContainersPath(ENGINE)
+      for (const [dataCopy, reason] of [
+        [dataDir, /overlaps/],
+        [engineFolder, /overlaps/],
+        [join(copies, 'linked'), /hard link/],
+      ] as const) {
+        await rejects(
+          branchManager.createBranch({
+            source: containerName,
+            name: branchName,
+            dataCopy,
+          }),
+          reason,
+        )
+      }
 
       const before = await uptime()
       const created = await branchManager.createBranch({
@@ -570,6 +622,15 @@ describe('MariaDB Integration Tests', () => {
       await engine.executeQuery(created.config, 'DELETE FROM hold_probe', {
         database: DATABASE,
       })
+      for (const dataCopy of [
+        paths.getContainerPath(branchName, { engine: ENGINE }),
+        paths.getContainerDataPath(branchName, { engine: ENGINE }),
+      ]) {
+        await rejects(
+          branchManager.resetBranch(branchName, { dataCopy }),
+          /overlaps/,
+        )
+      }
       const reset = await branchManager.resetBranch(branchName, {
         dataCopy: join(copies, 'two'),
       })

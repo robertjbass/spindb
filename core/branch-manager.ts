@@ -21,7 +21,15 @@
  */
 
 import { existsSync } from 'fs'
-import { copyFile, lstat, mkdir, realpath, rename, rm } from 'fs/promises'
+import {
+  copyFile,
+  lstat,
+  mkdir,
+  readdir,
+  realpath,
+  rename,
+  rm,
+} from 'fs/promises'
 import { execFile } from 'child_process'
 import { promisify } from 'util'
 import { randomBytes } from 'crypto'
@@ -30,7 +38,12 @@ import { paths } from '../config/paths'
 import { containerManager, assertDataDirCopyable } from './container-manager'
 import { processManager } from './process-manager'
 import { startContainerWithRetry } from './start-with-retry'
-import { cloneDirectory, findSharedLink, type CopyMethod } from './cow-copy'
+import {
+  cloneDirectory,
+  findSameFile,
+  findSharedLink,
+  type CopyMethod,
+} from './cow-copy'
 import { logDebug } from './error-handler'
 import { isFileLockedError, walSiblings, walSize } from './file-database'
 import { isZombieProcess } from './process-liveness'
@@ -160,6 +173,32 @@ type FileEntryUpdate = Partial<{
   gitBranch: string
 }>
 
+/**
+ * The container folder that `folder` is, is inside of or contains, or null.
+ * The previous data that a reset kept counts too.
+ */
+async function overlappingContainer(folder: string): Promise<string | null> {
+  const inner = (await realpath(folder)) + sep
+  const subfolders = async (dir: string) => {
+    const entries = await readdir(dir, { withFileTypes: true })
+    return entries.filter((e) => e.isDirectory()).map((e) => join(dir, e.name))
+  }
+  const root = await realpath(paths.containers)
+  for (const engineFolder of await subfolders(root)) {
+    for (const entry of await subfolders(engineFolder)) {
+      const kept = basename(entry) === RESET_BACKUPS
+      for (const container of kept ? await subfolders(entry) : [entry]) {
+        if (!existsSync(join(container, 'container.json'))) continue
+        const outer = container + sep
+        if (inner.startsWith(outer) || outer.startsWith(inner)) return container
+      }
+    }
+  }
+  return null
+}
+
+const RESET_BACKUPS = '.reset-backups'
+
 class BranchManager {
   /**
    * Create a branch of `source` named `name`.
@@ -284,18 +323,25 @@ class BranchManager {
     if (!info?.isDirectory()) {
       throw new Error(`The data copy "${dataCopy}" is not a folder.`)
     }
-    const copy = (await realpath(dataCopy)) + sep
-    const container =
-      (await realpath(paths.getContainerPath(name, { engine }))) + sep
-    if (copy.startsWith(container) || container.startsWith(copy)) {
+    const owner = await overlappingContainer(dataCopy)
+    if (owner) {
       throw new Error(
-        `The data copy "${dataCopy}" is part of "${name}" itself. Pass a separate copy: it is moved into the branch.`,
+        `The data copy "${dataCopy}" overlaps the folder of a database: ${owner}. Pass a separate copy: it is moved into the branch.`,
       )
     }
     const link = await findSharedLink(dataCopy)
     if (link) {
       throw new Error(
         `The data copy has a symbolic link that leads outside it: ${link}.`,
+      )
+    }
+    const shared = await findSameFile(
+      dataCopy,
+      paths.getContainerPath(name, { engine }),
+    )
+    if (shared) {
+      throw new Error(
+        `The data copy is not separate: ${shared} is the same file as one of "${name}" (a hard link), so the branch would write to the original.`,
       )
     }
     await implementation.assertFileCopyable(source)
@@ -970,7 +1016,7 @@ class BranchManager {
     const pendingName = `reset_${randomBytes(8).toString('hex')}`
     const pendingPath = paths.getContainerPath(pendingName, { engine })
     const branchPath = paths.getContainerPath(name, { engine })
-    const backupRoot = join(dirname(branchPath), '.reset-backups')
+    const backupRoot = join(dirname(branchPath), RESET_BACKUPS)
     const previousPath = join(
       backupRoot,
       `${name}-${randomBytes(8).toString('hex')}`,

@@ -183,7 +183,10 @@ const LOG_BLOCK = 512
 const LOG_FILE_HEADER = 4 * LOG_BLOCK
 const LOG_BLOCK_START = 12
 
-/** The redo log: `#innodb_redo/#ib_redoN` from 8.0.30 on, `ib_logfileN` before. */
+/**
+ * The redo log in the order it is written: `#innodb_redo/#ib_redoN` from
+ * 8.0.30 on, `ib_logfileN` (a ring) before.
+ */
 async function redoLogFiles(dataDir: string): Promise<string[]> {
   for (const [folder, pattern] of [
     [join(dataDir, '#innodb_redo'), /^#ib_redo\d+$/],
@@ -191,7 +194,11 @@ async function redoLogFiles(dataDir: string): Promise<string[]> {
   ] as const) {
     const entries = await readdir(folder).catch((): string[] => [])
     const files = entries.filter((name) => pattern.test(name))
-    if (files.length > 0) return files.map((name) => join(folder, name))
+    const fileNumber = (name: string) => Number(/\d+$/.exec(name)?.[0])
+    if (files.length > 0)
+      return files
+        .sort((a, b) => fileNumber(a) - fileNumber(b))
+        .map((name) => join(folder, name))
   }
   return []
 }
@@ -231,11 +238,8 @@ export async function wasShutDownCleanly(dataDir: string): Promise<boolean> {
   )
 }
 
-/**
- * The tablespace files that a redo log names, or null when it is encrypted or
- * compressed. Creating a file logs a two-byte length, the name and a zero byte.
- */
-export function redoLogFileNames(log: Buffer): string[] | null {
+/** The records in a redo log file, or null when it is encrypted or compressed. */
+function redoLogRecords(log: Buffer): Buffer | null {
   // Each block has a 12-byte header and a 4-byte trailer around its content.
   const content: Buffer[] = []
   for (
@@ -246,7 +250,17 @@ export function redoLogFileNames(log: Buffer): string[] | null {
     if (log.readUInt16BE(block + 4) & 0x8000) return null
     content.push(log.subarray(block + LOG_BLOCK_START, block + LOG_BLOCK - 4))
   }
-  const records = Buffer.concat(content)
+  return Buffer.concat(content)
+}
+
+/** More than one record that names a file takes. */
+const LONGEST_NAME_RECORD = 8192
+
+/**
+ * The tablespace files that redo log records name. Creating a file logs a
+ * two-byte length, the name and a zero byte.
+ */
+function redoLogFileNames(records: Buffer): string[] {
   const names = new Set<string>()
   for (
     let dot = records.indexOf('.ib');
@@ -299,14 +313,26 @@ export async function findExternalFile(
   // After a crash the newest tables can be in the redo log only, and the copy
   // would open their files when it recovers. The whole log is read: a
   // checkpoint can fall between a file's creation and its dictionary entry.
-  for (const log of await redoLogFiles(dataDir)) {
-    const logged = redoLogFileNames(await readFile(log))
-    const file = logged?.find(isOutside)
-    if (logged && !file) continue
-    throw new Error(
-      `This database did not shut down cleanly, and its redo log ${file ? `names ${file}, which is outside its data directory` : 'is encrypted or compressed, so its files are not known'}. A copy could change the original's files. ${stopOnce}`,
+  const refuse = (reason: string) =>
+    new Error(
+      `This database did not shut down cleanly, and its redo log ${reason}. A copy could change the original's files. ${stopOnce}`,
     )
+  const check = (...records: Buffer[]) => {
+    const file = redoLogFileNames(Buffer.concat(records)).find(isOutside)
+    if (file) throw refuse(`names ${file}, which is outside its data directory`)
   }
+  // A record can start in one file and end in the next, or in the first again.
+  let first: Buffer | undefined
+  let end = Buffer.alloc(0)
+  for (const log of await redoLogFiles(dataDir)) {
+    const records = redoLogRecords(await readFile(log))
+    if (!records)
+      throw refuse('is encrypted or compressed, so its files are not known')
+    check(end, records)
+    first ??= Buffer.from(records.subarray(0, LONGEST_NAME_RECORD))
+    end = Buffer.from(records.subarray(-LONGEST_NAME_RECORD))
+  }
+  if (first) check(end, first)
   return null
 }
 

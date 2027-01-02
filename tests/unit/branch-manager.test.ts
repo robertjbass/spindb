@@ -5,7 +5,9 @@ import {
   mkdir,
   mkdtemp,
   readdir,
+  rename,
   rm,
+  symlink,
   writeFile,
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -407,6 +409,11 @@ describe('copied MySQL-family data directories', () => {
       assert.equal(await findExternalTable(dir), null)
       await writeFile(join(dir, 'app', 'logs#P#p0.isl'), '/mnt/x.ibd')
       assert.equal(await findExternalTable(dir), join('app', 'logs#P#p0.isl'))
+      // A database folder that is a link is looked into as well.
+      await rename(join(dir, 'app'), join(dir, '.moved'))
+      await symlink('.moved', join(dir, 'app'))
+      await symlink('orders', join(dir, 'gone'))
+      assert.match(String(await findExternalTable(dir)), /logs#P#p0\.isl$/)
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
@@ -497,8 +504,9 @@ describe('copied MySQL-family data directories', () => {
       before?: number
       checkpoint?: number
       encrypted?: boolean
+      split?: boolean
     }) => {
-      const { name, before = 0, checkpoint = 0, encrypted } = options
+      const { name, before = 0, checkpoint = 0, encrypted, split } = options
       const text = Buffer.from(name)
       const records = Buffer.alloc(before + 2 + text.length + 1)
       records.writeUInt16BE(text.length + 1, before)
@@ -514,7 +522,16 @@ describe('copied MySQL-family data directories', () => {
         block.writeUInt16BE(length | (encrypted ? 0x8000 : 0), 4)
         content.copy(block, 12)
       }
-      await writeFile(join(dir, '#innodb_redo', '#ib_redo3'), file)
+      const [third, tenth] = ['#ib_redo3', '#ib_redo10'].map((log) =>
+        join(dir, '#innodb_redo', log),
+      )
+      if (split) {
+        await writeFile(third, file.subarray(0, 2048 + 512))
+        await writeFile(
+          tenth,
+          Buffer.concat([Buffer.alloc(2048), file.subarray(2048 + 512)]),
+        )
+      } else await writeFile(third, file)
       return records.length
     }
     try {
@@ -536,6 +553,9 @@ describe('copied MySQL-family data directories', () => {
       assert.equal(await findExternalFile(dir), null, 'an ordinary crash')
       await redoLog({ name, encrypted: true })
       await assert.rejects(findExternalFile(dir), /encrypted or compressed/)
+      // The name starts in one file and ends in the next.
+      await redoLog({ name, before: 480, split: true })
+      await assert.rejects(findExternalFile(dir), /redo log names \/mnt\/fast/)
     } finally {
       await rm(dir, { recursive: true, force: true })
     }

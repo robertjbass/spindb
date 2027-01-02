@@ -3,9 +3,11 @@ import chalk from 'chalk'
 import { containerManager } from '../../core/container-manager'
 import { branchManager } from '../../core/branch-manager'
 import { spawn } from 'child_process'
+import { createInterface } from 'readline'
 import { getEngine } from '../../engines'
 import {
   COPY_LOCK_DEFAULT_SECONDS,
+  COPY_LOCK_ERROR_CODES,
   COPY_LOCK_MAX_SECONDS,
 } from '../../engines/mariadb/copy-lock'
 import {
@@ -428,10 +430,12 @@ branchCommand
           )
         }
         await engine.assertFileCopyable(config)
-        // Listen first: the caller may release, or die, at any moment.
-        const released = new Promise<void>((resolve) => {
-          for (const event of ['data', 'end', 'close', 'error'])
-            process.stdin.once(event, () => resolve())
+        // Listen first: the caller may finish, or die, at any moment.
+        const done = new Promise<boolean>((resolve) => {
+          const input = createInterface({ input: process.stdin })
+          input.once('line', (line) => resolve(line.trim() === 'done'))
+          input.once('close', () => resolve(false))
+          process.stdin.once('error', () => resolve(false))
         })
         const lock = await engine.holdForCopy(config, { maxSeconds })
         console.log(
@@ -442,11 +446,21 @@ branchCommand
                 maxSeconds,
               })
             : uiWarning(
-                `Writes to "${source}" now wait, for at most ${maxSeconds} s. Take the snapshot, then press Enter.`,
+                `Writes to "${source}" now wait, for at most ${maxSeconds} s. Take the snapshot, then type "done" and press Enter.`,
               ),
         )
-        await released
+        const confirmed = await Promise.race([
+          done,
+          // release() below then reports the lost lock.
+          lock.expired.then(() => true),
+        ])
         const { heldMs } = await lock.release()
+        if (!confirmed) {
+          throw new SpinDBError(
+            COPY_LOCK_ERROR_CODES.canceled,
+            'The hold ended without "done". Writes go on again; discard the snapshot',
+          )
+        }
         console.log(
           options.json
             ? JSON.stringify({ released: true, heldMs })

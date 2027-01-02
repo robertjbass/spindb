@@ -450,7 +450,12 @@ export abstract class BaseEngine {
   async holdForCopy(
     _container: ContainerConfig,
     _options: { maxSeconds: number },
-  ): Promise<{ waitedMs: number; release: () => Promise<{ heldMs: number }> }> {
+  ): Promise<{
+    waitedMs: number
+    /** Resolves when the hold ends at its limit. */
+    expired: Promise<void>
+    release: () => Promise<{ heldMs: number }>
+  }> {
     throw new Error('This engine cannot be held still for a live copy')
   }
 

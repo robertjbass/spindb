@@ -36,12 +36,12 @@ A running **MariaDB** source can be branched without stopping it, if you can tak
 
 1. `spindb branch hold <source> --max-seconds 10 --json` waits for running statements, pauses commits (`BACKUP STAGE BLOCK_COMMIT`), flushes the logs and prints `{"held":true,"waitedMs":...,"maxSeconds":10}`. Reads continue.
 2. Take the snapshot.
-3. Send a line to the command, or close its input. It releases the writes and prints `{"released":true,"heldMs":...}`. Use the snapshot only after that line.
+3. Send the line `done` to the command. It releases the writes and prints `{"released":true,"heldMs":...}`. Use the snapshot only after that line. Anything else, closed input included, releases the writes too, but fails with `branch_live_hold_canceled`.
 4. Copy the data folder out of the snapshot to a place on the same filesystem as the SpinDB containers, then run `spindb branch <source> <name> --data-copy <folder>`, or `spindb branch reset <name> --data-copy <folder>`. The folder is moved into the branch, not copied.
 
-The hold cannot outlive its limit: the server ends it after `--max-seconds` (10 by default, 60 at most), and at once when the command or its caller dies. If it ended early, the command fails with `branch_live_lock_lost`: discard that snapshot.
+The hold cannot outlive its limit: a second connection ends it after `--max-seconds` (10 by default, 60 at most), even when a statement is stuck, and it ends at once when the command or its caller dies. If it ended early, the command fails with `branch_live_lock_lost`: discard that snapshot.
 
-Refusals have an `errorCode` with `--json`: `branch_live_binary_log` (the source's binary log is on, so the copy might not start without it), `branch_live_lock_failed` and `branch_live_lock_lost`. SpinDB never stops the source instead. Without `--data-copy`, a MariaDB branch stops the source briefly, as before.
+Refusals have an `errorCode` with `--json`: `branch_live_binary_log` (the source's binary log is on, so the copy might not start without it), `branch_live_lock_failed`, `branch_live_lock_lost` and `branch_live_hold_canceled`. A data copy that overlaps any database's folder, or that holds hard links to the source's files, is refused too. SpinDB never stops the source instead. Without `--data-copy`, a MariaDB branch stops the source briefly, as before.
 
 ### Forcing the stop path (`--offline`)
 

@@ -69,6 +69,41 @@ export async function findSharedLink(root: string): Promise<string | null> {
 }
 
 /**
+ * The first file under `copy` that is also a file under `original`: a hard
+ * link, as `cp -l` makes. The link count alone proves nothing, because a
+ * snapshot can hold several links to one file of its own.
+ */
+export async function findSameFile(
+  copy: string,
+  original: string,
+): Promise<string | null> {
+  async function* files(root: string): AsyncGenerator<[string, string]> {
+    const pending = [root]
+    for (let dir = pending.pop(); dir; dir = pending.pop()) {
+      try {
+        for (const entry of await readdir(dir, { withFileTypes: true })) {
+          const path = join(dir, entry.name)
+          if (entry.isDirectory()) pending.push(path)
+          if (!entry.isFile()) continue
+          const { dev, ino } = await lstat(path, { bigint: true })
+          yield [`${dev}:${ino}`, path]
+        }
+      } catch (error) {
+        // A running server drops files while this walks.
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      }
+    }
+  }
+  const taken = new Map<string, string>()
+  for await (const [id, path] of files(copy)) taken.set(id, path)
+  for await (const [id] of files(original)) {
+    const path = taken.get(id)
+    if (path) return path
+  }
+  return null
+}
+
+/**
  * Whether following the link leaves `realRoot` at any step. One that leaves
  * and comes back through the folder's own name still names the original when
  * it is copied.
