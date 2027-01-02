@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **`spindb branch hold` could keep MariaDB commits waiting past `--max-seconds` when its database clients were frozen or starved at the same time.** The server now has the whole time limit from the start and ends the lock by itself.
+
 ## [0.85.1] - 2027-01-01
 
 ### Fixed
