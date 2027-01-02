@@ -217,35 +217,29 @@ test(
       )
 
       await writeFile(join(childData, 'previous-data-marker'), 'preserve')
+      await sql(childPort, 'INSERT INTO proof VALUES (4)')
+      const start = postgresqlEngine.start.bind(postgresqlEngine)
       const failedStart = context.mock.method(
         postgresqlEngine,
         'start',
-        async () => {
-          throw new Error('injected child startup failure')
+        async (...args: Parameters<typeof start>) => {
+          // Only the new copy lacks the marker.
+          if (!existsSync(join(childData, 'previous-data-marker')))
+            throw new Error('injected child startup failure')
+          return start(...args)
         },
       )
-      const failedReset = await branchManager.resetBranch('child')
+      await assert.rejects(branchManager.resetBranch('child'), {
+        code: 'branch_reset_failed',
+        message:
+          /injected child startup failure.*as it was before, and running/,
+      })
       failedStart.mock.restore()
-      assert.equal(failedReset.started, false)
-      assert.match(
-        failedReset.warning ?? '',
-        /Previous branch data is preserved/,
-      )
-      const saved = await readdir(join(root, '.reset-backups'))
-      assert.equal(saved.length, 1)
       assert.equal(
-        await readFile(
-          join(
-            root,
-            '.reset-backups',
-            saved[0],
-            'data',
-            'previous-data-marker',
-          ),
-          'utf8',
-        ),
-        'preserve',
+        await sql(childPort, 'SELECT id FROM proof ORDER BY id'),
+        '1\n2\n4',
       )
+      assert.deepEqual(await readdir(join(root, '.reset-backups')), [])
       assert.equal(
         await sql(sourcePort, 'SELECT pg_postmaster_start_time()'),
         started,

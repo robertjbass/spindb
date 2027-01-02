@@ -7,7 +7,7 @@
 
 import { describe, it, before, after } from 'node:test'
 import { rejects } from 'node:assert/strict'
-import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
@@ -433,6 +433,97 @@ describe('MariaDB Integration Tests', () => {
     await isolated()
     await branchManager.deleteBranch(branchName)
     await runScriptSQL(containerName, 'STOP SLAVE; RESET SLAVE ALL', DATABASE)
+  })
+
+  it('puts a branch back when its reset fails', async () => {
+    const name = leakGuard.track(generateTestName('mariadb-test-reset'))
+    const engine = getEngine(ENGINE)
+    await branchManager.createBranch({
+      source: containerName,
+      name,
+      port: testPorts[2],
+    })
+    const config = (await containerManager.getConfig(name))!
+    const path = paths.getContainerPath(name, { engine: ENGINE })
+    const keptRoot = join(dirname(path), '.reset-backups')
+    await runScriptSQL(name, 'CREATE TABLE only_here (id INT)', DATABASE)
+    const isBack = async () => {
+      const { rows } = await engine.executeQuery(
+        config,
+        'SELECT COUNT(*) AS n FROM only_here',
+      )
+      assertEqual(Number(rows[0].n), 0, 'The old branch should answer')
+      assertDeepEqual(
+        await containerManager.getConfig(name),
+        config,
+        'The branch should keep its settings',
+      )
+      const parent = await processManager.isRunning(containerName, {
+        engine: ENGINE,
+      })
+      assert(parent, 'The parent should be running')
+    }
+
+    // The branch cannot even be moved aside; the parent is already stopped.
+    await writeFile(keptRoot, 'in the way')
+    await rejects(branchManager.resetBranch(name), {
+      code: 'branch_reset_failed',
+    })
+    await rm(keptRoot)
+    await isBack()
+
+    const copy = containerManager.copyContainerData.bind(containerManager)
+    containerManager.copyContainerData = async () => {
+      throw new Error('injected copy failure')
+    }
+    try {
+      await rejects(branchManager.resetBranch(name), {
+        code: 'branch_reset_failed',
+      })
+    } finally {
+      containerManager.copyContainerData = copy
+    }
+    await isBack()
+
+    // The new copy does not start, and its server stays behind.
+    const start = engine.start.bind(engine)
+    let refuse = () =>
+      !existsSync(join(path, 'data', DATABASE, 'only_here.frm'))
+    engine.start = async (target, ...rest) => {
+      const started = await start(target, ...rest)
+      if (target.name === name && refuse())
+        throw new Error('injected start failure')
+      return started
+    }
+    try {
+      await rejects(branchManager.resetBranch(name), {
+        code: 'branch_reset_failed',
+      })
+      await isBack()
+      assertEqual((await readdir(keptRoot)).length, 0, 'Nothing should be left')
+
+      // The old branch does not start either: both folders stay.
+      refuse = () => true
+      await rejects(branchManager.resetBranch(name), (error: Error) => {
+        assertEqual(
+          (error as Error & { code?: string }).code,
+          'branch_reset_rollback_failed',
+          'The error should say that the branch is not back',
+        )
+        assert(error.message.includes(path), 'The error should name the folder')
+        return true
+      })
+      assertEqual((await readdir(keptRoot)).length, 1, 'The copy should stay')
+    } finally {
+      engine.start = start
+    }
+    const { rows } = await engine.executeQuery(
+      config,
+      'SELECT COUNT(*) AS n FROM only_here',
+    )
+    assertEqual(Number(rows[0].n), 0, 'The old data should be in place')
+    await rm(keptRoot, { recursive: true, force: true })
+    await branchManager.deleteBranch(name)
   })
 
   it('should create a new container from connection string (dump/restore)', async () => {
