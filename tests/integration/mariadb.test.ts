@@ -489,39 +489,42 @@ describe('MariaDB Integration Tests', () => {
     assertEqual(lost, 'branch_live_lock_lost', 'A lost lock should be reported')
 
     // A statement that is stuck under the lock: the client cannot help there.
-    const scripts = await mkdtemp(join(tmpdir(), 'spindb-hold-'))
-    try {
-      const slowClient = join(scripts, 'client.sh')
-      const slowEngine = Object.create(engine) as typeof engine & {
-        getMariadbClientPath(): Promise<string>
-      }
-      const client = await slowEngine.getMariadbClientPath()
-      slowEngine.getMariadbClientPath = async () => slowClient
-      await writeFile(
-        slowClient,
-        `#!/bin/sh\nsed -u 's/COMMIT; FLUSH NO_WRITE_TO_BINLOG ENGINE LOGS/COMMIT; DO SLEEP(40)/' | '${client}' "$@"\n`,
-        { mode: 0o755 },
-      )
-      const slow = slowEngine.holdForCopy(source, { maxSeconds: 3 }).then(
-        () => 'granted',
-        (error: { code?: string }) => error.code,
-      )
-      for (let tries = 0; tries < 100; tries++) {
-        const { rows } = await engine.executeQuery(
-          source,
-          "SELECT COUNT(*) AS n FROM information_schema.PROCESSLIST WHERE INFO = 'DO SLEEP(40)'",
+    // The stand-in client is a shell script, which Windows cannot run.
+    if (process.platform !== 'win32') {
+      const scripts = await mkdtemp(join(tmpdir(), 'spindb-hold-'))
+      try {
+        const slowClient = join(scripts, 'client.sh')
+        const slowEngine = Object.create(engine) as typeof engine & {
+          getMariadbClientPath(): Promise<string>
+        }
+        const client = await slowEngine.getMariadbClientPath()
+        slowEngine.getMariadbClientPath = async () => slowClient
+        await writeFile(
+          slowClient,
+          `#!/bin/sh\nsed -u 's/COMMIT; FLUSH NO_WRITE_TO_BINLOG ENGINE LOGS/COMMIT; DO SLEEP(40)/' | '${client}' "$@"\n`,
+          { mode: 0o755 },
         )
-        if (Number(rows[0].n) > 0) break
-        await pause(50)
+        const slow = slowEngine.holdForCopy(source, { maxSeconds: 3 }).then(
+          () => 'granted',
+          (error: { code?: string }) => error.code,
+        )
+        for (let tries = 0; tries < 100; tries++) {
+          const { rows } = await engine.executeQuery(
+            source,
+            "SELECT COUNT(*) AS n FROM information_schema.PROCESSLIST WHERE INFO = 'DO SLEEP(40)'",
+          )
+          if (Number(rows[0].n) > 0) break
+          await pause(50)
+        }
+        const waited = await write()
+        assert(
+          waited > 500 && waited < 5000,
+          `The limit should end a stuck lock: a write waited ${waited} ms`,
+        )
+        assertEqual(await slow, 'branch_live_lock_failed', 'Stuck lock')
+      } finally {
+        await rm(scripts, { recursive: true, force: true })
       }
-      const waited = await write()
-      assert(
-        waited > 500 && waited < 5000,
-        `The limit should end a stuck lock: a write waited ${waited} ms`,
-      )
-      assertEqual(await slow, 'branch_live_lock_failed', 'Stuck lock')
-    } finally {
-      await rm(scripts, { recursive: true, force: true })
     }
 
     // `branch hold`: only "done" is a success. Everything else ends the lock.
