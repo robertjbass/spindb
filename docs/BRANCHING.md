@@ -37,7 +37,7 @@ A running **MariaDB** source can be branched without stopping it, if you can tak
 1. `spindb branch hold <source> --max-seconds 10 --json` waits for running statements, pauses commits (`BACKUP STAGE BLOCK_COMMIT`), flushes the logs and prints `{"held":true,"waitedMs":...,"maxSeconds":10}`. Reads continue.
 2. Take the snapshot.
 3. Send the line `done` to the command. It releases the writes and prints `{"released":true,"heldMs":...}`. Use the snapshot only after that line. Anything else, closed input included, releases the writes too, but fails with `branch_live_hold_canceled`.
-4. Copy the data folder out of the snapshot to a place on the same filesystem as the SpinDB containers, then run `spindb branch <source> <name> --data-copy <folder>`, or `spindb branch reset <name> --data-copy <folder>`. The folder is moved into the branch, not copied.
+4. Copy the data folder out of the snapshot to a place on the same filesystem as the SpinDB containers, then run `spindb branch <source> <name> --data-copy <folder>`, or `spindb branch reset <name> --data-copy <folder>`. The folder is moved into the branch, not copied, and is used up even when the command then fails: copy it out of the snapshot again for another try.
 
 The hold cannot outlive its limit: a second connection ends it after `--max-seconds` (10 by default, 60 at most), even when a statement is stuck, and it ends at once when the command or its caller dies. If it ended early, the command fails with `branch_live_lock_lost`: discard that snapshot.
 

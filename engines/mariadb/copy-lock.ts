@@ -108,7 +108,7 @@ export async function acquireCopyLock(options: {
     throw new SpinDBError(code, detail ? `${message} (${detail})` : message)
   }
 
-  /** Resolves once it is armed; then `expired` is when it has struck. */
+  /** Resolves once it is armed, or null; then `expired` is when it has struck. */
   async function armWatchdog(session: string): Promise<{
     expired: Promise<void>
   } | null> {
@@ -135,8 +135,21 @@ export async function acquireCopyLock(options: {
       () => true,
       () => false,
     )
-    const ready = await Promise.race([armed, expired.then(() => false)])
-    return ready ? { expired } : null
+    let timer: NodeJS.Timeout | undefined
+    const late = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), waitMs)
+    })
+    const ready = await Promise.race([
+      armed,
+      late,
+      expired.then(() => false),
+      // The locking session: there is nothing left to guard.
+      closed.then(() => false),
+    ])
+    clearTimeout(timer)
+    if (ready) return { expired }
+    dog.kill('SIGKILL')
+    return null
   }
 
   const waitMs = maxSeconds * 1000
