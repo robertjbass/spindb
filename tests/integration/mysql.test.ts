@@ -1052,8 +1052,12 @@ describe('MySQL Integration Tests', () => {
       )
     } finally {
       await rm(backupPath, { force: true }).catch(() => {})
-      await containerManager.delete(sourceName, { force: true }).catch(() => {})
-      await containerManager.delete(targetName, { force: true }).catch(() => {})
+      for (const name of [sourceName, targetName]) {
+        // delete() does not stop a MySQL server, which would be left running.
+        const config = await containerManager.getConfig(name)
+        if (config) await engine.stop(config).catch(() => {})
+        await containerManager.delete(name, { force: true }).catch(() => {})
+      }
     }
   })
 

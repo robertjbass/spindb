@@ -1,6 +1,15 @@
 import { describe, it, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import {
+  readFile,
+  mkdir,
+  mkdtemp,
+  readdir,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -10,6 +19,7 @@ import {
 import {
   dictionaryFileNames,
   findExternalFile,
+  isolateCopiedDataDir,
   setPersistedVariables,
 } from '../../engines/mysql/branch-isolation'
 import { paths } from '../../config/paths'
@@ -229,6 +239,26 @@ describe('branchManager CouchDB copy refusal', () => {
       }
     })
 
+  it('refuses an empty data copy path instead of stopping the source', async () => {
+    mock.method(containerManager, 'getConfig', async (name: string) =>
+      cfg(name, { engine: Engine.MariaDB, branchParent: 'source' }),
+    )
+    mock.method(containerManager, 'exists', async () => false)
+    const spies = stubbedCollaborators()
+    for (const copy of [
+      () =>
+        branchManager.createBranch({
+          source: 'source',
+          name: 'new',
+          dataCopy: '',
+        }),
+      () => branchManager.resetBranch('copy', { dataCopy: '' }),
+    ])
+      await assert.rejects(copy, /The data copy "" is not a folder/)
+    assert.equal(spies.isRunning.mock.callCount(), 0)
+    assert.equal(spies.copy.mock.callCount(), 0)
+  })
+
   it('createBranch refuses CouchDB without stopping the source', async () => {
     mock.method(containerManager, 'getConfig', async () =>
       cfg('couch', { engine: Engine.CouchDB, status: 'running' }),
@@ -399,6 +429,11 @@ describe('copied MySQL-family data directories', () => {
       assert.equal(await findExternalTable(dir), null)
       await writeFile(join(dir, 'app', 'logs#P#p0.isl'), '/mnt/x.ibd')
       assert.equal(await findExternalTable(dir), join('app', 'logs#P#p0.isl'))
+      // A database folder that is a link is looked into as well.
+      await rename(join(dir, 'app'), join(dir, '.moved'))
+      await symlink('.moved', join(dir, 'app'))
+      await symlink('orders', join(dir, 'gone'))
+      assert.match(String(await findExternalTable(dir)), /logs#P#p0\.isl$/)
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
@@ -489,8 +524,9 @@ describe('copied MySQL-family data directories', () => {
       before?: number
       checkpoint?: number
       encrypted?: boolean
+      split?: boolean
     }) => {
-      const { name, before = 0, checkpoint = 0, encrypted } = options
+      const { name, before = 0, checkpoint = 0, encrypted, split } = options
       const text = Buffer.from(name)
       const records = Buffer.alloc(before + 2 + text.length + 1)
       records.writeUInt16BE(text.length + 1, before)
@@ -506,7 +542,16 @@ describe('copied MySQL-family data directories', () => {
         block.writeUInt16BE(length | (encrypted ? 0x8000 : 0), 4)
         content.copy(block, 12)
       }
-      await writeFile(join(dir, '#innodb_redo', '#ib_redo3'), file)
+      const [third, tenth] = ['#ib_redo3', '#ib_redo10'].map((log) =>
+        join(dir, '#innodb_redo', log),
+      )
+      if (split) {
+        await writeFile(third, file.subarray(0, 2048 + 512))
+        await writeFile(
+          tenth,
+          Buffer.concat([Buffer.alloc(2048), file.subarray(2048 + 512)]),
+        )
+      } else await writeFile(third, file)
       return records.length
     }
     try {
@@ -528,6 +573,9 @@ describe('copied MySQL-family data directories', () => {
       assert.equal(await findExternalFile(dir), null, 'an ordinary crash')
       await redoLog({ name, encrypted: true })
       await assert.rejects(findExternalFile(dir), /encrypted or compressed/)
+      // The name starts in one file and ends in the next.
+      await redoLog({ name, before: 480, split: true })
+      await assert.rejects(findExternalFile(dir), /redo log names \/mnt\/fast/)
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
@@ -540,6 +588,39 @@ describe('copied MySQL-family data directories', () => {
         name,
         own.name,
       ])
+    }
+  })
+
+  it('isolates the settings of a leftover mysqld-auto.cnf.backup', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'spindb-isolation-'))
+    const main = join(dir, 'mysqld-auto.cnf')
+    const settings = (Value: string) =>
+      setPersistedVariables('', {
+        mysql_static_variables: { server_id: '1' },
+        mysql_dynamic_variables: { max_connections: Value },
+      })
+    const kept = async () =>
+      JSON.parse(await readFile(main, 'utf8')) as Record<
+        string,
+        Record<string, { Value: string }>
+      >
+    try {
+      await writeFile(main, settings('10'))
+      // mysqld would rename this over the main file on the next start.
+      await writeFile(`${main}.backup`, settings('20'))
+      await isolateCopiedDataDir(dir, 777)
+      let file = await kept()
+      assert.equal(file.mysql_static_variables.server_id.Value, '777')
+      assert.equal(file.mysql_dynamic_variables.max_connections.Value, '20')
+      await assert.rejects(readFile(`${main}.backup`), { code: 'ENOENT' })
+
+      // mysqld ignores a backup that was cut short.
+      await writeFile(`${main}.backup`, settings('30').slice(0, 40))
+      await isolateCopiedDataDir(dir, 778)
+      file = await kept()
+      assert.equal(file.mysql_dynamic_variables.max_connections.Value, '20')
+    } finally {
+      await rm(dir, { recursive: true, force: true })
     }
   })
 

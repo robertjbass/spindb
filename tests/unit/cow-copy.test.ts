@@ -1,11 +1,21 @@
-import { describe, it } from 'node:test'
+import { describe, it, mock } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, writeFile, readFile, rm, symlink } from 'fs/promises'
+import fs, {
+  link,
+  mkdtemp,
+  mkdir,
+  writeFile,
+  readFile,
+  rm,
+  symlink,
+} from 'fs/promises'
+import { syncBuiltinESMExports } from 'module'
 import { isWindows } from '../../core/platform-service'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import {
   cloneDirectory,
+  findSameFile,
   findSharedLink,
   detectCowSupport,
   isTransientReflinkError,
@@ -173,6 +183,11 @@ describe('cow-copy: findSharedLink', { skip: isWindows() }, () => {
       target: 'up/../outside',
       shared: true,
     },
+    {
+      title: "a link that comes back through the folder's own name",
+      target: '../../root/data/real',
+      shared: true,
+    },
     { title: 'a broken link', target: 'missing', shared: true },
   ])
     it(`${shared ? 'finds' : 'allows'} ${title}`, async () => {
@@ -192,4 +207,38 @@ describe('cow-copy: findSharedLink', { skip: isWindows() }, () => {
         await rm(parent, { recursive: true, force: true })
       }
     })
+})
+
+describe('cow-copy: findSameFile', () => {
+  it('goes on past a file that the running server just dropped', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'spindb-same-'))
+    const lstat = fs.lstat
+    try {
+      await mkdir(join(root, 'copy'))
+      await mkdir(join(root, 'original'))
+      // Whichever the directory lists first, one of them comes after `gone`.
+      for (const name of ['a', 'gone', 'z'])
+        await writeFile(join(root, 'original', name), '')
+      for (const name of ['a', 'z']) {
+        const shared = join(root, 'copy', name)
+        await link(join(root, 'original', name), shared)
+        mock.method(fs, 'lstat', (async (path: string, options: object) => {
+          if (path.endsWith('gone'))
+            throw Object.assign(new Error('gone'), { code: 'ENOENT' })
+          return lstat(path, options)
+        }) as typeof fs.lstat)
+        syncBuiltinESMExports()
+        assert.equal(
+          await findSameFile(join(root, 'copy'), join(root, 'original')),
+          shared,
+        )
+        mock.restoreAll()
+        await rm(shared)
+      }
+    } finally {
+      mock.restoreAll()
+      syncBuiltinESMExports()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
 })

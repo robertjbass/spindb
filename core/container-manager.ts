@@ -581,6 +581,12 @@ export class ContainerManager {
     strategy: 'cow' | 'copy'
     /** Use the engine's consistent online backup instead of a filesystem copy. */
     online?: boolean
+    /**
+     * A point-in-time copy of the source's data directory that the caller
+     * made. It is MOVED into the new container, so it must be on the same
+     * filesystem; the source's other files are copied beside it.
+     */
+    dataCopy?: string
     /** Lineage to stamp on the new container (typically exactly one is set). */
     lineage: { clonedFrom?: string; branchParent?: string }
     /** Explicit port for the new container; when omitted, the next free port in the engine range is used. */
@@ -622,7 +628,17 @@ export class ContainerManager {
     let ownsOnlineTarget = false
     try {
       let method: CopyMethod = 'copy'
-      if (options.online) {
+      if (options.dataCopy) {
+        await mkdir(targetPath, { mode: 0o700 })
+        ownsOnlineTarget = true
+        await this.placeDataCopy({
+          engine,
+          sourceName,
+          targetName,
+          dataCopy: options.dataCopy,
+        })
+        method = 'reflink'
+      } else if (options.online) {
         await mkdir(targetPath, { mode: 0o700 })
         ownsOnlineTarget = true
         await (
@@ -720,10 +736,40 @@ export class ContainerManager {
       return { config, method }
     } catch (error) {
       // Clean up the copied directory on failure
-      if (!options.online || ownsOnlineTarget) {
+      if (!(options.online || options.dataCopy) || ownsOnlineTarget) {
         await rm(targetPath, { recursive: true, force: true }).catch(() => {})
       }
       throw error
+    }
+  }
+
+  private async placeDataCopy(options: {
+    engine: Engine
+    sourceName: string
+    targetName: string
+    dataCopy: string
+  }): Promise<void> {
+    const { engine, sourceName, targetName, dataCopy } = options
+    const sourcePath = paths.getContainerPath(sourceName, { engine })
+    const targetPath = paths.getContainerPath(targetName, { engine })
+    const sourceData = paths.getContainerDataPath(sourceName, { engine })
+    for (const entry of await readdir(sourcePath, { withFileTypes: true })) {
+      const path = join(sourcePath, entry.name)
+      if (path === sourceData || /\.(?:sock|pid|log)$/.test(entry.name))
+        continue
+      if (entry.isFile() || entry.isDirectory() || entry.isSymbolicLink())
+        await cloneDirectory(path, join(targetPath, entry.name))
+    }
+    try {
+      await fsRename(
+        dataCopy,
+        paths.getContainerDataPath(targetName, { engine }),
+      )
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error
+      throw new Error(
+        `The data copy "${dataCopy}" is on another filesystem than ${targetPath}. Make the copy on the same one, then try again.`,
+      )
     }
   }
 

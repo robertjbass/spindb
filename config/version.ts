@@ -1,2 +1,2 @@
 // Auto-generated - do not edit manually
-export const VERSION = '0.84.16'
+export const VERSION = '0.85.0'
