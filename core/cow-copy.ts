@@ -77,20 +77,21 @@ export async function findSameFile(
   copy: string,
   original: string,
 ): Promise<string | null> {
+  // A running server drops files while this walks. Only that one is skipped.
+  const gone = (error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error
+    return null
+  }
   async function* files(root: string): AsyncGenerator<[string, string]> {
     const pending = [root]
     for (let dir = pending.pop(); dir; dir = pending.pop()) {
-      try {
-        for (const entry of await readdir(dir, { withFileTypes: true })) {
-          const path = join(dir, entry.name)
-          if (entry.isDirectory()) pending.push(path)
-          if (!entry.isFile()) continue
-          const { dev, ino } = await lstat(path, { bigint: true })
-          yield [`${dev}:${ino}`, path]
-        }
-      } catch (error) {
-        // A running server drops files while this walks.
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      const entries = await readdir(dir, { withFileTypes: true }).catch(gone)
+      for (const entry of entries ?? []) {
+        const path = join(dir, entry.name)
+        if (entry.isDirectory()) pending.push(path)
+        if (!entry.isFile()) continue
+        const info = await lstat(path, { bigint: true }).catch(gone)
+        if (info) yield [`${info.dev}:${info.ino}`, path]
       }
     }
   }

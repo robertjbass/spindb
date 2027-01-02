@@ -196,12 +196,27 @@ async function overlappingContainer(folder: string): Promise<string | null> {
     return entries.filter((e) => e.isDirectory()).map((e) => join(dir, e.name))
   }
   const root = await realpath(paths.containers)
+  // SQLite and DuckDB databases are files that only their registry knows.
+  const databaseFiles: string[] = []
+  for (const { filePath } of [
+    ...(await sqliteRegistry.list()),
+    ...(await duckdbRegistry.list()),
+  ]) {
+    if (!existsSync(filePath)) continue
+    const file = await realpath(filePath)
+    if (file.startsWith(inner)) return file
+    databaseFiles.push(file)
+  }
   for (const engineFolder of await subfolders(root)) {
     for (const entry of await subfolders(engineFolder)) {
       const kept = basename(entry) === RESET_BACKUPS
       for (const container of kept ? await subfolders(entry) : [entry]) {
-        if (!existsSync(join(container, 'container.json'))) continue
         const outer = container + sep
+        if (
+          !existsSync(join(container, 'container.json')) &&
+          !databaseFiles.some((file) => file.startsWith(outer))
+        )
+          continue
         if (inner.startsWith(outer) || outer.startsWith(inner)) return container
       }
     }
@@ -288,7 +303,7 @@ class BranchManager {
       )
     }
 
-    if (dataCopy)
+    if (dataCopy !== undefined)
       await this.assertDataCopyUsable(sourceConfig, dataCopy, offline)
 
     if (isFileBasedEngine(engine)) {
@@ -905,7 +920,7 @@ class BranchManager {
     }
 
     const { engine } = branchConfig
-    if (dataCopy) {
+    if (dataCopy !== undefined) {
       await this.assertDataCopyUsable(parentConfig, dataCopy, offline)
       return this.resetFromOnlineParent(branchConfig, parentConfig, dataCopy)
     }
@@ -1094,6 +1109,8 @@ class BranchManager {
     const { name, engine } = branch
     const pendingName = `reset_${randomBytes(8).toString('hex')}`
     const pendingPath = paths.getContainerPath(pendingName, { engine })
+    // With a data copy the parent can be stopped.
+    const online = await processManager.isRunning(parent.name, { engine })
     // Complete the replacement before touching the existing branch.
     const result = await containerManager.copyContainerData({
       sourceName: parent.name,
@@ -1113,7 +1130,7 @@ class BranchManager {
       return await this.replaceBranch({
         branch,
         wasRunning,
-        online: true,
+        online,
         install: async () => {
           await rename(pendingPath, paths.getContainerPath(name, { engine }))
           return result

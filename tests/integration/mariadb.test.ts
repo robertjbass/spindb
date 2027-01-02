@@ -10,6 +10,7 @@ import { rejects } from 'node:assert/strict'
 import {
   cp,
   link,
+  mkdir,
   mkdtemp,
   readdir,
   rename,
@@ -674,7 +675,10 @@ describe('MariaDB Integration Tests', () => {
     })
     const config = (await containerManager.getConfig(name))!
     const path = paths.getContainerPath(name, { engine: ENGINE })
+    // Every MariaDB container shares it: only this branch's entries are ours.
     const keptRoot = join(dirname(path), '.reset-backups')
+    const keptEntries = async () =>
+      (await readdir(keptRoot)).filter((entry) => entry.startsWith(`${name}-`))
     await runScriptSQL(name, 'CREATE TABLE only_here (id INT)', DATABASE)
     const isBack = async () => {
       const { rows } = await engine.executeQuery(
@@ -694,12 +698,18 @@ describe('MariaDB Integration Tests', () => {
     }
 
     // The branch cannot even be moved aside; the parent is already stopped.
-    await rm(keptRoot, { recursive: true, force: true })
-    await writeFile(keptRoot, 'in the way')
-    await rejects(branchManager.resetBranch(name), {
-      code: 'branch_reset_failed',
-    })
-    await rm(keptRoot)
+    await mkdir(keptRoot, { recursive: true })
+    const aside = `${keptRoot}-${name}`
+    await rename(keptRoot, aside)
+    try {
+      await writeFile(keptRoot, 'in the way')
+      await rejects(branchManager.resetBranch(name), {
+        code: 'branch_reset_failed',
+      })
+    } finally {
+      await rm(keptRoot, { force: true })
+      await rename(aside, keptRoot)
+    }
     await isBack()
 
     const copy = containerManager.copyContainerData.bind(containerManager)
@@ -730,7 +740,7 @@ describe('MariaDB Integration Tests', () => {
         code: 'branch_reset_failed',
       })
       await isBack()
-      assertEqual((await readdir(keptRoot)).length, 0, 'Nothing should be left')
+      assertEqual((await keptEntries()).length, 0, 'Nothing should be left')
 
       // The old branch does not start either: both folders stay.
       refuse = () => true
@@ -743,7 +753,7 @@ describe('MariaDB Integration Tests', () => {
         assert(error.message.includes(path), 'The error should name the folder')
         return true
       })
-      assertEqual((await readdir(keptRoot)).length, 1, 'The copy should stay')
+      assertEqual((await keptEntries()).length, 1, 'The copy should stay')
     } finally {
       engine.start = start
     }
@@ -752,7 +762,8 @@ describe('MariaDB Integration Tests', () => {
       'SELECT COUNT(*) AS n FROM only_here',
     )
     assertEqual(Number(rows[0].n), 0, 'The old data should be in place')
-    await rm(keptRoot, { recursive: true, force: true })
+    for (const entry of await keptEntries())
+      await rm(join(keptRoot, entry), { recursive: true, force: true })
     await branchManager.deleteBranch(name)
   })
 

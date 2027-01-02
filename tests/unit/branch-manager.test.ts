@@ -239,6 +239,26 @@ describe('branchManager CouchDB copy refusal', () => {
       }
     })
 
+  it('refuses an empty data copy path instead of stopping the source', async () => {
+    mock.method(containerManager, 'getConfig', async (name: string) =>
+      cfg(name, { engine: Engine.MariaDB, branchParent: 'source' }),
+    )
+    mock.method(containerManager, 'exists', async () => false)
+    const spies = stubbedCollaborators()
+    for (const copy of [
+      () =>
+        branchManager.createBranch({
+          source: 'source',
+          name: 'new',
+          dataCopy: '',
+        }),
+      () => branchManager.resetBranch('copy', { dataCopy: '' }),
+    ])
+      await assert.rejects(copy, /The data copy "" is not a folder/)
+    assert.equal(spies.isRunning.mock.callCount(), 0)
+    assert.equal(spies.copy.mock.callCount(), 0)
+  })
+
   it('createBranch refuses CouchDB without stopping the source', async () => {
     mock.method(containerManager, 'getConfig', async () =>
       cfg('couch', { engine: Engine.CouchDB, status: 'running' }),
