@@ -499,6 +499,9 @@ export class PostgreSQLEngine extends BaseEngine {
         'cron.launch_active_jobs': 'off',
         // A copied subscription would take over the source's replication slot.
         max_logical_replication_workers: '0',
+        // It would write its own WAL into the source's archive.
+        archive_mode: 'off',
+        archive_command: '',
       },
     )
     await retargetPostgresBranchCredentials(container)
