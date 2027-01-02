@@ -267,6 +267,32 @@ test(
       )
       await rm(join(sourcePath, 'credentials', '.env.postgres'))
 
+      // A plain copy of a stopped parent must not archive into its archive.
+      await sql(sourcePort, 'ALTER SYSTEM SET archive_mode = on')
+      await sql(sourcePort, "ALTER SYSTEM SET archive_command = 'exit 0'")
+      await run('pg_ctl', ['stop', '-D', sourceData, '-m', 'fast', '-w'])
+      const offline = await branchManager.resetBranch('child')
+      assert.equal(offline.online, false)
+      assert.equal(await sql(childPort, 'SHOW archive_mode'), 'off')
+      assert.equal(await sql(childPort, 'SHOW archive_command'), '(disabled)')
+      await run('pg_ctl', [
+        'start',
+        '-D',
+        sourceData,
+        '-l',
+        join(root, 'source.log'),
+        '-o',
+        `-p ${sourcePort}`,
+        '-w',
+        '-t',
+        '15',
+      ])
+      assert.equal(await sql(sourcePort, 'SHOW archive_mode'), 'on')
+      const restarted = await sql(
+        sourcePort,
+        'SELECT pg_postmaster_start_time()',
+      )
+
       if (process.platform !== 'win32') {
         const external = join(root, 'external')
         await mkdir(external)
@@ -281,7 +307,7 @@ test(
         )
         assert.equal(
           await sql(sourcePort, 'SELECT pg_postmaster_start_time()'),
-          started,
+          restarted,
         )
         assert.equal(existsSync(external), true)
         await assert.rejects(
