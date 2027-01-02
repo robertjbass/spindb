@@ -11,8 +11,8 @@
  * last stage is asked for:
  * - caller or SpinDB gone: the client reads end-of-file and disconnects;
  * - anything stalled, a statement under the lock included: a second client,
- *   armed before the last stage, kills the locking session at the deadline. It
- *   needs nothing from SpinDB or the first client any more.
+ *   armed before the last stage, lets the server kill the locking session at
+ *   the deadline. It needs nothing from SpinDB or either client any more.
  * `release()` proves the same session still held the lock. If not, writes went
  * through during the copy and the copy must be thrown away.
  */
@@ -128,8 +128,10 @@ export async function acquireCopyLock(options: {
       dog.on('error', () => resolve())
       dog.on('close', () => resolve())
     })
+    // One block, so the server has all of it: the deadline holds even when this
+    // client is stalled or killed right after it was armed.
     dog.stdin.end(
-      `SELECT 'armed'; DO SLEEP(${maxSeconds}); KILL CONNECTION ${session};\n`,
+      `DELIMITER //\nBEGIN NOT ATOMIC SELECT 'armed'; DO SLEEP(${maxSeconds}); KILL CONNECTION ${session}; END//\n`,
     )
     const armed = once(dog.stdout, 'data').then(
       () => true,
